@@ -3368,14 +3368,7 @@ emu8k_state_dump_write(emu8k_t *emu8k)
 void
 emu8k_update(emu8k_t *emu8k)
 {
-    /* The EMU8000 runs on the wavetable clock, while the EMU10K1 runs on the sound clock at its own rate. */
-    int clk;
-    if (emu8k->clock != NULL)
-        clk = *emu8k->clock;
-    else if (emu8k->emu10k1_fxsends)
-        clk = (sound_pos_global * emu8k->freq) / SOUND_FREQ;
-    else
-        clk = wavetable_pos_global;
+    const int clk = (emu8k->clock != NULL) ? *emu8k->clock : wavetable_pos_global;
 
     if (!emu8k->state_dump) {
         const int before = emu8k->pos;
