@@ -1393,6 +1393,10 @@ extern int             machine_at_m558_init(const machine_t *);
 
 /* m_at_sockets7.c */
 /* ALi ALADDiN V */
+#ifdef EMU_DEVICE_H
+extern const device_t  acerv70ma_device;
+#endif
+extern int             machine_at_acerv70ma_init(const machine_t *);
 extern int             machine_at_p5a_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  cobalt3k_carmel_device;
