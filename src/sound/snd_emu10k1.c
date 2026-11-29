@@ -236,6 +236,7 @@ typedef struct _emu10k1_ {
         atomic_int sleeping;        /* DSP thread stopped spinning and waits on its event */
     } dsp;
 
+    void      *src; /* sound source, at the card's 48 kHz */
     pc_timer_t poll_timer;
     uint64_t   timer_latch;
 
@@ -2911,7 +2912,7 @@ static void
 emu10k1_put_buffer(int16_t *buffer, int len, void *priv)
 {
     emu10k1_t *dev      = (emu10k1_t *) priv;
-    int        cap_rate = al_capture_get_rate();
+    int        cap_rate = sound_backend_input_get_rate();
 
     dev->in_rate = (cap_rate > 0) ? cap_rate : SOUND_FREQ;
 
@@ -2992,8 +2993,9 @@ emu10k1_init(const device_t *info)
     emu10k1_speed_changed(dev);
     timer_advance_u64(&dev->poll_timer, dev->timer_latch);
 
-    /* Initialize playback handler and CD audio filter. */
-    sound_add_handler(emu10k1_get_buffer, dev);
+    /* Initialize the sound source, which clocks the voices and DSP, and the CD audio filter. */
+    dev->src         = sound_source_add_stream(I_NORMAL, emu10k1_get_buffer, dev); /* 48 kHz */
+    dev->emu8k.clock = sound_source_get_pos_ptr(dev->src);
     sound_set_cd_audio_filter(emu10k1_filter_cd_audio, dev);
 
     /* Initialize audio input. The AC97 ADC runs all the time. */
@@ -3070,6 +3072,7 @@ emu10k1_close(void *priv)
     emu10k1_log("EMU10K1: close()\n");
 
     sound_in_stop_input();
+    sound_source_remove(dev->src);
 
 #ifdef EMU10K1_SAMPLE_DUMP
     for (int i = 0; i < (sizeof(sample_dump_f) / sizeof(sample_dump_f[0])); i++) {

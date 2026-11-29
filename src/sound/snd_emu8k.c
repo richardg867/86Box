@@ -155,15 +155,10 @@ typedef struct emu8k_worker_t {
 
 static void emu8k_run(emu8k_t *emu8k);
 
-/* The EMU8000 runs on the wavetable clock, while the EMU10K1 runs on the sound clock at its own rate. */
 static inline int
 emu8k_clock(const emu8k_t *emu8k)
 {
-    if (emu8k->clock != NULL)
-        return *emu8k->clock;
-    if (emu8k->emu10k1_fxsends)
-        return (sound_pos_global * emu8k->freq) / SOUND_FREQ;
-    return wavetable_pos_global;
+    return (emu8k->clock != NULL) ? *emu8k->clock : wavetable_pos_global;
 }
 
 /* cubic and linear tables resolution. Note: higher than 10 does not improve the result. */
