@@ -358,6 +358,7 @@ static const int record_buffer_sizes[] = {
 
 static uint16_t emu10k1_readw(uint16_t addr, void *priv);
 static uint32_t emu10k1_readl(uint16_t addr, void *priv);
+static void     emu10k1_writeb_io(uint16_t addr, uint8_t val, void *priv);
 static void     emu10k1_writew(uint16_t addr, uint16_t val, void *priv);
 static void     emu10k1_writel(uint16_t addr, uint32_t val, void *priv);
 
@@ -2051,6 +2052,10 @@ indirect_reg:
             }
             break;
 
+        case 0x18: /* MUDATA and MUSTAT, not TIMER */
+            ret = emu10k1_readw(addr, priv);
+            break;
+
         default: /* 8/16-bit registers or unaligned operation */
 readl_fallback:
             emu10k1_log_push();
@@ -2129,8 +2134,9 @@ emu10k1_write_voice16(emu10k1_t *dev, int reg, int high, uint16_t val)
     }
 }
 
+/* One byte lane of a write to the I/O registers, as part of a whole register write. */
 static void
-emu10k1_writeb(uint16_t addr, uint8_t val, void *priv)
+emu10k1_writeb_io(uint16_t addr, uint8_t val, void *priv)
 {
     emu10k1_t *dev = (emu10k1_t *) priv;
     addr &= 0x1f;
@@ -2281,14 +2287,6 @@ emu10k1_writeb(uint16_t addr, uint8_t val, void *priv)
             val &= 0x7f;
             break;
 
-        case 0x1c ... 0x1d: /* 16-bit registers */
-            emu10k1_log_push();
-            if (!(addr & 1))
-                emu10k1_writew(addr & ~0x01, val | (emu10k1_readw(addr, priv) & 0xff00), priv);
-            else
-                emu10k1_writew(addr & ~0x01, (val << 8) | (emu10k1_readw(addr & ~0x01, priv) & 0x00ff), priv);
-            emu10k1_log_pop();
-            return;
 
         case 0x14: /* HCFG[7:0] */
             dev->emu8k.emu10k1_cache_locked = !!(val & 0x08); /* HCFG_LOCKSOUNDCACHE */
@@ -2303,6 +2301,39 @@ emu10k1_writeb(uint16_t addr, uint8_t val, void *priv)
     }
 
     dev->io_regs[addr] = val;
+}
+
+/* Reads honor byte enables, but writes mostly don't: a partial write writes the whole
+   register, with the bytes not written taken from whatever is on the bus, which varies
+   by host and from one write to the next. Those bytes are made zero here. As measured
+   on an SB0220:
+   - PTR: the channel is written with byte 0, the address only with bytes 2 and 3 together.
+   - DATA, INTE and HCFG (32-bit), TIMER and AC97DATA (16-bit): the whole register.
+   - IPR: not measured, but with write 1 to clear, zero bytes change nothing either way.
+   - TIMER only responds at 0x1A: a doubleword access at 0x18 neither reads nor writes it.
+   - A doubleword write at 0x1C writes AC97DATA to the address before the write. */
+static void
+emu10k1_writeb(uint16_t addr, uint8_t val, void *priv)
+{
+    addr &= 0x1f;
+    switch (addr) {
+        case 0x02 ... 0x03: /* PTR_ADDRESS */
+            return;
+
+        case 0x0c ... 0x0f: /* INTE */
+        case 0x14 ... 0x17: /* HCFG */
+            emu10k1_writel(addr & ~0x03, (uint32_t) val << ((addr & 3) << 3), priv);
+            return;
+
+        case 0x1a ... 0x1b: /* TIMER */
+        case 0x1c ... 0x1d: /* AC97DATA */
+            emu10k1_writew(addr & ~0x01, (uint16_t) (val << ((addr & 1) << 3)), priv);
+            return;
+
+        default:
+            emu10k1_writeb_io(addr, val, priv);
+            return;
+    }
 }
 
 static void
@@ -2345,11 +2376,25 @@ emu10k1_writew(uint16_t addr, uint16_t val, void *priv)
             }
             break;
 
-        default: /* 8-bit registers or unaligned operation */
+        case 0x0c: /* INTE */
+        case 0x0e:
+        case 0x14: /* HCFG */
+        case 0x16:
+            emu10k1_log_push();
+            emu10k1_writel(addr & ~0x03, (uint32_t) val << ((addr & 2) << 3), priv);
+            emu10k1_log_pop();
+            break;
+
+        default: /* 8/16-bit registers or unaligned operation */
 writew_fallback:
             emu10k1_log_push();
-            emu10k1_writeb(addr, val, priv);
-            emu10k1_writeb(addr + 1, val >> 8, priv);
+            if (addr & 1) { /* unaligned: two separate bytes */
+                emu10k1_writeb(addr, val, priv);
+                emu10k1_writeb(addr + 1, val >> 8, priv);
+            } else {
+                emu10k1_writeb_io(addr, val, priv);
+                emu10k1_writeb_io(addr + 1, val >> 8, priv);
+            }
             emu10k1_log_pop();
             break;
     }
@@ -2574,6 +2619,22 @@ emu10k1_writel(uint16_t addr, uint32_t val, void *priv)
             if ((reg >= 0x400) && (reg <= 0x7ff)) /* microcode */
                 emu10k1_dsp_code_changed(dev, (reg - 0x400) >> 1);
             return;
+
+        case 0x00: /* PTR */
+        case 0x08: /* IPR */
+        case 0x0c: /* INTE */
+        case 0x14: /* HCFG */
+            emu10k1_log_push();
+            for (i = 0; i < 4; i++)
+                emu10k1_writeb_io(addr + i, val >> (i << 3), priv);
+            emu10k1_log_pop();
+            break;
+
+        case 0x18: /* MUDATA and MUCMD, not TIMER */
+            emu10k1_log_push();
+            emu10k1_writew(addr, val, priv);
+            emu10k1_log_pop();
+            break;
 
         default: /* 8/16-bit registers or unaligned operation */
 writel_fallback:
