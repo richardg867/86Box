@@ -3165,6 +3165,13 @@ emu10k1_voice_update(emu8k_t *emu8k, int c, int new_pos)
             }
         }
 
+        /* CPF_STOP only holds while the voice's stop on loop end bit is set: it is
+           cleared on the next service otherwise, whether it was written by the host
+           or set at the loop end. Clearing SOLE is how drivers start several voices
+           at once, after setting it and CPF_STOP on all of them. */
+        if (CPF_10K1_STOP(emu_voice->cpf) && !(*(emu8k->sole) & (1ULL << c)))
+            emu_voice->cpf &= ~0x00004000;
+
         emu_voice->cpf_curr_pitch = CPF_10K1_STOP(emu_voice->cpf) ? 0 : emu_voice->ptrx_pit_target;
         emu8k_voice_latch(emu_voice);
     }
