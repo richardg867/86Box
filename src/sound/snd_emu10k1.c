@@ -2207,12 +2207,13 @@ emu10k1_writeb(uint16_t addr, uint8_t val, void *priv)
             return;
 
         case 0x0d: /* INTE[15:8] */
-            dev->io_regs[addr] = val & 0x3f;
+            /* All of INTE is writable on the EMU10K1. */
+            dev->io_regs[addr] = (dev->type == EMU10K1) ? val : (val & 0x3f);
             emu10k1_update_irqs(dev);
             return;
 
         case 0x0e: /* INTE[23:16] */
-            dev->io_regs[addr] = val & ((dev->type == EMU10K1) ? 0xf8 : 0xfb);
+            dev->io_regs[addr] = (dev->type == EMU10K1) ? val : (val & 0xfb);
             emu10k1_update_irqs(dev);
             emu10k1_remap_traps(dev);
             return;
