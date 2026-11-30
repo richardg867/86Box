@@ -394,17 +394,21 @@ emu10k1_dsp_saturate(emu10k1_dsp_state_t *st, int64_t i)
     return i;
 }
 
+/* The borrow flag of the sum r = a + b is the inverse of its carry out of the sign bits:
+   set if a and b are both positive or zero, never if both are negative, and if their
+   signs differ, set if r is negative. */
+static inline uint32_t
+emu10k1_dsp_borrow(int64_t a, int64_t b, int64_t r)
+{
+    return (uint32_t) ((((uint64_t) ~a & (uint64_t) ~b) | (((uint64_t) a ^ (uint64_t) b) & (uint64_t) r)) >> 63) << 1; /* B */
+}
+
 static inline int64_t
 emu10k1_dsp_add(emu10k1_dsp_state_t *st, int64_t a, int64_t b)
 {
-    /* The borrow flag follows this truth table:
-       1) a + b = always set
-       2) a + -b = a < abs(b)
-       3) -a + b = b < abs(a)
-       4) -a + -b = never set */
-    if (((a >= 0) && (b >= 0)) || ((a >= 0) && (b < 0) && (a < llabs(b))) || ((a < 0) && (b >= 0) && (b < llabs(a))))
-        st->flags |= 0x02; /* B */
-    return a + b;
+    int64_t ret = a + b;
+    st->flags |= emu10k1_dsp_borrow(a, b, ret);
+    return ret;
 }
 
 /* The accumulator is a fixed point value with 31 bits of fraction, which keeps the bits
@@ -419,8 +423,7 @@ emu10k1_dsp_mac(emu10k1_dsp_state_t *st, int64_t a, uint32_t afrac, int64_t prod
     st->frac      = frac & 0x7fffffff;
 
     /* Borrow flag as with emu10k1_dsp_add, at full precision. */
-    if (((a >= 0) && (prod >= 0)) || (((a >= 0) != (prod >= 0)) && (ret < 0)))
-        st->flags |= 0x02; /* B */
+    st->flags |= emu10k1_dsp_borrow(a, prod, ret);
     return ret;
 }
 
