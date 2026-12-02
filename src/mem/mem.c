@@ -104,6 +104,10 @@ uintptr_t readlookup2[2097152] = { 0 };
    get_phys_noabrt() made (the emulator checking a block's pages) or one a
    remapping read handler made (its RAM page is not the bus page). */
 static uint8_t readlookup_fetch[1048576];
+/* Read entries whose RAM page is not the bus page (a remapping read handler's
+   or get_phys()'s for remapped RAM): get_phys() and get_phys_noabrt() walk
+   for them rather than take the entry's RAM address for the bus address. */
+uint8_t readlookup_moved[1048576];
 uintptr_t writelookup2[1048576] = { 0 };
 
 
@@ -1236,8 +1240,10 @@ mem_addr_translate(uint32_t addr, uint32_t chunk_start, uint32_t len)
     return chunk_start + (addr & mask);
 }
 
+/* For RAM the processor sees at bus address phys but which is stored at
+   ram[ram_addr], as addwritelookup_remapped(). */
 void
-addreadlookup(uint32_t virt, uint32_t phys)
+addreadlookup_remapped(uint32_t virt, uint32_t phys, uint32_t ram_addr)
 {
     uint32_t large_offset = is_compare ? 1048576 : 0;
     uint32_t small_offset = is_compare ? 256 : 0;
@@ -1285,9 +1291,11 @@ addreadlookup(uint32_t virt, uint32_t phys)
 
     /* Held when the page's own walk says ring 3 may not read it; the bit
        below, from the last walk alone, stays what it was. */
-    ptr = (uintptr_t) &ram[(uintptr_t) (phys & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
-    if (!large_offset)
+    ptr = (uintptr_t) &ram[(uintptr_t) (ram_addr & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
+    if (!large_offset) {
         readlookup_fetch[index] = (cr0 >> 31) && (mmu_walk_frame_of(virt) == (uint64_t) ((ptr + (virt & ~0xfff)) - (uintptr_t) ram));
+        readlookup_moved[index] = !!((phys ^ ram_addr) & ~0xfff);
+    }
     if (cpl_override && (CPL == 3) && mmu_walk_denies(virt, 4)) {
         readlookup_held_ptr[cur_rln]  = ptr;
         readlookup_held[index]        = cur_rln + 1;
@@ -1313,6 +1321,12 @@ addreadlookup(uint32_t virt, uint32_t phys)
         readl_used[is_compare]++;
 
     cycles -= 9;
+}
+
+void
+addreadlookup(uint32_t virt, uint32_t phys)
+{
+    addreadlookup_remapped(virt, phys, phys);
 }
 
 void
@@ -1501,13 +1515,13 @@ mem_read_misaligned_cycles(uint32_t addr)
     return timing_misaligned;
 }
 
-/* addreadlookup() for an entry the processor did not make. */
+/* addreadlookup_remapped() for an entry the processor did not make. */
 void
-addreadlookup_quiet(uint32_t virt, uint32_t phys)
+addreadlookup_quiet(uint32_t virt, uint32_t phys, uint32_t ram_addr)
 {
     const int fresh = (readlookup2[virt >> 12] == (uintptr_t) LOOKUP_INV) && !is_compare;
 
-    addreadlookup(virt, phys);
+    addreadlookup_remapped(virt, phys, ram_addr);
     if (fresh)
         readlookup_fetch[virt >> 12] = 0;
 }
@@ -3801,54 +3815,60 @@ mem_write_raml(uint32_t addr, uint32_t val, UNUSED(void *priv))
 static uint8_t
 mem_read_remapped(uint32_t addr, UNUSED(void *priv))
 {
-    addr = 0xA0000 + (addr - remap_start_addr);
+    uint32_t oldaddr = addr;
+    addr             = 0xA0000 + (addr - remap_start_addr);
     if (cpu_use_exec)
-        addreadlookup(mem_logical_addr, addr);
+        addreadlookup_remapped(mem_logical_addr, oldaddr, addr);
     return ram[addr];
 }
 
 static uint16_t
 mem_read_remappedw(uint32_t addr, UNUSED(void *priv))
 {
-    addr = 0xA0000 + (addr - remap_start_addr);
+    uint32_t oldaddr = addr;
+    addr             = 0xA0000 + (addr - remap_start_addr);
     if (cpu_use_exec)
-        addreadlookup(mem_logical_addr, addr);
+        addreadlookup_remapped(mem_logical_addr, oldaddr, addr);
     return *(uint16_t *) &ram[addr];
 }
 
 static uint32_t
 mem_read_remappedl(uint32_t addr, UNUSED(void *priv))
 {
-    addr = 0xA0000 + (addr - remap_start_addr);
+    uint32_t oldaddr = addr;
+    addr             = 0xA0000 + (addr - remap_start_addr);
     if (cpu_use_exec)
-        addreadlookup(mem_logical_addr, addr);
+        addreadlookup_remapped(mem_logical_addr, oldaddr, addr);
     return *(uint32_t *) &ram[addr];
 }
 
 static uint8_t
 mem_read_remapped2(uint32_t addr, UNUSED(void *priv))
 {
-    addr = 0xD0000 + (addr - remap_start_addr2);
+    uint32_t oldaddr = addr;
+    addr             = 0xD0000 + (addr - remap_start_addr2);
     if (cpu_use_exec)
-        addreadlookup(mem_logical_addr, addr);
+        addreadlookup_remapped(mem_logical_addr, oldaddr, addr);
     return ram[addr];
 }
 
 static uint16_t
 mem_read_remappedw2(uint32_t addr, UNUSED(void *priv))
 {
-    addr = 0xD0000 + (addr - remap_start_addr2);
+    uint32_t oldaddr = addr;
+    addr             = 0xD0000 + (addr - remap_start_addr2);
     if (cpu_use_exec)
-        addreadlookup(mem_logical_addr, addr);
+        addreadlookup_remapped(mem_logical_addr, oldaddr, addr);
     return *(uint16_t *) &ram[addr];
 }
 
 static uint32_t
 mem_read_remappedl2(uint32_t addr, UNUSED(void *priv))
 {
-    addr = 0xD0000 + (addr - remap_start_addr2);
+    uint32_t oldaddr = addr;
+    addr             = 0xD0000 + (addr - remap_start_addr2);
     if (cpu_use_exec)
-        addreadlookup(mem_logical_addr, addr);
+        addreadlookup_remapped(mem_logical_addr, oldaddr, addr);
     return *(uint32_t *) &ram[addr];
 }
 
