@@ -194,7 +194,7 @@ typedef struct _emu10k1_ {
     double   in_gain[3];     /* left, right, mic */
 
     struct {
-        int64_t  acc;  /* claims to be 67-bit in hardware: an integer part... */
+        int64_t  acc;  /* 67-bit in hardware: a 36-bit integer part... */
         uint32_t frac; /* ...with 31 bits of fraction */
         uint32_t regs[256];
         atomic_uint code_dirty[16]; /* instructions changed since they were last decoded, one bit each */
@@ -404,6 +404,13 @@ emu10k1_dsp_borrow(int64_t a, int64_t b, int64_t r)
     return (uint32_t) ((((uint64_t) ~a & (uint64_t) ~b) | (((uint64_t) a ^ (uint64_t) b) & (uint64_t) r)) >> 63) << 1; /* B */
 }
 
+/* The accumulator's integer part is 36 bits wide and wraps around. */
+static inline int64_t
+emu10k1_dsp_wrap(int64_t i)
+{
+    return (int64_t) ((uint64_t) i << 28) >> 28;
+}
+
 static inline int64_t
 emu10k1_dsp_add(emu10k1_dsp_state_t *st, int64_t a, int64_t b)
 {
@@ -425,7 +432,7 @@ emu10k1_dsp_mac(emu10k1_dsp_state_t *st, int64_t a, uint32_t afrac, int64_t prod
 
     /* Borrow flag as with emu10k1_dsp_add, at full precision. */
     st->flags |= emu10k1_dsp_borrow(a, prod, ret);
-    return ret;
+    return emu10k1_dsp_wrap(ret);
 }
 
 static inline __attribute__((always_inline)) int32_t
@@ -513,7 +520,7 @@ emu10k1_dsp_opACC3(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 {
     /* X and Y are added first without borrow flag calculation, then A is added
        to X+Y with borrow flag calculation. The accumulator keeps A's fraction. */
-    st->acc  = emu10k1_dsp_add(st, a, (int64_t) x + y);
+    st->acc  = emu10k1_dsp_wrap(emu10k1_dsp_add(st, a, (int64_t) x + y));
     st->frac = st->afrac;
     return emu10k1_dsp_saturate(st, st->acc);
 }
@@ -543,7 +550,7 @@ emu10k1_dsp_opTSTNEG(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
     /* For the 3 test operations, the operands are subtracted
        into the accumulator and the comparison is done on that.
        The borrow flag is set if the accumulator is negative. */
-    st->acc  = a - y;
+    st->acc  = emu10k1_dsp_wrap(a - y);
     st->frac = st->afrac;
     if (st->acc < 0) {
         x = ~x;
@@ -555,7 +562,7 @@ emu10k1_dsp_opTSTNEG(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 static inline __attribute__((always_inline)) int32_t
 emu10k1_dsp_opLIMIT(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 {
-    st->acc  = a - y;
+    st->acc  = emu10k1_dsp_wrap(a - y);
     st->frac = st->afrac;
     if (st->acc < 0) {
         st->flags |= 0x02; /* B */
@@ -567,7 +574,7 @@ emu10k1_dsp_opLIMIT(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 static inline __attribute__((always_inline)) int32_t
 emu10k1_dsp_opLIMIT1(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 {
-    st->acc  = a - y;
+    st->acc  = emu10k1_dsp_wrap(a - y);
     st->frac = st->afrac;
     if (st->acc < 0) {
         st->flags |= 0x02; /* B */
