@@ -204,12 +204,12 @@ typedef struct _emu10k1_ {
             uint32_t fill[3];   /* below the shift set from the sign as in fill */
             uint16_t src[3];
             uint16_t wo_cmp[3]; /* DSP address read back as the last written value, or none */
+            uint16_t fwd_a;     /* DSP address A reads back as written two instructions before, or none */
             uint8_t  shift[3];
             uint8_t  op;
             uint8_t  amode;     /* EMU10K1_DSP_A_* */
             uint8_t  special;   /* EMU10K1_DSP_SPECIAL_* */
             uint16_t dst;       /* result: *dst = (*dst & dkeep) | ((rval >> dshift) & dmask) */
-            uint16_t wo_set;    /* DSP address recorded as the last written one, or none */
             uint32_t dkeep;
             uint32_t dmask;
             uint8_t  dshift;
@@ -217,6 +217,7 @@ typedef struct _emu10k1_ {
             uint16_t run_end;     /* end of the constant-only run this instruction starts, or 0 */
             int16_t  run_sat;     /* last instruction of the run that saturates, or -1 */
             uint8_t  const_flags; /* flags this constant-only instruction leaves */
+            int32_t  const_rval;  /* and the result it writes */
             uint32_t run_flags;
             int64_t  run_acc;
             uint32_t run_frac;
@@ -224,6 +225,8 @@ typedef struct _emu10k1_ {
         uint32_t etram_mask;
         uint16_t itram[8192]; /* internal TRAM */
         int      skip; /* instructions left to skip from the start of the next pass */
+        uint16_t pipe_r[2]; /* DSP addresses the last two instructions wrote, the last first, or none */
+        uint32_t pipe_v[2]; /* and the values they wrote */
         int      interrupt;
         int      etram_access; /* external TRAM accessed on this run */
         int      pause : 1, stop : 1;
@@ -1277,21 +1280,30 @@ emu10k1_dsp_decode_insn(emu10k1_t *dev, int pc)
     else
         dev->dsp.code[pc].amode = EMU10K1_DSP_A_NORMAL;
 
+    /* A also reads back the result written two instructions before to its
+       address, if that instruction wasn't skipped: on MACMV, which moves A
+       as read earlier than it is read for arithmetic, at any address (and
+       never the result written by the previous instruction), on anything
+       else at the addresses that are not storage, being constants, the
+       noise generators, the interrupt register, DBAC or unmapped. */
+    if (op == 0x07) {
+        dev->dsp.code[pc].fwd_a     = a;
+        dev->dsp.code[pc].wo_cmp[0] = EMU10K1_DSP_WO_NEVER;
+    } else if (((a >= 0x40) && (a <= 0x55)) || ((a >= 0x58) && (a <= 0xff))) {
+        dev->dsp.code[pc].fwd_a = a;
+    } else {
+        dev->dsp.code[pc].fwd_a = EMU10K1_DSP_WO_NEVER;
+    }
+
     /* Result operand. */
-    uint32_t *word   = &dev->dsp.sink;
-    uint32_t  keep   = 0x00000000;
-    uint32_t  mask   = 0xffffffff;
-    int       shift  = 0;
-    int       wo_set = EMU10K1_DSP_WO_NONE;
+    uint32_t *word  = &dev->dsp.sink;
+    uint32_t  keep  = 0x00000000;
+    uint32_t  mask  = 0xffffffff;
+    int       shift = 0;
     switch (r) {
         case 0x00 ... 0x3f: /* external and FX bus inputs and outputs */
             /* Inputs can't be written: either address writes the output. */
             word = &dev->dsp.regs[0x20 | (r & 0x1f)];
-            fallthrough;
-
-        case 0x80 ... 0xff: /* unmapped */
-            /* Save last written value for special read handling. */
-            wo_set = r;
             break;
 
         case 0x5a: /* interrupt register */
@@ -1304,20 +1316,18 @@ emu10k1_dsp_decode_insn(emu10k1_t *dev, int pc)
 
         case 0x200 ... 0x2ff: /* TRAM data */
             /* Justified to most significant bit from the DSP's point of view. */
-            word   = &dev->indirect_regs[r];
-            mask   = 0x000fffff;
-            shift  = 12;
-            wo_set = r;
+            word  = &dev->indirect_regs[r];
+            mask  = 0x000fffff;
+            shift = 12;
             break;
 
         case 0x300 ... 0x3ff: /* TRAM address */
             /* Justified to second most significant bit from the DSP's point of view.
                The opcode in the upper bits is inaccessible and must be kept intact. */
-            word   = &dev->indirect_regs[r];
-            keep   = 0xfff00000;
-            mask   = 0x000fffff;
-            shift  = 11;
-            wo_set = r;
+            word  = &dev->indirect_regs[r];
+            keep  = 0xfff00000;
+            mask  = 0x000fffff;
+            shift = 11;
             break;
 
         default: /* not writable */
@@ -1328,14 +1338,16 @@ emu10k1_dsp_decode_insn(emu10k1_t *dev, int pc)
     dev->dsp.code[pc].dkeep  = keep;
     dev->dsp.code[pc].dmask  = mask;
     dev->dsp.code[pc].dshift = shift;
-    dev->dsp.code[pc].wo_set = wo_set;
 }
 
 /* Instructions that only read constants and write nowhere always leave the
-   same accumulator and flags behind, which depend on nothing before them.
-   A run of them can be replaced by the state the last one leaves, plus what
-   the others leave in the debug register; this is common in the unused part
-   of a program. Each instruction's run data is derived from its own and the
+   same accumulator and flags behind, which depend on nothing before them,
+   unless the two instructions before wrote other values to the constants
+   they read as A, which is checked when a run is entered. A run of them can
+   be replaced by the state the last one leaves (and the results the last
+   two write, for later instructions to read back), plus what the others
+   leave in the debug register; this is common in the unused part of a
+   program. Each instruction's run data is derived from its own and the
    next instruction's, so an instruction must be analyzed after the next one.
    Returns whether the instruction is part of a run. */
 static int
@@ -1355,8 +1367,18 @@ emu10k1_dsp_analyze_run(emu10k1_t *dev, int pc)
 
     emu10k1_dsp_state_t st   = { .acc = 0, .flags = 0, .skip = 0 };
     int32_t             rval = emu10k1_dsp_op(&st, op, (int32_t) dev->dsp.regs[a], dev->dsp.regs[x], dev->dsp.regs[y]);
+
+    /* A constant written over with a different value would be read back as A two
+       instructions later, so such an instruction is left out of runs; then all
+       the values read back as A within a run are the constants themselves. */
+    if ((r <= 0x55) && (rval != (int32_t) dev->dsp.regs[r])) {
+        dev->dsp.code[pc].run_end = 0;
+        return 0;
+    }
+
     st.flags |= ((rval < -0x40000000) || (rval >= 0x40000000)) | ((rval < 0) << 2) | ((rval == 0) << 3);
     dev->dsp.code[pc].const_flags = st.flags;
+    dev->dsp.code[pc].const_rval  = rval;
     if ((pc == 0x1ff) || !dev->dsp.code[pc + 1].run_end) { /* last instruction of a run */
         dev->dsp.code[pc].run_end   = pc + 1;
         dev->dsp.code[pc].run_sat   = (st.flags & 0x10) ? pc : -1;
@@ -1524,15 +1546,23 @@ emu10k1_dsp_run(emu10k1_t *dev)
     int                 step_pc     = regs[0x52] & 0x1ff; /* DBG reports the flags this instruction leaves, */
     int                 step_flags  = -1;
     int                 sat_pc      = -1; /* and the last instruction that saturated */
-    uint32_t            last_wo_reg = EMU10K1_DSP_WO_NONE;
-    uint32_t            last_wo_val = 0;
+    uint32_t            p1_reg      = dev->dsp.pipe_r[0]; /* result written by the previous instruction, */
+    uint32_t            p1_val      = dev->dsp.pipe_v[0];
+    uint32_t            p2_reg      = dev->dsp.pipe_r[1]; /* and by the one before, carried across passes */
+    uint32_t            p2_val      = dev->dsp.pipe_v[1];
     int                 pc          = 0;
     int                 tram_access = 0; /* next TRAM access, see EMU10K1_TRAM_ACCESS_PC */
     int                 tram_pc     = EMU10K1_TRAM_ACCESS_PC(0);
 
-    /* Go on skipping from the previous pass. */
-    if (UNLIKELY(st.skip))
+    /* Go on skipping from the previous pass. Skipped instructions write nothing. */
+    if (UNLIKELY(st.skip)) {
         pc = emu10k1_dsp_skip_start(dev, 0, &st.skip);
+        if (pc > 0) {
+            p2_reg = (pc > 1) ? EMU10K1_DSP_WO_NONE : p1_reg;
+            p2_val = p1_val;
+            p1_reg = EMU10K1_DSP_WO_NONE;
+        }
+    }
 
     while (pc < 0x200) {
         /* Make the TRAM accesses due before this instruction. */
@@ -1549,8 +1579,11 @@ emu10k1_dsp_run(emu10k1_t *dev)
         int32_t                         xval;
         int32_t                         yval;
 
-        /* Execute a run of constant-only instructions in one go. */
-        if (insn->run_end && !st.skip) {
+        /* Execute a run of constant-only instructions in one go, unless the
+           results its first two instructions read back as A are not the constants. */
+        if (insn->run_end && !st.skip && ((insn->fwd_a != p2_reg) || (p2_val == dev->dsp.regs[insn->fwd_a])) &&
+            ((insn->run_end == (pc + 1)) || (insn[1].fwd_a != p1_reg) || (p1_val == dev->dsp.regs[insn[1].fwd_a]))) {
+            const typeof(dev->dsp.code[0]) *last = &dev->dsp.code[insn->run_end - 1];
             st.acc              = insn->run_acc;
             st.frac             = insn->run_frac;
             st.flags            = insn->run_flags;
@@ -1559,38 +1592,47 @@ emu10k1_dsp_run(emu10k1_t *dev)
                 sat_pc = insn->run_sat;
             if ((step_pc >= pc) && (step_pc < insn->run_end))
                 step_flags = dev->dsp.code[step_pc].const_flags;
-            last_wo_reg = EMU10K1_DSP_WO_NONE;
-            pc                  = insn->run_end;
+            if (last == insn) {
+                p2_reg = p1_reg;
+                p2_val = p1_val;
+            } else {
+                p2_reg = last[-1].r;
+                p2_val = last[-1].const_rval;
+            }
+            p1_reg = last->r;
+            p1_val = last->const_rval;
+            pc     = insn->run_end;
             continue;
         }
 
         /* Read operands. */
         if (LIKELY(!(insn->special & (EMU10K1_DSP_SPECIAL_RNG_A | EMU10K1_DSP_SPECIAL_RNG_X | EMU10K1_DSP_SPECIAL_RNG_Y)))) {
-            aval = (int32_t) ((insn->wo_cmp[0] == last_wo_reg) ? last_wo_val : EMU10K1_DSP_OPND(0));
-            xval = (insn->wo_cmp[1] == last_wo_reg) ? last_wo_val : EMU10K1_DSP_OPND(1);
-            yval = (insn->wo_cmp[2] == last_wo_reg) ? last_wo_val : EMU10K1_DSP_OPND(2);
+            aval = (int32_t) EMU10K1_DSP_OPND(0);
+            xval = EMU10K1_DSP_OPND(1);
+            yval = EMU10K1_DSP_OPND(2);
         } else {
             /* The random number generators are read in operand order. */
             aval = (int32_t) ((insn->special & EMU10K1_DSP_SPECIAL_RNG_A) ? (random_generate() << 12) : EMU10K1_DSP_OPND(0));
             xval = (insn->special & EMU10K1_DSP_SPECIAL_RNG_X) ? (random_generate() << 12) : EMU10K1_DSP_OPND(1);
             yval = (insn->special & EMU10K1_DSP_SPECIAL_RNG_Y) ? (random_generate() << 12) : EMU10K1_DSP_OPND(2);
-            if (insn->wo_cmp[0] == last_wo_reg)
-                aval = (int32_t) last_wo_val;
-            if (insn->wo_cmp[1] == last_wo_reg)
-                xval = last_wo_val;
-            if (insn->wo_cmp[2] == last_wo_reg)
-                yval = last_wo_val;
         }
         if (UNLIKELY(insn->special & EMU10K1_DSP_SPECIAL_FILL)) {
-            /* TRAM data: the bits below the 20-bit value are filled from its sign (not on a read-back of the last write). */
-            if (insn->wo_cmp[0] != last_wo_reg)
-                aval = (int32_t) (aval | (((int32_t) aval >> 31) & insn->fill[0]));
-            if (insn->wo_cmp[1] != last_wo_reg)
-                xval |= (xval >> 31) & insn->fill[1];
-            if (insn->wo_cmp[2] != last_wo_reg)
-                yval |= (yval >> 31) & insn->fill[2];
+            /* TRAM data: the bits below the 20-bit value are filled from its sign. */
+            aval = (int32_t) (aval | (((int32_t) aval >> 31) & insn->fill[0]));
+            xval |= (xval >> 31) & insn->fill[1];
+            yval |= (yval >> 31) & insn->fill[2];
         }
-        last_wo_reg = EMU10K1_DSP_WO_NONE;
+
+        /* Results read back, as they were written: the one written two instructions
+           before (A only), then the one written by the previous instruction. */
+        if (UNLIKELY(insn->fwd_a == p2_reg))
+            aval = (int32_t) p2_val;
+        if (UNLIKELY(insn->wo_cmp[0] == p1_reg))
+            aval = (int32_t) p1_val;
+        if (UNLIKELY(insn->wo_cmp[1] == p1_reg))
+            xval = p1_val;
+        if (UNLIKELY(insn->wo_cmp[2] == p1_reg))
+            yval = p1_val;
 
         /* The A operand has some special cases which read as 0 if not fulfilled. */
         st.afrac = 0;
@@ -1625,9 +1667,11 @@ emu10k1_dsp_run(emu10k1_t *dev)
         /* A skipped instruction only calculates the accumulator: it
            leaves the flags alone, writes no result and doesn't skip. */
         if (UNLIKELY(skipped)) {
-            st.flags    = prev_flags;
-            st.skip     = skipped - 1;
-            last_wo_reg = EMU10K1_DSP_WO_NONE;
+            st.flags = prev_flags;
+            st.skip  = skipped - 1;
+            p2_reg   = p1_reg;
+            p2_val   = p1_val;
+            p1_reg   = EMU10K1_DSP_WO_NONE;
             pc++;
             continue;
         }
@@ -1652,10 +1696,12 @@ emu10k1_dsp_run(emu10k1_t *dev)
         if (UNLIKELY(pc == step_pc))
             step_flags = st.flags;
 
-        /* Write result operand, saving the last written value for special read handling. */
+        /* Write result operand, saving the value written for reading back. */
         regs[insn->dst] = (regs[insn->dst] & insn->dkeep) | ((uint32_t) (rval >> insn->dshift) & insn->dmask);
-        last_wo_reg     = insn->wo_set;
-        last_wo_val     = rval;
+        p2_reg          = p1_reg;
+        p2_val          = p1_val;
+        p1_reg          = insn->r;
+        p1_val          = rval;
         if (UNLIKELY(insn->special & EMU10K1_DSP_SPECIAL_INT) && (rval & 0x80000000))
             dev->dsp.interrupt = 1;
 
@@ -1663,8 +1709,11 @@ emu10k1_dsp_run(emu10k1_t *dev)
         if (UNLIKELY(st.skip)) {
             int first = pc + 1;
             pc        = emu10k1_dsp_skip_start(dev, first, &st.skip);
-            if (pc != first)
-                last_wo_reg = EMU10K1_DSP_WO_NONE;
+            if (pc > first) {
+                p2_reg = (pc > (first + 1)) ? EMU10K1_DSP_WO_NONE : p1_reg;
+                p2_val = p1_val;
+                p1_reg = EMU10K1_DSP_WO_NONE;
+            }
         } else {
             pc++;
         }
@@ -1676,9 +1725,13 @@ emu10k1_dsp_run(emu10k1_t *dev)
     if (dev->dsp.etram_access)
         mem_mapping_unlock();
 
-    dev->dsp.acc   = st.acc;
-    dev->dsp.frac  = st.frac;
-    dev->dsp.skip  = st.skip;
+    dev->dsp.acc       = st.acc;
+    dev->dsp.frac      = st.frac;
+    dev->dsp.skip      = st.skip;
+    dev->dsp.pipe_r[0] = p1_reg;
+    dev->dsp.pipe_v[0] = p1_val;
+    dev->dsp.pipe_r[1] = p2_reg;
+    dev->dsp.pipe_v[1] = p2_val;
 
     /* Update the debug register status fields. */
     uint32_t debug = regs[0x52];
@@ -3058,6 +3111,7 @@ emu10k1_init(const device_t *info)
     dev->pagemask = (dev->type == EMU10K1) ? 8191 : 4095;
     memcpy(&dev->dsp.regs[(dev->type == EMU10K1) ? 0x40 : 0xc0], dsp_constants, sizeof(dsp_constants));
     memcpy(&dev->dsp.regs[(dev->type == EMU10K1) ? 0x60 : 0xe0], dsp_constants, sizeof(dsp_constants)); /* undocumented shadow (unknown on non-EMU10K1) */
+    dev->dsp.pipe_r[0] = dev->dsp.pipe_r[1] = EMU10K1_DSP_WO_NONE;
     dev->dsp.wake_dsp_thread = thread_create_event();
     dev->dsp.thread = thread_create(emu10k1_dsp_thread, dev);
 
