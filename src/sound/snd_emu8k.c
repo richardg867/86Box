@@ -173,6 +173,8 @@ static int64_t freqtable[65536];
  * to convert to current volume. (0 to 65536) */
 static int32_t env_vol_db_to_vol_target[65537];
 static uint32_t emu8k_isa_vol_mantissa[4096];
+/* EMU10K1: the volume target's mantissa over one octave, to 13 bits as the card reads it. */
+static uint32_t emu10k1_vol_mantissa[4096];
 /* Same as above, but to convert amplitude (once rigth shifted) (0 to 65536) to db (0 = 0dBFS, 65535 = -96dbFS and silence ).
  * it is needed so that the delay, attack and hold phase can be added to initial attenuation and tremolo */
 static int32_t env_vol_amplitude_to_db[65537];
@@ -407,16 +409,6 @@ emu8k_mod_attack_value(int32_t phase)
     if (x > 1.0)
         x = 1.0;
     return (int32_t) ((1.0 - pow(1.0 - x, 13.5)) * (double) (1 << 21));
-}
-
-/* One attack step on the EMU10K1, where attack_amount_amp_hz is Q16: the whole step of the EMU8000
-   is up to 22 % short at the slowest rates at 48 kHz. The fraction carries over into the decay. */
-static inline int32_t
-emu10k1_attack_step(emu8k_envelope_t *env)
-{
-    int64_t s      = (int64_t) env->attack_amount_amp_hz + env->ramp_frac;
-    env->ramp_frac = (int32_t) (s & 0xFFFF);
-    return (int32_t) (s >> 16);
 }
 
 /* One decay/release step: ramp_amount_db_oct is Q16. */
@@ -941,6 +933,165 @@ emu8k_voice_sync(emu8k_voice_t *voice, unsigned reg, int high)
         default:
             break;
     }
+}
+
+/* EMU10K1 envelopes, as measured on the card (SB0220, EMU10K1 rev 0a, by reading the
+   registers back against WC). The engine serves two voices per sample, so each voice gets
+   one slot every 32 samples, at the sample where WC[4:0] = voice / 2. A write takes effect
+   at the voice's next slot (one written less than two samples before it waits for the one
+   after on the card; not reproduced).
+
+   The whole state is in the registers. While ATKHLDV/ATKHLDM bit 15 is clear, ENVVOL
+   (volume) and ENVVAL (modulation) count up by one per slot below 8000h (the delay), hold
+   8000h + the attack phase up to BFFFh, and count up by one per slot from C000h to FFFFh
+   (the hold, at full level). The phase goes up by the divisor of the attack rate per slot
+   (see emu8k_rate_divisor), so an attack takes 16384 / divisor slots, and then the register
+   goes to FFFFh less (7Fh - hold) x 128. The slot after FFFFh sets bit 15 of ATKHLDV/ATKHLDM
+   and DCYSUSV/DCYSUSM, and the register becomes the level, FFFFh less the attenuation in
+   1/4096 octave, going down by the divisor of rate + 1 per slot to sustain x 200h, or
+   straight to it from below. The release (DCYSUSV bit 15 written as 1) is the same descent,
+   to the sustain level written with it; before the decay, the next slot only turns the
+   phase into a level first. Writing bit 15 as 0 after the attack restarts the descent from
+   FFFFh, with the slot doing so still setting the targets from the level before.
+
+   The attack phase is a logarithmic curve in five straight segments (emu10k1_attack_level),
+   the volume envelope's attenuation and, as 65536 less that, the modulation envelope's
+   linear value. */
+
+/* The attenuation, in 1/4096 octave, of attack phase 0 to 16384. The EMU8000's curve (see
+   emu8k_isa_attack_attenuation) is twice as steep below phase 512; the EMU10K1's is not, and
+   rounds the top segment the other way. */
+static inline int32_t
+emu10k1_attack_level(uint32_t phase)
+{
+    if (phase >= 8192)
+        return 8192 - (phase >> 1);
+    if (phase >= 4096)
+        return 12288 - phase;
+    if (phase >= 2048)
+        return 24576 - 4 * phase;
+    if (phase >= 1024)
+        return 49152 - 16 * phase;
+    return 65536 - 32 * phase;
+}
+
+/* VTFT's volume target for an attenuation in 1/4096 octave. */
+static inline uint16_t
+emu10k1_volume_target(int32_t att)
+{
+    if (att > 0xF800)
+        return 0;
+    if (att < 1)
+        return 0xFFF0; /* as at 1/4096 octave */
+    return emu10k1_vol_mantissa[att & 0xFFF] >> (att >> 12);
+}
+
+/* One envelope at the voice's slot. Returns the attenuation in 1/4096 octave (65536 is silence). */
+static int32_t
+emu10k1_envelope_step(uint16_t *env, uint16_t *atkhld, uint16_t *dcysus)
+{
+    uint32_t phase;
+    int32_t  level;
+    int32_t  sustain;
+
+    if (!(*atkhld & 0x8000)) {
+        if (*dcysus & 0x8000) {
+            /* Released before the decay. */
+            phase = (*env & 0x8000) ? (*env & 0x7FFF) : 0;
+            if (phase > 0x3FFF)
+                phase = 0x3FFF;
+            *env = 0x10000 - emu10k1_attack_level(phase);
+            *atkhld |= 0x8000;
+            return 0x10000 - *env;
+        }
+        if (*env < 0x8000) {
+            (*env)++;
+            return 0x10000;
+        }
+        if (*env < 0xC000) {
+            phase = (*env & 0x3FFF) + emu8k_rate_divisor(*atkhld & 0x7F);
+            if (phase < 0x4000) {
+                *env = 0x8000 | phase;
+                return emu10k1_attack_level(phase);
+            }
+            *env = 0xFFFF - ((0x7F - ((*atkhld >> 8) & 0x7F)) << 7);
+            return 1;
+        }
+        if (*env < 0xFFFF) {
+            (*env)++;
+            return 1;
+        }
+        *atkhld |= 0x8000;
+        *dcysus |= 0x8000;
+    } else if (!(*dcysus & 0x8000)) {
+        level   = 0x10000 - *env;
+        *env    = 0xFFFF;
+        *dcysus |= 0x8000;
+        return level;
+    }
+
+    sustain = ((*dcysus >> 8) & 0x7F) << 9;
+    level   = (int32_t) *env - emu8k_rate_divisor((*dcysus & 0x7F) + 1);
+    *env    = (level < sustain) ? sustain : level;
+    return 0x10000 - *env;
+}
+
+/* The voice's slot: both envelopes and LFOs, and the targets in VTFT and PTRX. */
+static void
+emu10k1_envelope_slot(emu8k_voice_t *voice)
+{
+    int32_t att   = emu10k1_envelope_step(&voice->envvol, &voice->atkhldv, &voice->dcysusv);
+    int32_t mod   = 0x10000 - emu10k1_envelope_step(&voice->envval, &voice->atkhld, &voice->dcysus);
+    int32_t pitch = voice->ip;
+    int32_t filt;
+    int32_t lfo1;
+    int32_t lfo2;
+
+    if (mod > 0xFFFF)
+        mod = 0xFFFF;
+
+    /* The LFOs, 32 samples at a time. */
+    if (voice->lfo1_delay_samples > 0)
+        voice->lfo1_delay_samples -= 32;
+    else {
+        voice->lfo1_count.addr += voice->lfo1_speed << 5;
+        voice->lfo1_count.int_address &= 0xFFFF;
+    }
+    if (voice->lfo2_delay_samples > 0)
+        voice->lfo2_delay_samples -= 32;
+    else {
+        voice->lfo2_count.addr += voice->lfo2_speed << 5;
+        voice->lfo2_count.int_address &= 0xFFFF;
+    }
+    lfo1 = lfotable[voice->lfo1_count.int_address];
+    lfo2 = lfotable[voice->lfo2_count.int_address];
+
+    /* Volume: IFATN's attenuation in 0.375 dB steps on top of the envelope. The tremolo
+       swings both ways by depth x 64 (1/4096 octave, about 12 dB at 7Fh), louder first for
+       a positive depth, no louder than full volume. */
+    att += voice->ifatn_attenuation << 8;
+    att -= (lfo1 * voice->tremfrq_lfo1_tremolo) >> 9;
+    voice->vtft_vol_target = emu10k1_volume_target(att);
+
+    /* Filter: IFATN's cutoff x 100h, plus the modulation envelope by PEFE's signed filter
+       amount (7Fh adds FE00h at full), plus LFO1. */
+    filt = (voice->ifatn_init_filter << 8) + ((voice->pefe_modenv_filter_height * mod) >> 7);
+    filt += (lfo1 * voice->fixed_lfo1_filt_mod) >> 14;
+    if (filt < 0)
+        filt = 0;
+    else if (filt > 0xFFFF)
+        filt = 0xFFFF;
+    voice->vtft_filter_target = filt;
+
+    /* Pitch: the modulation envelope by PEFE's pitch amount (+-1 octave), and the vibrato of both LFOs. */
+    pitch += ((mod >> 4) * voice->fixed_modenv_pitch_height) >> 14;
+    pitch += (lfo1 * voice->fixed_lfo1_vibrato) >> 17;
+    pitch += (lfo2 * voice->fixed_lfo2_vibrato) >> 17;
+    if (pitch < 0)
+        pitch = 0;
+    else if (pitch > 0xFFFF)
+        pitch = 0xFFFF;
+    voice->ptrx_pit_target = freqtable[pitch] >> 18;
 }
 
 /* EMU10K1: the pan and effects send amounts of the EMU8000 registers became FX sends A-D. */
@@ -2045,6 +2196,14 @@ emu8k_outw(uint16_t addr, uint16_t val, void *priv)
                         voice->dcysusv                  = val;
                         /* Everything agrees this bit is inverted on EMU10K1 (except for a single Linux define comment). */
                         voice->env_engine_on = !!emu8k->emu10k1_fxsends ^ DCYSUSV_GENERATOR_ENGINE_ON(val);
+                        if (emu8k->emu10k1_fxsends) {
+                            /* Turning the engine on doesn't trigger anything: the envelope goes on from its registers. */
+                            if (voice->env_engine_on && !old_on) {
+                                voice->lfo1_count.addr = 0;
+                                voice->lfo2_count.addr = 0;
+                            }
+                            return; /* see emu10k1_envelope_step */
+                        }
                         if (!voice->env_engine_on || voice->vol_trigger_pending == EMU8K_VOL_RELEASE_PENDING)
                             voice->vol_trigger_pending = 0;
 
@@ -2088,9 +2247,6 @@ emu8k_outw(uint16_t addr, uint16_t val, void *priv)
 
                         /* Converting the input in dBs to envelope value range. */
                         vol_env->sustain_value_db_oct = DCYSUSV_SUS_TO_ENV_RANGE(DCYSUSV_SUSVALUE_GET(val));
-                        /* The EMU10K1 sustains one 0.75 dB step lower: 7Fh is -0.75 dB, 40h -48 dB. */
-                        if (emu8k->emu10k1_fxsends && DCYSUSV_SUSVALUE_GET(val))
-                            vol_env->sustain_value_db_oct += 1 << 14;
                         vol_env->ramp_amount_db_oct   = emu8k->env_decay_to_dbs_or_oct[DCYSUSV_DECAYRELEASE_GET(val)];
                         if (DCYSUSV_IS_RELEASE(val)) {
                             const int isa = emu8k_isa_voice(emu8k, emu8k->cur_voice);
@@ -2123,6 +2279,8 @@ emu8k_outw(uint16_t addr, uint16_t val, void *priv)
                     {
                         // TODO: Look for a bug on delay (first trigger it works, next trigger it doesn't)
                         emu8k->voice[emu8k->cur_voice].dcysus = val;
+                        if (emu8k->emu10k1_fxsends)
+                            return; /* see emu10k1_envelope_step */
                         emu8k_envelope_t *const mod_env       = &emu8k->voice[emu8k->cur_voice].mod_envelope;
                         /* Converting the input in octaves to envelope value range. */
                         mod_env->sustain_value_db_oct = DCYSUS_SUS_TO_ENV_RANGE(DCYSUS_SUSVALUE_GET(val));
@@ -2320,13 +2478,12 @@ emu8k_outw(uint16_t addr, uint16_t val, void *priv)
                 case 4:
                     {
                         emu8k->voice[emu8k->cur_voice].atkhldv = val;
+                        if (emu8k->emu10k1_fxsends)
+                            return; /* see emu10k1_envelope_step */
                         emu8k_envelope_t *const vol_env        = &emu8k->voice[emu8k->cur_voice].vol_envelope;
                         vol_env->attack_samples                = emu8k->env_attack_to_samples[ATKHLDV_ATTACK(val)];
                         if (vol_env->attack_samples == 0) {
                             vol_env->attack_amount_amp_hz = 0;
-                        } else if (emu8k->emu10k1_fxsends) {
-                            /* Q16 on the EMU10K1, see emu10k1_attack_step. */
-                            vol_env->attack_amount_amp_hz = (int32_t) ((1LL << 37) / vol_env->attack_samples);
                         } else {
                             /* Linear amplitude increase each sample. */
                             vol_env->attack_amount_amp_hz = (1 << 21) / vol_env->attack_samples;
@@ -2350,13 +2507,12 @@ emu8k_outw(uint16_t addr, uint16_t val, void *priv)
                 case 6:
                     {
                         emu8k->voice[emu8k->cur_voice].atkhld = val;
+                        if (emu8k->emu10k1_fxsends)
+                            return; /* see emu10k1_envelope_step */
                         emu8k_envelope_t *const mod_env       = &emu8k->voice[emu8k->cur_voice].mod_envelope;
                         mod_env->attack_samples               = emu8k->env_attack_to_samples[ATKHLD_ATTACK(val)];
                         if (mod_env->attack_samples == 0) {
                             mod_env->attack_amount_amp_hz = 0;
-                        } else if (emu8k->emu10k1_fxsends) {
-                            /* Q16 on the EMU10K1, see emu10k1_attack_step. */
-                            mod_env->attack_amount_amp_hz = (int32_t) ((1LL << 37) / mod_env->attack_samples);
                         } else {
                             /* Linear amplitude increase each sample. */
                             mod_env->attack_amount_amp_hz = (1 << 21) / mod_env->attack_samples;
@@ -2753,7 +2909,8 @@ int32_t old_vol[32]   = { 0 };
 static inline int32_t
 emu8k_voice_filter(const emu8k_t *emu8k, emu8k_voice_t *emu_voice, int32_t dat)
 {
-    if (emu_voice->filterq_idx || emu_voice->cvcf_curr_filt_ctoff != 0xFFFF) {
+    /* The EMU10K1's open cutoff is FF00h (IFATN's FFh x 100h). */
+    if (emu_voice->filterq_idx || (emu_voice->cvcf_curr_filt_ctoff < (emu8k->emu10k1_fxsends ? 0xFF00 : 0xFFFF))) {
         if (emu8k->emu10k1_fxsends)
             dat >>= 4; /* the filters work on whole samples */
         int           cutoff = emu_voice->cvcf_curr_filt_ctoff >> 8;
@@ -2920,7 +3077,7 @@ emu8k_volume_ramp_step(emu8k_voice_t *voice, int isa)
 }
 
 static inline int32_t
-emu8k_voice_volume_envelope_tick(emu8k_voice_t *emu_voice, int isa, int emu10k1, int latch_volume)
+emu8k_voice_volume_envelope_tick(emu8k_voice_t *emu_voice, int isa, int latch_volume)
 {
     int32_t attenuation = 0;
     emu8k_envelope_t *volenv = &emu_voice->vol_envelope;
@@ -2939,9 +3096,7 @@ emu8k_voice_volume_envelope_tick(emu8k_voice_t *emu_voice, int isa, int emu10k1,
                 if (!latch_volume)
                     break;
                 volenv->value_amp_hz += emu8k_rate_divisor(ATKHLDV_ATTACK(emu_voice->atkhldv)) << 7;
-            } else if (emu10k1)
-                volenv->value_amp_hz += emu10k1_attack_step(volenv);
-            else
+            } else
                 volenv->value_amp_hz += volenv->attack_amount_amp_hz;
             if (volenv->value_amp_hz >= (1 << 21)) {
                 volenv->value_amp_hz = 1 << 21;
@@ -3003,7 +3158,7 @@ emu8k_voice_volume_envelope_tick(emu8k_voice_t *emu_voice, int isa, int emu10k1,
 }
 
 static inline uint64_t
-emu8k_voice_envelope_tick(emu8k_voice_t *emu_voice, int isa, int emu10k1, int advance_volume, int latch_volume)
+emu8k_voice_envelope_tick(emu8k_voice_t *emu_voice, int isa, int advance_volume, int latch_volume)
 {
     if (!emu_voice->env_engine_on)
         return freqtable[emu_voice->ip];
@@ -3013,7 +3168,7 @@ emu8k_voice_envelope_tick(emu8k_voice_t *emu_voice, int isa, int emu10k1, int ad
     int32_t currentpitch = emu_voice->ip;
 
     if (advance_volume)
-        attenuation += emu8k_voice_volume_envelope_tick(emu_voice, isa, emu10k1, latch_volume);
+        attenuation += emu8k_voice_volume_envelope_tick(emu_voice, isa, latch_volume);
 
     emu8k_envelope_t *modenv = &emu_voice->mod_envelope;
     switch (modenv->state) {
@@ -3027,10 +3182,7 @@ emu8k_voice_envelope_tick(emu8k_voice_t *emu_voice, int isa, int emu10k1, int ad
 
         case ENV_ATTACK:
             /* Attack amount is in linear amplitude */
-            if (emu10k1)
-                modenv->value_amp_hz += emu10k1_attack_step(modenv);
-            else
-                modenv->value_amp_hz += modenv->attack_amount_amp_hz;
+            modenv->value_amp_hz += modenv->attack_amount_amp_hz;
             modenv->value_db_oct = emu8k_mod_attack_value(modenv->value_amp_hz); /* AWE32Emu: convex attack */
             if (modenv->value_amp_hz >= (1 << 21)) {
                 modenv->value_amp_hz = 1 << 21;
@@ -3117,9 +3269,7 @@ emu8k_voice_envelope_tick(emu8k_voice_t *emu_voice, int isa, int emu10k1, int ad
         /* table range 1<<15, pitch mod range 1<<14 desired range 0x40000 (+/-12dBs). */
         int32_t lfo1_tremolo = (lfotable[emu_voice->lfo1_count.int_address] * emu_voice->fixed_lfo1_tremolo) >> 11;
         /* AWE32Emu: the card only attenuates (block 17), upstream adds both ways */
-        /* The EMU10K1 swings both ways (+-12 dB at 7Fh, louder first for a positive depth),
-           limited at full volume by the attenuation clamp below. */
-        if ((lfo1_tremolo < 0) || emu10k1)
+        if (lfo1_tremolo < 0)
             attenuation -= lfo1_tremolo;
     }
 
@@ -3169,7 +3319,7 @@ emu8k_pci_voice_tick(const emu8k_t *emu8k, emu8k_voice_t *voice, emu8k_sample_re
         emu8k_voice_mix(voice, dat, mix, &sends->reverb, &sends->chorus);
     }
 
-    const uint64_t target = emu8k_voice_envelope_tick(voice, 0, 0, 1, 1);
+    const uint64_t target = emu8k_voice_envelope_tick(voice, 0, 1, 1);
     /* Keep the full precision of IP once the current pitch reaches its target. */
     const uint64_t step = voice->cpf_curr_pitch == voice->ptrx_pit_target
         ? target
@@ -3232,7 +3382,9 @@ emu10k1_voice_update(emu8k_t *emu8k, int c, int new_pos)
                 emu8k->fx_buffer[pos][emu_voice->fx_send_bus[i]] += (int32_t) (((int64_t) dat * emu_voice->fx_send[i]) >> 14); /* see SAMPLE_16_TO_32 */
         }
 
-        emu8k_voice_envelope_tick(emu_voice, 0, 1, 1, 1);
+        /* The envelope engine's slot for this voice. */
+        if (emu_voice->env_engine_on && (((emu8k->wc + (pos - emu8k->pos)) & 31) == (uint32_t) (c >> 1)))
+            emu10k1_envelope_slot(emu_voice);
 
         uint32_t to = new_addr >> 32;
         if (!stereo_slave && (to != emu_voice->addr.int_address)) {
@@ -3355,7 +3507,7 @@ emu8k_update_chunk(emu8k_t *emu8k, const int target)
             }
             const int advance_volume = !emu_voice->vol_trigger_pending &&
                 (latch_volume || !DCYSUSV_IS_RELEASE(emu_voice->dcysusv));
-            emu8k_voice_envelope_tick(emu_voice, 1, 0, advance_volume,
+            emu8k_voice_envelope_tick(emu_voice, 1, advance_volume,
                                       latch_volume && !emu_voice->vol_trigger_pending);
             /*
             I've recopilated these sentences to get an idea of how to loop
@@ -3701,6 +3853,12 @@ emu8k_init_tables(void)
 
     for (c = 0; c < 4096; c++)
         emu8k_isa_vol_mantissa[c] = (uint32_t) (65536.0 * exp2(-c / 4096.0));
+    /* The EMU10K1 interpolates between 128 points per octave, kept in 13 bits (measured). */
+    for (c = 0; c < 4096; c++) {
+        int32_t k0 = ((int32_t) (65536.0 * exp2(-(c >> 5) / 128.0))) & ~7;
+        int32_t k1 = ((int32_t) (65536.0 * exp2(-((c >> 5) + 1) / 128.0))) & ~7;
+        emu10k1_vol_mantissa[c] = (k0 + (((k1 - k0) * (c & 31)) >> 5)) & ~7;
+    }
 
     for (c = 1; c < 0x10000; c++) {
         out                        = -680.32142884264 * 20.0 * log10(((double) c) / 65535.0);
@@ -3780,12 +3938,6 @@ emu8k_init_standalone(emu8k_t *emu8k, int nvoices, int freq)
         emu8k->env_attack_to_samples[c] = (emu8k->freq / 1000.0) * millis;
     }
 
-    /* The EMU10K1 attacks 3 % faster, 11520 ms / divisor (fitted from 01h to 70h, within 1.5 %). */
-    if (emu8k->emu10k1_fxsends) {
-        for (c = 1; c < 128; c++)
-            emu8k->env_attack_to_samples[c] = (int32_t) (emu8k->env_attack_to_samples[c] * 0.97 + 0.5);
-    }
-
     /* AWE32Emu: decay/release from the Creative table (see the declaration of
      * env_decay_to_dbs_or_oct): 100 dB in 47513 ms / divisor, as Q16 value
      * units per sample (1 << 21 = 96 dB). Rate 0 = no decay. */
@@ -3797,18 +3949,6 @@ emu8k_init_standalone(emu8k_t *emu8k, int nvoices, int freq)
         const int    div      = (group == 0) ? (m + 1) : ((m + 17) << (group - 1));
         const double db_per_s = 100.0 / (47.513 / div);
         emu8k->env_decay_to_dbs_or_oct[c] = (int32_t) (db_per_s / (double) emu8k->freq * ((double) (1 << 21) / 96.0) * 65536.0 + 0.5);
-    }
-
-    /* The EMU10K1 decays 2^-17 octave per sample for every unit of the divisor of rate + 1, so rate 0
-       still decays, at 2.2 dB/s (measured from 0 to 7Fh, within 2 %). */
-    if (emu8k->emu10k1_fxsends) {
-        for (c = 0; c < 128; c++) {
-            int    group         = (c >> 4) & 7;
-            int    m             = c & 15;
-            int    div           = (group == 0) ? (m + 1) : ((m + 17) << (group - 1));
-            double db_per_sample = div * 20.0 * log10(2.0) / 131072.0;
-            emu8k->env_decay_to_dbs_or_oct[c] = (int32_t) (db_per_sample * ((double) (1 << 21) / 96.0) * 65536.0 + 0.5);
-        }
     }
 
     /* The 65536 * 65536 is in order to left-shift the 32bit value to a 64bit value as a 32.32 fixed point. */
