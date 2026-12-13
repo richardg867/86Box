@@ -703,32 +703,38 @@ emu10k1_dsp_logdecompress(int32_t val, int max_exp)
 static inline __attribute__((always_inline)) int32_t
 emu10k1_dsp_opEXP(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 {
+    int32_t v = a; /* the low 32 bits of the accumulator, if read as A */
     emu10k1_dsp_logexp_acc(st, a, x, y);
 
     /* Apply one's complement transformations. */
     switch (y & 0x3) {
         case 0x1:
-            if (a < 0)
-                a = ~a;
+            if (v < 0)
+                v = ~v;
             break;
 
         case 0x2:
-            if (a < 0)
+            if (v < 0)
                 break;
             fallthrough;
 
         case 0x3:
-            a = ~a;
+            v = ~v;
             break;
     }
 
-    return emu10k1_dsp_logdecompress(a, x & 0x1f);
+    return emu10k1_dsp_logdecompress(v, x & 0x1f);
 }
 
 static inline __attribute__((always_inline)) int32_t
 emu10k1_dsp_opINTERP(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 {
-    st->acc = emu10k1_dsp_mac(st, a, st->afrac, (int64_t) x * (y - a));
+    /* Y - A is 33 bits wide and wraps around. The accumulator read as A
+       goes into it as its sign and low 32 bits. The product wraps around
+       too, at X = -2^31 and Y - A = -2^32. */
+    int64_t a33  = (int64_t) (((uint64_t) a & 0xffffffff) | ((uint64_t) (a >> 63) << 32));
+    int64_t diff = (int64_t) ((uint64_t) (y - a33) << 31) >> 31;
+    st->acc      = emu10k1_dsp_mac(st, a, st->afrac, (int64_t) ((uint64_t) (int64_t) x * (uint64_t) diff));
     return emu10k1_dsp_saturate(st, st->acc);
 }
 
