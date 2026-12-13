@@ -133,6 +133,7 @@ enum {
 enum {
     EMU10K1_DSP_A_NORMAL = 0,
     EMU10K1_DSP_A_ACC,       /* accumulator, on anything but MACMV */
+    EMU10K1_DSP_A_FLAGS,     /* flags, on anything but MACMV and SKIP: they go to the fraction */
     EMU10K1_DSP_A_SKIP_ACC,  /* SKIP with A other than the flags: A goes to the accumulator */
     EMU10K1_DSP_A_SKIP_FLAGS /* SKIP with the flags as A: accumulator cleared */
 };
@@ -372,7 +373,7 @@ static void     emu10k1_writel(uint16_t addr, uint32_t val, void *priv);
 typedef struct {
     int64_t  acc;   /* integer part of the accumulator, unsaturated */
     uint32_t frac;  /* and its 31 bits of fraction, from products shifted right */
-    uint32_t afrac; /* fraction of the A operand: the accumulator's if read as A, 0 otherwise */
+    uint32_t afrac; /* fraction of the A operand: the accumulator's or the flags if read as A, 0 otherwise */
     int      a_acc; /* A operand is the accumulator */
     uint32_t flags;
     int      skip;
@@ -470,7 +471,8 @@ emu10k1_dsp_macint(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 {
     /* MACINT operations add the product unshifted: the accumulator becomes A + X * Y,
        with A as an integer, or the whole accumulator, fraction included, if A is the
-       accumulator. The borrow flag comes from the full precision product.
+       accumulator. The flags read as A go to the same lowest bits as an integer A.
+       The borrow flag comes from the full precision product.
 
        Not emulated: on hardware, when the result is small, mostly -1, 0 or 1, the
        N, M, Z and S flags are sometimes calculated as if it were off by a carry into
@@ -483,7 +485,7 @@ emu10k1_dsp_macint(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
     if (st->a_acc) {
         st->acc = emu10k1_dsp_mac(st, a, st->afrac, prod);
     } else {
-        int64_t ret = emu10k1_dsp_add(st, a, prod);
+        int64_t ret = emu10k1_dsp_add(st, a + st->afrac, prod);
         st->acc     = ret >> 31;
         st->frac    = ret & 0x7fffffff;
     }
@@ -1273,6 +1275,8 @@ emu10k1_dsp_decode_insn(emu10k1_t *dev, int pc)
         dev->dsp.code[pc].amode = EMU10K1_DSP_A_ACC;
     else if (op == 0x0f)
         dev->dsp.code[pc].amode = (a != 0x57) ? EMU10K1_DSP_A_SKIP_ACC : EMU10K1_DSP_A_SKIP_FLAGS;
+    else if ((a == 0x57) && (op != 0x07))
+        dev->dsp.code[pc].amode = EMU10K1_DSP_A_FLAGS;
     else
         dev->dsp.code[pc].amode = EMU10K1_DSP_A_NORMAL;
 
@@ -1579,6 +1583,13 @@ emu10k1_dsp_run(emu10k1_t *dev)
                     aval     = st.acc;
                     st.afrac = st.frac;
                     st.a_acc = 1;
+                    break;
+
+                case EMU10K1_DSP_A_FLAGS:
+                    /* The flags are read into the lowest bits of A's fraction, with the
+                       integer part 0, except on MACMV, which moves them as they are. */
+                    st.afrac = aval;
+                    aval     = 0;
                     break;
 
                 case EMU10K1_DSP_A_SKIP_ACC:
