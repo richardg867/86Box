@@ -223,7 +223,7 @@ typedef struct _emu10k1_ {
         } code[512];
         uint32_t etram_mask;
         uint16_t itram[8192]; /* internal TRAM */
-        int      skip;
+        int      skip; /* instructions left to skip from the start of the next pass */
         int      interrupt;
         int      etram_access; /* external TRAM accessed on this run */
         int      pause : 1, stop : 1;
@@ -374,7 +374,7 @@ typedef struct {
     uint32_t afrac; /* fraction of the A operand: the accumulator's or the flags if read as A, 0 otherwise */
     int      a_acc; /* A operand is the accumulator */
     uint32_t flags;
-    int      skip;
+    int      skip; /* instructions left to skip */
 } emu10k1_dsp_state_t;
 
 static inline int32_t
@@ -777,7 +777,7 @@ emu10k1_dsp_opSKIP(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 
     /* Mark instruction skip if the test resulted in true. */
     if (cmp)
-        st->skip = y & 0x1ff; /* can go past the end, skipping all remaining instructions, but the value is masked */
+        st->skip = y & 0x1ff; /* can go past the end, on into the next pass, but the value is masked */
 
     return cc;
 }
@@ -1492,6 +1492,24 @@ emu10k1_dsp_tram_access(emu10k1_t *dev, int access)
 
 #define EMU10K1_DSP_OPND(i) ((regs[insn->src[i]] & insn->mask[i]) << insn->shift[i])
 
+/* Start skipping a number of instructions from pc first, which can go on
+   into the next pass. A skipped instruction only calculates the accumulator,
+   so the ones before the last that doesn't use the accumulator it is given
+   are left out. Returns the instruction to go on from, leaving the number
+   of instructions still to skip from there. */
+static inline int
+emu10k1_dsp_skip_start(emu10k1_t *dev, int first, int *skip)
+{
+    int last = first + *skip - 1;
+    int pc   = MIN(last, 0x1ff);
+    if (pc < first)
+        return first;
+    while ((pc > first) && ((dev->dsp.code[pc].amode == EMU10K1_DSP_A_ACC) || (dev->dsp.code[pc].op == 0x07)))
+        pc--;
+    *skip = last - pc + 1;
+    return pc;
+}
+
 static void
 emu10k1_dsp_run(emu10k1_t *dev)
 {
@@ -1510,6 +1528,10 @@ emu10k1_dsp_run(emu10k1_t *dev)
     int                 pc          = 0;
     int                 tram_access = 0; /* next TRAM access, see EMU10K1_TRAM_ACCESS_PC */
     int                 tram_pc     = EMU10K1_TRAM_ACCESS_PC(0);
+
+    /* Go on skipping from the previous pass. */
+    if (UNLIKELY(st.skip))
+        pc = emu10k1_dsp_skip_start(dev, 0, &st.skip);
 
     while (pc < 0x200) {
         /* Make the TRAM accesses due before this instruction. */
@@ -1590,26 +1612,24 @@ emu10k1_dsp_run(emu10k1_t *dev)
             }
         }
 
-        /* Fetch but don't execute the last instruction before a skip target... */
-        if (UNLIKELY(st.skip)) {
-            st.skip = 0;
-
-            /* ...as the accumulator is set to the last Y value fetched before the target. */
-            st.acc  = yval;
-            st.frac = 0;
-
-            /* Move on to the next instruction. */
-            pc++;
-            continue;
-        }
-
         /* Clear flags now, as operation code may set them, keeping
            the ones the operation passes on from the previous one. */
         uint32_t prev_flags = st.flags;
+        int      skipped    = st.skip;
         st.flags            = 0;
 
         /* Execute operation. */
         int32_t rval = emu10k1_dsp_op(&st, op, aval, xval, yval);
+
+        /* A skipped instruction only calculates the accumulator: it
+           leaves the flags alone, writes no result and doesn't skip. */
+        if (UNLIKELY(skipped)) {
+            st.flags    = prev_flags;
+            st.skip     = skipped - 1;
+            last_wo_reg = EMU10K1_DSP_WO_NONE;
+            pc++;
+            continue;
+        }
 
         /* Calculate remaining flags, unless we just processed a SKIP. */
         if (LIKELY(op != 0xf))
@@ -1638,9 +1658,15 @@ emu10k1_dsp_run(emu10k1_t *dev)
         if (UNLIKELY(insn->special & EMU10K1_DSP_SPECIAL_INT) && (rval & 0x80000000))
             dev->dsp.interrupt = 1;
 
-        /* Increment program counter. If we're skipping instructions, leave the last one
-           out of the direct skip as we need it to be fetched for accumulator behavior. */
-        pc += MAX(st.skip, 1);
+        /* Increment program counter, or start skipping if a SKIP says so. */
+        if (UNLIKELY(st.skip)) {
+            int first = pc + 1;
+            pc        = emu10k1_dsp_skip_start(dev, first, &st.skip);
+            if (pc != first)
+                last_wo_reg = EMU10K1_DSP_WO_NONE;
+        } else {
+            pc++;
+        }
     }
 
     /* Make any accesses left, which a SKIP past the end can leave. */
