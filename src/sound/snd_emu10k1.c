@@ -132,10 +132,8 @@ enum {
 /* Special handling of the A operand. */
 enum {
     EMU10K1_DSP_A_NORMAL = 0,
-    EMU10K1_DSP_A_ACC,       /* accumulator, on anything but MACMV */
-    EMU10K1_DSP_A_FLAGS,     /* flags, on anything but MACMV and SKIP: they go to the fraction */
-    EMU10K1_DSP_A_SKIP_ACC,  /* SKIP with A other than the flags: A goes to the accumulator */
-    EMU10K1_DSP_A_SKIP_FLAGS /* SKIP with the flags as A: accumulator cleared */
+    EMU10K1_DSP_A_ACC,  /* accumulator, on anything but MACMV */
+    EMU10K1_DSP_A_FLAGS /* flags, on anything but MACMV: they go to the fraction */
 };
 
 #define EMU10K1_IN_RING 16384 /* host input frames held for the AC97 ADC */
@@ -743,8 +741,16 @@ emu10k1_dsp_opINTERP(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 static inline __attribute__((always_inline)) int32_t
 emu10k1_dsp_opSKIP(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 {
+    /* SKIP tests the flags only if they are read as A (into the fraction);
+       with any other A, it tests them as all clear, and A goes to the
+       accumulator. The result is the flags tested. */
+    uint32_t cc = st->a_acc ? 0 : st->afrac;
+
+    /* The accumulator gets A + (X + 1) * Y like ANDXOR, LOG and EXP. */
+    st->acc = emu10k1_dsp_mac(st, a, st->afrac, ((int64_t) x + 1) * y);
+
     /* Generate CC bit string. */
-    uint32_t cmp = a & 0x1f;                   /* S Z M B N */
+    uint32_t cmp = cc & 0x1f;                  /* S Z M B N */
     cmp          = cmp | ((~cmp & 0x1f) << 5); /* S Z M B N S' Z' M' B' N' (hereinafter flags) */
 
     /* Perform bit testing. */
@@ -773,15 +779,7 @@ emu10k1_dsp_opSKIP(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
     if (cmp)
         st->skip = y & 0x1ff; /* can go past the end, skipping all remaining instructions, but the value is masked */
 
-    /* Continuing accumulator behavior from the fetch process.
-       The post-skip behavior is handled there as well. */
-    st->acc += x >> 29;
-    if (st->acc > 2147483647)
-        st->acc = 2147483647;
-    else if (st->acc < -2147483648)
-        st->acc = -2147483648;
-
-    return a;
+    return cc;
 }
 
 /* The operations are forced inline into the run loop, as the compiler would
@@ -1273,8 +1271,6 @@ emu10k1_dsp_decode_insn(emu10k1_t *dev, int pc)
     /* The A operand has some special cases. */
     if ((a == 0x56) && (op != 0x07))
         dev->dsp.code[pc].amode = EMU10K1_DSP_A_ACC;
-    else if (op == 0x0f)
-        dev->dsp.code[pc].amode = (a != 0x57) ? EMU10K1_DSP_A_SKIP_ACC : EMU10K1_DSP_A_SKIP_FLAGS;
     else if ((a == 0x57) && (op != 0x07))
         dev->dsp.code[pc].amode = EMU10K1_DSP_A_FLAGS;
     else
@@ -1585,25 +1581,11 @@ emu10k1_dsp_run(emu10k1_t *dev)
                     st.a_acc = 1;
                     break;
 
-                case EMU10K1_DSP_A_FLAGS:
+                default:
                     /* The flags are read into the lowest bits of A's fraction, with the
                        integer part 0, except on MACMV, which moves them as they are. */
                     st.afrac = aval;
                     aval     = 0;
-                    break;
-
-                case EMU10K1_DSP_A_SKIP_ACC:
-                    /* Despite documentation, SKIP can only read the flags register as A.
-                       If a different A is provided, its value is moved to the accumulator. */
-                    st.acc  = aval;
-                    st.frac = 0;
-                    aval    = 0;
-                    break;
-
-                default:
-                    /* Accumulator is 0 when reading flags as A. */
-                    st.acc  = 0;
-                    st.frac = 0;
                     break;
             }
         }
