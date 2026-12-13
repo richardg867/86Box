@@ -1111,6 +1111,7 @@ emu10k1_voice_sync(emu8k_voice_t *voice, unsigned reg, int high)
             /* EMU10K1 Linux PCM sets both cvcf_curr_volume and vtft_vol_target to 0xffff to maintain a constant volume.
                Therefore, the volume slide must be updated so that it doesn't immediately reset to 0 then ramp back up. */
             voice->volumeslide.last = voice->cvcf_curr_volume;
+            voice->filterslide.last = voice->cvcf_curr_filt_ctoff;
             break;
         case EMU8K_VOICE_PSST:
             voice->loop_start.int_address = voice->psst & EMU8K_MEM_ADDRESS_MASK;
@@ -3440,6 +3441,8 @@ emu10k1_voice_update(emu8k_t *emu8k, int c, int new_pos)
 
         emu_voice->cpf_curr_pitch = CPF_10K1_STOP(emu_voice->cpf) ? 0 : emu_voice->ptrx_pit_target;
         emu8k_voice_latch(emu_voice);
+        /* The card glides the current filter cutoff to the target as it does the volume. */
+        emu_voice->cvcf_curr_filt_ctoff = emu8k_vol_slide(&emu_voice->filterslide, emu_voice->vtft_filter_target);
     }
 
     if (stereo_master)

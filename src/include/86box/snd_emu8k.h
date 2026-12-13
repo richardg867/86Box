@@ -384,6 +384,7 @@ typedef struct emu8k_voice_t {
             uint8_t  cd[64];       /* cache: a ring of frames, a stereo pair's two making one */
             uint16_t reg_1f;       /* undocumented register 0x1f: 16 bits of storage */
             uint8_t  cache_looped; /* the cache has seen the address wrap to the loop start */
+            emu8k_slide_t filterslide; /* the current filter cutoff glides like the volume */
         };
     };
 
