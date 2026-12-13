@@ -126,7 +126,8 @@ enum {
     EMU10K1_DSP_SPECIAL_RNG_X = 0x02,
     EMU10K1_DSP_SPECIAL_RNG_Y = 0x04,
     EMU10K1_DSP_SPECIAL_INT   = 0x08, /* result written to the interrupt register */
-    EMU10K1_DSP_SPECIAL_FILL  = 0x10  /* an operand has its low bits filled from the sign */
+    EMU10K1_DSP_SPECIAL_FILL  = 0x10, /* an operand has its low bits filled from the sign */
+    EMU10K1_DSP_SPECIAL_GPRXY = 0x20  /* X and Y are both GPRs */
 };
 
 /* Special handling of the A operand. */
@@ -224,7 +225,8 @@ typedef struct _emu10k1_ {
         } code[512];
         uint32_t etram_mask;
         uint16_t itram[8192]; /* internal TRAM */
-        int      skip; /* instructions left to skip from the start of the next pass */
+        int      skip;     /* instructions left to skip from the start of the next pass */
+        int      skip_len; /* and how many the last SKIP that skipped skips */
         uint16_t pipe_r[2]; /* DSP addresses the last two instructions wrote, the last first, or none */
         uint32_t pipe_v[2]; /* and the values they wrote */
         int      interrupt;
@@ -377,7 +379,8 @@ typedef struct {
     uint32_t afrac; /* fraction of the A operand: the accumulator's or the flags if read as A, 0 otherwise */
     int      a_acc; /* A operand is the accumulator */
     uint32_t flags;
-    int      skip; /* instructions left to skip */
+    int      skip;     /* instructions left to skip */
+    int      skip_len; /* and how many the last SKIP that skipped skips */
 } emu10k1_dsp_state_t;
 
 static inline int32_t
@@ -781,7 +784,7 @@ emu10k1_dsp_opSKIP(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 
     /* Mark instruction skip if the test resulted in true. */
     if (cmp)
-        st->skip = y & 0x1ff; /* can go past the end, on into the next pass, but the value is masked */
+        st->skip = st->skip_len = y & 0x1ff; /* can go past the end, on into the next pass, but the value is masked */
 
     return cc;
 }
@@ -1264,13 +1267,17 @@ emu10k1_dsp_decode_insn(emu10k1_t *dev, int pc)
     uint64_t fetch = AS_U64(dev->indirect_regs[0x400 + (pc << 1)]);
     int      op    = (fetch >> (*OP_BASE ^ 014)) & 0xf;
     int      a     = (fetch >> 32) & 0x3ff;
+    int      x     = (fetch >> 10) & 0x3ff;
+    int      y     = fetch & 0x3ff;
     int      r     = (fetch >> 42) & 0x3ff;
 
     dev->dsp.code[pc].op      = op;
     dev->dsp.code[pc].special = 0;
     emu10k1_dsp_decode_opnd(dev, pc, 0, a);
-    emu10k1_dsp_decode_opnd(dev, pc, 1, (fetch >> 10) & 0x3ff);
-    emu10k1_dsp_decode_opnd(dev, pc, 2, fetch & 0x3ff);
+    emu10k1_dsp_decode_opnd(dev, pc, 1, x);
+    emu10k1_dsp_decode_opnd(dev, pc, 2, y);
+    if (((x & 0x300) == 0x100) && ((y & 0x300) == 0x100))
+        dev->dsp.code[pc].special |= EMU10K1_DSP_SPECIAL_GPRXY;
 
     /* The A operand has some special cases. */
     if ((a == 0x56) && (op != 0x07))
@@ -1542,7 +1549,7 @@ emu10k1_dsp_run(emu10k1_t *dev)
 
     /* Run state is kept local and stored back at the end. */
     uint32_t           *regs        = dev->indirect_regs;
-    emu10k1_dsp_state_t st          = { .acc = dev->dsp.acc, .frac = dev->dsp.frac, .flags = dev->dsp.regs[0x57], .skip = dev->dsp.skip };
+    emu10k1_dsp_state_t st          = { .acc = dev->dsp.acc, .frac = dev->dsp.frac, .flags = dev->dsp.regs[0x57], .skip = dev->dsp.skip, .skip_len = dev->dsp.skip_len };
     int                 step_pc     = regs[0x52] & 0x1ff; /* DBG reports the flags this instruction leaves, */
     int                 step_flags  = -1;
     int                 sat_pc      = -1; /* and the last instruction that saturated */
@@ -1661,6 +1668,12 @@ emu10k1_dsp_run(emu10k1_t *dev)
         int      skipped    = st.skip;
         st.flags            = 0;
 
+        /* A skipped instruction with GPRs as X and Y reads Y's value as X too,
+           unless it is the first one skipped or one of the last two. (With other
+           Y operands, a GPR as X reads something else, which isn't emulated.) */
+        if (UNLIKELY((skipped >= 3) && (skipped != st.skip_len) && (insn->special & EMU10K1_DSP_SPECIAL_GPRXY)))
+            xval = yval;
+
         /* Execute operation. */
         int32_t rval = emu10k1_dsp_op(&st, op, aval, xval, yval);
 
@@ -1728,6 +1741,7 @@ emu10k1_dsp_run(emu10k1_t *dev)
     dev->dsp.acc       = st.acc;
     dev->dsp.frac      = st.frac;
     dev->dsp.skip      = st.skip;
+    dev->dsp.skip_len  = st.skip_len;
     dev->dsp.pipe_r[0] = p1_reg;
     dev->dsp.pipe_v[0] = p1_val;
     dev->dsp.pipe_r[1] = p2_reg;
