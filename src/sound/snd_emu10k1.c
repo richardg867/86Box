@@ -741,10 +741,11 @@ emu10k1_dsp_opINTERP(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 static inline __attribute__((always_inline)) int32_t
 emu10k1_dsp_opSKIP(emu10k1_dsp_state_t *st, int64_t a, int32_t x, int32_t y)
 {
-    /* SKIP tests the flags only if they are read as A (into the fraction);
-       with any other A, it tests them as all clear, and A goes to the
-       accumulator. The result is the flags tested. */
-    uint32_t cc = st->a_acc ? 0 : st->afrac;
+    /* SKIP tests the lowest 5 bits of A's fraction as the flags, which
+       are the flags if they are read as A, the accumulator's fraction if
+       it is read as A, or all clear with any other A. The result is the
+       flags tested. */
+    uint32_t cc = st->afrac & 0x1f;
 
     /* The accumulator gets A + (X + 1) * Y like ANDXOR, LOG and EXP. */
     st->acc = emu10k1_dsp_mac(st, a, st->afrac, ((int64_t) x + 1) * y);
