@@ -181,9 +181,10 @@ typedef struct _emu10k1_ {
     emu10k1_capture_src_t adc_src;
     emu10k1_capture_src_t mic_src;
 
-    /* Audio input. The host's frames (at in_rate) wait in in_ring until
-       the AC97 ADC, running at 48 KHz, takes them for the DSP. */
-    int16_t  in_ring[EMU10K1_IN_RING * 2];
+    /* Audio input. The host's frames (the microphone) and the line in's
+       (at in_rate, four values each) wait in in_ring until the AC97 ADC,
+       running at 48 KHz, takes them for the DSP. */
+    int16_t  in_ring[EMU10K1_IN_RING * 4];
     uint32_t in_wr;
     uint32_t in_rd;
     double   in_frac;
@@ -258,6 +259,7 @@ typedef struct _emu10k1_ {
     int cd_vol_r;
 
     uint8_t front_src[2]; /* DSP outputs on the AC97 codec's front DAC slots, 0 for none */
+
 } emu10k1_t;
 
 #ifdef ENABLE_EMU10K1_LOG
@@ -958,10 +960,11 @@ emu10k1_dsp_decode_opnd(emu10k1_t *dev, int pc, int i, int addr)
 #define tram_addr(align, mask) ((tram_op + dev->dsp.regs[0x5b] + (!!(tram_op & 0x00400000) * (align))) & (mask))
 #define itram_addr(align)      tram_addr(align, (sizeof(dev->dsp.itram) / sizeof(dev->dsp.itram[0])) - 1)
 
-/* One frame of the host's input at the AC97 ADC's 48 KHz (linear
+/* One frame of the inputs at the AC97 ADC's 48 KHz, the host's input (the
+   microphone) in in[0] and in[1] and the line in in in[2] and in[3] (linear
    interpolation; silence while none has come). */
 static void
-emu10k1_input_frame(emu10k1_t *dev, int *l, int *r)
+emu10k1_input_frame(emu10k1_t *dev, int *in)
 {
     uint32_t i0    = dev->in_rd % EMU10K1_IN_RING;
     uint32_t i1    = (dev->in_rd + 1) % EMU10K1_IN_RING;
@@ -973,12 +976,12 @@ emu10k1_input_frame(emu10k1_t *dev, int *l, int *r)
         dev->in_primed = 1;
     if (!dev->in_primed || (avail < 2)) {
         dev->in_primed = 0;
-        *l = *r = 0;
+        in[0] = in[1] = in[2] = in[3] = 0;
         return;
     }
 
-    *l = (int) (dev->in_ring[i0 * 2] + ((dev->in_ring[i1 * 2] - dev->in_ring[i0 * 2]) * dev->in_frac));
-    *r = (int) (dev->in_ring[i0 * 2 + 1] + ((dev->in_ring[i1 * 2 + 1] - dev->in_ring[i0 * 2 + 1]) * dev->in_frac));
+    for (int c = 0; c < 4; c++)
+        in[c] = (int) (dev->in_ring[i0 * 4 + c] + ((dev->in_ring[i1 * 4 + c] - dev->in_ring[i0 * 4 + c]) * dev->in_frac));
 
     dev->in_frac += (double) dev->in_rate / 48000.0;
     while ((dev->in_frac >= 1.0) && ((dev->in_wr - dev->in_rd) > 1)) {
@@ -998,21 +1001,65 @@ emu10k1_ac97_gain(uint16_t reg, int shift)
     return pow(10.0, (((reg >> shift) & 0x0f) * 1.5) / 20.0);
 }
 
+/* What the AC97 codec's record select (1Ah) puts on one ADC channel. The
+   microphone is the host's input mixed to mono, after the 20 dB boost (0Eh
+   bit 6) and before the Mic volume; Line In is the devices cabled to it.
+   The stereo mix is what the codec's mixer adds up for its outputs before
+   the master volume: Line In and Mic at their volumes, and the PCM the card
+   sends to the front DAC at the PCM Out volume; the mono mix is its two
+   channels averaged. CD, video, aux and phone have nothing. */
+static int
+emu10k1_ac97_source(emu10k1_t *dev, int sel, int right, const int *in, int mic, const int *pcm)
+{
+    double val;
+    int    vol_l;
+    int    vol_r;
+
+    switch (sel) {
+        case 0: /* Mic */
+            return mic;
+
+        case 4: /* Line In */
+            return in[2 + right];
+
+        case 5: /* Stereo Mix */
+            ac97_codec_getattn(dev->codec, 0x10, &vol_l, &vol_r);
+            val = ((double) in[2 + right] * (right ? vol_r : vol_l)) / 32767.0;
+            ac97_codec_getattn(dev->codec, 0x0e, &vol_l, &vol_r);
+            val += ((double) mic * vol_r) / 32767.0;
+            val += ((double) pcm[right] * (right ? dev->pcm_vol_r : dev->pcm_vol_l)) / 32767.0;
+            return (int) val;
+
+        case 6: /* Mono Mix */
+            return (emu10k1_ac97_source(dev, 5, 0, in, mic, pcm) + emu10k1_ac97_source(dev, 5, 1, in, mic, pcm)) / 2;
+
+        default: /* CD, video, aux, phone */
+            return 0;
+    }
+}
+
 /* The AC97 codec's ADCs, which feed the DSP's EXTIN 0x10 and 0x11 (stereo) and,
    with a codec that has a dedicated microphone ADC, 0x1E (mono). The real card's
    STAC9708 has none, and that input reads 0 whatever the record source. Samples
    arrive left-justified: the STAC9708's 18 bits occupy bits 31:14. An ADC powered
-   down (PR0, or PRL for the microphone) leaves its input at the last sample. */
+   down (PR0, or PRL for the microphone) leaves its input at the last sample. out
+   is the frame the card sends to the front DAC, which the stereo mix takes back;
+   with HCFG_AUDIOENABLE clear the codec gets none, but its ADC keeps running. */
 static void
-emu10k1_ac97_adc(emu10k1_t *dev)
+emu10k1_ac97_adc(emu10k1_t *dev, const int32_t *out)
 {
-    int l;
-    int r;
+    int in[4];
+    int pcm[2] = { 0, 0 };
+    int mic;
 
     if (!dev->codec)
         return;
 
-    emu10k1_input_frame(dev, &l, &r);
+    emu10k1_input_frame(dev, in);
+
+    mic = (in[0] + in[1]) / 2;
+    if (ac97_codec_readw(dev->codec, 0x0e) & 0x0040) /* 20 dB boost */
+        mic *= 10;
 
     uint16_t reg = ac97_codec_readw(dev->codec, 0x1c);
     if (reg != dev->in_gain_reg[0]) {
@@ -1021,8 +1068,14 @@ emu10k1_ac97_adc(emu10k1_t *dev)
         dev->in_gain[1]     = emu10k1_ac97_gain(reg, 0);
     }
     if (!(ac97_codec_readw(dev->codec, 0x26) & 0x0100)) { /* PR0 */
-        dev->dsp.regs[0x10] = (uint32_t) CLAMP((int) (l * dev->in_gain[0]), -32768, 32767) << 16;
-        dev->dsp.regs[0x11] = (uint32_t) CLAMP((int) (r * dev->in_gain[1]), -32768, 32767) << 16;
+        uint16_t sel = ac97_codec_readw(dev->codec, 0x1a);
+
+        if (dev->io_regs[0x14] & 0x01) { /* HCFG_AUDIOENABLE */
+            pcm[0] = out[0];
+            pcm[1] = out[1];
+        }
+        dev->dsp.regs[0x10] = (uint32_t) CLAMP((int) (emu10k1_ac97_source(dev, (sel >> 8) & 7, 0, in, mic, pcm) * dev->in_gain[0]), -32768, 32767) << 16;
+        dev->dsp.regs[0x11] = (uint32_t) CLAMP((int) (emu10k1_ac97_source(dev, sel & 7, 1, in, mic, pcm) * dev->in_gain[1]), -32768, 32767) << 16;
     }
 
     if (dev->codec_mic_adc && !(ac97_codec_readw(dev->codec, 0x2a) & AC97_PRL)) {
@@ -1031,7 +1084,7 @@ emu10k1_ac97_adc(emu10k1_t *dev)
             dev->in_gain_reg[1] = reg;
             dev->in_gain[2]     = emu10k1_ac97_gain(reg, 0);
         }
-        dev->dsp.regs[0x1e] = (uint32_t) CLAMP((int) (((l + r) / 2) * dev->in_gain[2]), -32768, 32767) << 16;
+        dev->dsp.regs[0x1e] = (uint32_t) CLAMP((int) (mic * dev->in_gain[2]), -32768, 32767) << 16;
     }
 }
 
@@ -1196,7 +1249,7 @@ emu10k1_dsp_exec(emu10k1_t *dev, int pos, int32_t *buf)
     }
 
     /* Populate the AC97 ADC inputs. */
-    emu10k1_ac97_adc(dev);
+    emu10k1_ac97_adc(dev, buf);
 
     /* Populate FX bus inputs. */
 #ifdef EMU10K1_SAMPLE_DUMP
@@ -3071,10 +3124,11 @@ emu10k1_reset(void *priv)
     }
 }
 
-/* The host's input, as sound.c hands it over (interleaved stereo at
-   the capture rate). Kept within a quarter second of the ADC. */
+/* The host's input (the microphone) and the line in, as sound.c hands them
+   over (interleaved stereo at the capture rate). Kept within a quarter
+   second of the ADC. */
 static void
-emu10k1_put_buffer(int16_t *buffer, int len, void *priv)
+emu10k1_put_buffer(int16_t *host, int16_t *line, int len, void *priv)
 {
     emu10k1_t *dev      = (emu10k1_t *) priv;
     int        cap_rate = sound_backend_input_get_rate();
@@ -3084,8 +3138,10 @@ emu10k1_put_buffer(int16_t *buffer, int len, void *priv)
     for (int c = 0; c < len; c++) {
         uint32_t i = dev->in_wr % EMU10K1_IN_RING;
 
-        dev->in_ring[i * 2]     = buffer[c * 2];
-        dev->in_ring[i * 2 + 1] = buffer[c * 2 + 1];
+        dev->in_ring[i * 4]     = host[c * 2];
+        dev->in_ring[i * 4 + 1] = host[c * 2 + 1];
+        dev->in_ring[i * 4 + 2] = line[c * 2];
+        dev->in_ring[i * 4 + 3] = line[c * 2 + 1];
         dev->in_wr++;
     }
 
@@ -3167,7 +3223,7 @@ emu10k1_init(const device_t *info)
     /* Initialize audio input. The AC97 ADC runs all the time. */
     dev->in_rate        = SOUND_FREQ;
     dev->in_gain_reg[0] = dev->in_gain_reg[1] = 0x8000; /* muted, the record gain registers' default */
-    sound_in_add_handler(emu10k1_put_buffer, dev);
+    sound_in_add_split_handler(emu10k1_put_buffer, dev);
     sound_in_start_input();
 
     /* Initialize MPU-401. */
@@ -3238,6 +3294,7 @@ emu10k1_close(void *priv)
     emu10k1_log("EMU10K1: close()\n");
 
     sound_in_stop_input();
+    sound_in_remove_split_handler(emu10k1_put_buffer, dev);
     sound_source_remove(dev->src);
 
 #ifdef EMU10K1_SAMPLE_DUMP
