@@ -260,6 +260,7 @@ typedef struct _emu10k1_ {
 
     uint8_t front_src[2]; /* DSP outputs on the AC97 codec's front DAC slots, 0 for none */
 
+    void *line_mon; /* the codec's mixer playing the line in */
 } emu10k1_t;
 
 #ifdef ENABLE_EMU10K1_LOG
@@ -2959,6 +2960,27 @@ emu10k1_filter_cd_audio(int channel, double *buffer, void *priv)
     *buffer = c;
 }
 
+/* Line In into the output: the AC97 codec's Line In volume (10h, muted at
+   reset), then the master, at CD audio's scale when the master is at 0 dB.
+   It is the codec's analog mixer, so HCFG_AUDIOENABLE doesn't mute it. */
+static void
+emu10k1_line_gain(void *priv, double *l, double *r)
+{
+    const emu10k1_t *dev = (emu10k1_t *) priv;
+    int              vol_l;
+    int              vol_r;
+
+    if (!dev->codec) {
+        *l = *r = 0.0;
+        return;
+    }
+
+    ac97_codec_getattn(dev->codec, 0x10, &vol_l, &vol_r);
+
+    *l = (((double) vol_l / 65536.0) * dev->master_vol_l) / 32767.0;
+    *r = (((double) vol_r / 65536.0) * dev->master_vol_r) / 32767.0;
+}
+
 static void
 emu10k1_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 {
@@ -3225,6 +3247,8 @@ emu10k1_init(const device_t *info)
     dev->in_gain_reg[0] = dev->in_gain_reg[1] = 0x8000; /* muted, the record gain registers' default */
     sound_in_add_split_handler(emu10k1_put_buffer, dev);
     sound_in_start_input();
+    if (dev->codec)
+        dev->line_mon = sound_line_monitor_add(emu10k1_line_gain, dev);
 
     /* Initialize MPU-401. */
     mpu401_init(&dev->mpu[0], 0, 0, M_UART, device_get_config_int("receive_input"));
@@ -3295,6 +3319,7 @@ emu10k1_close(void *priv)
 
     sound_in_stop_input();
     sound_in_remove_split_handler(emu10k1_put_buffer, dev);
+    sound_line_monitor_remove(dev->line_mon);
     sound_source_remove(dev->src);
 
 #ifdef EMU10K1_SAMPLE_DUMP
