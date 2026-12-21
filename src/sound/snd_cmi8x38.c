@@ -1799,9 +1799,6 @@ static void *
 cmi8x38_init(const device_t *info)
 {
     cmi8x38_t *dev = calloc(1, sizeof(cmi8x38_t));
-#ifdef USE_SOFTMODEM
-    int        inst = device_get_instance();
-#endif
 
     /* Set the chip type. */
     if ((info->local == CMEDIA_CMI8738_6CH) && !device_get_config_int("six_channel"))
@@ -1860,13 +1857,9 @@ cmi8x38_init(const device_t *info)
     }
 
 #ifdef USE_SOFTMODEM
-    /* Initialize modem. The configuration context has to be set again, as it
-       is not preserved by the nested devices of the Sound Blaster 16. */
-    if (dev->type == CMEDIA_CMI8738_HSP56) {
-        device_context_inst(&cmi8738_hsp56_device, inst);
+    /* Initialize modem. */
+    if (dev->type == CMEDIA_CMI8738_HSP56)
         dev->modem = pct789t_cmi8738_init(&dev->pci_slot);
-        device_context_restore();
-    }
 #endif
 
     /* Add PCI card. */

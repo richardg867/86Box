@@ -371,9 +371,11 @@ device_context_restore(void)
 static void *
 device_add_common(const device_t *dev, void *p, void *params, int inst)
 {
-    device_t *init_dev = NULL;
-    void     *priv     = NULL;
-    int16_t   c;
+    device_t        *init_dev = NULL;
+    void            *priv     = NULL;
+    device_context_t saved_current;
+    device_context_t saved_prev;
+    int16_t          c;
 
     /*
        IMPORTANT: This is needed to gracefully handle machine
@@ -460,7 +462,11 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
         fatal("Attempting to add dummy device of type: %s\n", dev->name);
 
     if (p == NULL) {
-        memcpy(&device_prev, &device_current, sizeof(device_context_t));
+        /* Keep both contexts here, as the init may add devices or switch contexts
+           itself, and this may in turn be between a device_context() and its
+           device_context_restore(). */
+        memcpy(&saved_current, &device_current, sizeof(device_context_t));
+        memcpy(&saved_prev, &device_prev, sizeof(device_context_t));
         device_set_context(&device_current, dev, inst);
 
         if (dev->init != NULL) {
@@ -474,6 +480,9 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
                 else
                     device_log("DEVICE: device init failed\n");
 #endif
+
+                memcpy(&device_current, &saved_current, sizeof(device_context_t));
+                memcpy(&device_prev, &saved_prev, sizeof(device_context_t));
 
                 devices[c]     = NULL;
                 device_priv[c] = NULL;
@@ -494,7 +503,8 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
             device_log("DEVICE: device init successful\n");
 #endif
 
-        memcpy(&device_current, &device_prev, sizeof(device_context_t));
+        memcpy(&device_current, &saved_current, sizeof(device_context_t));
+        memcpy(&device_prev, &saved_prev, sizeof(device_context_t));
         device_priv[c] = priv;
     } else
         device_priv[c] = p;
