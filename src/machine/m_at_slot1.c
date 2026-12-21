@@ -41,6 +41,12 @@
 #include <86box/sound.h>
 #include <86box/clock.h>
 #include <86box/snd_ac97.h>
+#ifdef USE_SOFTMODEM
+#    include <86box/snd_pct789t.h>
+#    include <86box/modem/modem_common.h>
+#    include <86box/modem/modem_ppp.h>
+#    include <86box/modem/modem_sound.h>
+#endif
 #include <86box/scsi.h>
 
 /* ALi ALADDiN-PRO II */
@@ -4446,6 +4452,20 @@ static const device_config_t m748mr_config[] = {
             { .files_no = 0 }
         }
     },
+#ifdef USE_SOFTMODEM
+    {
+        .name           = "modem",
+        .description    = "Enable on-board modem",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+#    include <86box/modem/modem_softmodem_config.h>
+#endif
     { .name = "", .description = "", .type = CONFIG_END }
     // clang-format on
 };
@@ -4468,6 +4488,9 @@ int
 machine_at_m748mr_init(const machine_t *model)
 {
     int         ret = 0;
+#ifdef USE_SOFTMODEM
+    int         modem;
+#endif
     const char *fn;
 
     /* No ROMs available */
@@ -4477,6 +4500,9 @@ machine_at_m748mr_init(const machine_t *model)
     device_context(model->device);
     fn  = device_get_bios_file(machine_get_device(machine), device_get_config_bios("bios"), 0);
     ret = bios_load_linear(fn, 0x000c0000, 262144, 0);
+#ifdef USE_SOFTMODEM
+    modem = device_get_config_int("modem");
+#endif
     device_context_restore();
 
     machine_at_common_init(model);
@@ -4507,6 +4533,11 @@ machine_at_m748mr_init(const machine_t *model)
 
     if (sound_card_current[0] == SOUND_INTERNAL)
         device_add(machine_get_snd_device(machine));
+
+#ifdef USE_SOFTMODEM
+    if (modem)
+        device_add(&pct789t_onboard_device);
+#endif
 
     return ret;
 }

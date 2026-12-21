@@ -76,3 +76,14 @@ add_library(mch OBJECT
     m_at_socket370.c
     m_at_misc.c
 )
+
+if(SOFTMODEM)
+    target_compile_definitions(mch PRIVATE USE_SOFTMODEM)
+    # For the options in modem_softmodem_config.h.
+    if(ENABLE_MODEM_ADVANCED_CONFIG)
+        target_compile_definitions(mch PRIVATE ENABLE_MODEM_ADVANCED_CONFIG)
+    endif()
+    if(ENABLE_VSERVER_NETBEUI)
+        target_compile_definitions(mch PRIVATE ENABLE_VSERVER_NETBEUI)
+    endif()
+endif()
