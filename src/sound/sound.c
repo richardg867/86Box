@@ -34,6 +34,7 @@
 #include <86box/snd_ac97.h>
 #include <86box/timer.h>
 #include <86box/snd_mpu401.h>
+#include <86box/snd_pct789t.h>
 #include <86box/sound.h>
 #include <86box/fdd_audio.h>
 #include <86box/hdd_audio.h>
@@ -311,6 +312,9 @@ static const SOUND_CARD sound_cards[] = {
     { &es1370_device                },
     { &es1371_device                },
     { &ess_solo1_device             },
+#ifdef USE_SOFTMODEM
+    { &pct789t_device               },
+#endif
     { &sb_awe64d_device             },
     { &es1373_device                },
     { &ct5880_device                },
