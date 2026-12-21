@@ -309,6 +309,9 @@ static const SOUND_CARD sound_cards[] = {
     { &vortex2_device               },
     { &cmi8338_device               },
     { &cmi8738_device               },
+#ifdef USE_SOFTMODEM
+    { &cmi8738_hsp56_device         },
+#endif
     { &es1370_device                },
     { &es1371_device                },
     { &ess_solo1_device             },

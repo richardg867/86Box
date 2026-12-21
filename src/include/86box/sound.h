@@ -319,6 +319,9 @@ extern const device_t azt2320_device;
 extern const device_t cmi8338_device;
 extern const device_t cmi8338_onboard_device;
 extern const device_t cmi8738_device;
+#ifdef USE_SOFTMODEM
+extern const device_t cmi8738_hsp56_device;
+#endif
 extern const device_t cmi8738_onboard_device;
 extern const device_t cmi8738_6ch_onboard_device;
 

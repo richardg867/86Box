@@ -33,17 +33,25 @@
 #include <86box/gameport.h>
 #include <86box/nmi.h>
 #include <86box/ui.h>
+#ifdef USE_SOFTMODEM
+#    include <86box/snd_pct789t.h>
+#    include <86box/modem/modem_common.h>
+#    include <86box/modem/modem_ppp.h>
+#    include <86box/modem/modem_sound.h>
+#endif
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
 
 enum {
     /* [23:16] = reg 0F [7:0] (reg 0C [31:24])
+          [14] = PCTel modem flag
           [13] = onboard flag
         [12:8] = reg 0B [4:0] (reg 08 [28:24])
          [7:0] = PCI device ID [7:0] */
-    CMEDIA_CMI8338     = 0x000000,
-    CMEDIA_CMI8738_4CH = 0x040011, /* chip version 039 with 4-channel output */
-    CMEDIA_CMI8738_6CH = 0x080011  /* chip version 055 with 6-channel output */
+    CMEDIA_CMI8338       = 0x000000,
+    CMEDIA_CMI8738_4CH   = 0x040011, /* chip version 039 with 4-channel output */
+    CMEDIA_CMI8738_6CH   = 0x080011, /* chip version 055 with 6-channel output */
+    CMEDIA_CMI8738_HSP56 = 0x084011  /* chip version 055 with 4-channel output and modem */
 };
 
 enum {
@@ -115,6 +123,7 @@ typedef struct _cmi8x38_ {
     sb_t *sb;
     void *src_snd;
     void *gameport;
+    void *modem;
     void *io_traps[TRAP_MAX];
 
     cmi8x38_dma_t dma[2];
@@ -1077,6 +1086,10 @@ cmi8x38_pci_read(int func, int addr, UNUSED(int len), void *priv)
         ret = dev->pci_regs[addr];
         cmi8x38_log("CMI8x38: pci_read(%02X) = %02X\n", addr, ret);
     }
+#ifdef USE_SOFTMODEM
+    else if ((func == 1) && dev->modem)
+        ret = pct789t_pci_read(func, addr, len, dev->modem);
+#endif
 
     return ret;
 }
@@ -1086,6 +1099,14 @@ cmi8x38_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
 {
     cmi8x38_t *dev = (cmi8x38_t *) priv;
 
+#ifdef USE_SOFTMODEM
+    if ((func == 1) && dev->modem) {
+        /* The subsystem ID write enable is assumed to be for both functions. */
+        if (((addr & 0xfc) != 0x2c) || (dev->io_regs[0x1a] & 0x01))
+            pct789t_pci_write(func, addr, len, val, dev->modem);
+        return;
+    }
+#endif
     if (func)
         return;
 
@@ -1123,6 +1144,12 @@ cmi8x38_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
                 val &= 0x0f;
             else
                 return;
+            break;
+
+        case 0xc4: /* power management control/status */
+            if (dev->type != CMEDIA_CMI8738_HSP56)
+                return;
+            val &= 0x03;
             break;
 
         case 0x0c:
@@ -1664,7 +1691,7 @@ cmi8x38_speed_changed(void *priv)
 stereo:
             dev->dma[i].channels = 2;
         } else {
-            if (chfmt45 & 0x80)
+            if ((chfmt45 & 0x80) && (dev->type != CMEDIA_CMI8738_HSP56))
                 dev->dma[i].channels = (chfmt6 & 0x80) ? 6 : 5;
             else if (chfmt45 & 0x20)
                 dev->dma[i].channels = 4;
@@ -1680,6 +1707,11 @@ stereo:
         dsr >>= 2;
         freqreg >>= 3;
     }
+
+#ifdef USE_SOFTMODEM
+    if (dev->modem)
+        pct789t_speed_changed(dev->modem);
+#endif
 
 #ifdef ENABLE_CMI8X38_LOG
     if (cmi8x38_do_log)
@@ -1715,6 +1747,15 @@ cmi8x38_reset(void *priv)
         dev->pci_regs[0x2f] = 0x01;
         dev->pci_regs[0x34] = 0x40;
     }
+    if (dev->type == CMEDIA_CMI8738_HSP56) {
+        dev->pci_regs[0x0e] = 0x80; /* multi-function */
+
+        /* Power management capability: D1 and D2, no PME#. */
+        dev->pci_regs[0x34] = 0xc0;
+        dev->pci_regs[0xc0] = 0x01;
+        dev->pci_regs[0xc2] = 0x02;
+        dev->pci_regs[0xc3] = 0x06;
+    }
     dev->pci_regs[0x3d] = 0x01;
     dev->pci_regs[0x3e] = 0x02;
     dev->pci_regs[0x3f] = 0x18;
@@ -1746,12 +1787,21 @@ cmi8x38_reset(void *priv)
 
     /* Reset Sound Blaster 16 mixer. */
     sb_ct1745_mixer_reset(dev->sb);
+
+#ifdef USE_SOFTMODEM
+    /* Reset modem. */
+    if (dev->modem)
+        pct789t_reset(dev->modem);
+#endif
 }
 
 static void *
 cmi8x38_init(const device_t *info)
 {
     cmi8x38_t *dev = calloc(1, sizeof(cmi8x38_t));
+#ifdef USE_SOFTMODEM
+    int        inst = device_get_instance();
+#endif
 
     /* Set the chip type. */
     if ((info->local == CMEDIA_CMI8738_6CH) && !device_get_config_int("six_channel"))
@@ -1809,6 +1859,16 @@ cmi8x38_init(const device_t *info)
         dev->io_traps[TRAP_MPU] = io_trap_add(cmi8338_io_trap, dev);
     }
 
+#ifdef USE_SOFTMODEM
+    /* Initialize modem. The configuration context has to be set again, as it
+       is not preserved by the nested devices of the Sound Blaster 16. */
+    if (dev->type == CMEDIA_CMI8738_HSP56) {
+        device_context_inst(&cmi8738_hsp56_device, inst);
+        dev->modem = pct789t_cmi8738_init(&dev->pci_slot);
+        device_context_restore();
+    }
+#endif
+
     /* Add PCI card. */
     pci_add_card((info->local & (1 << 13)) ? PCI_ADD_SOUND : PCI_ADD_NORMAL, cmi8x38_pci_read, cmi8x38_pci_write, dev, &dev->pci_slot);
 
@@ -1827,6 +1887,11 @@ cmi8x38_close(void *priv)
 
     for (int i = 0; i < TRAP_MAX; i++)
         io_trap_remove(dev->io_traps[i]);
+
+#ifdef USE_SOFTMODEM
+    if (dev->modem)
+        pct789t_close(dev->modem);
+#endif
 
     /* release the host's input. */
     dev->dma[0].record_enabled = dev->dma[1].record_enabled = 0;
@@ -1882,6 +1947,26 @@ static const device_config_t cmi8738_config[] = {
   // clang-format on
 };
 
+#ifdef USE_SOFTMODEM
+static const device_config_t cmi8738_hsp56_config[] = {
+  // clang-format off
+    {
+        .name           = "receive_input",
+        .description    = "Receive MIDI input",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+#include <86box/modem/modem_softmodem_config.h>
+    { .name = "", .description = "", .type = CONFIG_END }
+  // clang-format on
+};
+#endif
+
 const device_t cmi8338_device = {
     .name          = "C-Media CMI8338",
     .internal_name = "cmi8338",
@@ -1923,6 +2008,22 @@ const device_t cmi8738_device = {
     .force_redraw  = NULL,
     .config        = cmi8738_config
 };
+
+#ifdef USE_SOFTMODEM
+const device_t cmi8738_hsp56_device = {
+    .name          = "C-Media CMI8738-SX HSP56",
+    .internal_name = "cmi8738_hsp56",
+    .flags         = DEVICE_PCI | DEVICE_AUDIO_IN, /* audio input */
+    .local         = CMEDIA_CMI8738_HSP56,
+    .init          = cmi8x38_init,
+    .close         = cmi8x38_close,
+    .reset         = cmi8x38_reset,
+    .available     = NULL,
+    .speed_changed = cmi8x38_speed_changed,
+    .force_redraw  = NULL,
+    .config        = cmi8738_hsp56_config
+};
+#endif
 
 const device_t cmi8738_onboard_device = {
     .name          = "C-Media CMI8738 (On-Board)",
