@@ -42,6 +42,7 @@
 #include <86box/sio.h>
 #include <86box/sound.h>
 #include <86box/snd_ac97.h>
+#include <86box/snd_pct789t.h>
 #include <86box/video.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_mcga.h>
@@ -210,6 +211,13 @@ const machine_filter_t machine_chipsets[] = {
      from the technical references of AMI MegaKey and earlier, is
      Write Input Port, same as on AMIKey-3.
 */
+
+/* The on-board modem depends on a build option. */
+#ifdef USE_SOFTMODEM
+#    define M748MR_MODEM_FLAG MACHINE_SOUND_SEC
+#else
+#    define M748MR_MODEM_FLAG MACHINE_FLAGS_NONE
+#endif
 
 const machine_t machines[] = {
     // clang-format off
@@ -27187,7 +27195,7 @@ const machine_t machines[] = {
             .max_multi   = 8.0
         },
         .bus_flags = MACHINE_PS2_AGP | MACHINE_BUS_USB,
-        .flags     = MACHINE_AGP_INTERNAL | MACHINE_IDE_DUAL | MACHINE_APM | MACHINE_ACPI | MACHINE_GAMEPORT | MACHINE_SOUND | MACHINE_USB | MACHINE_VIDEO, /* Machine has internal modem: PCTel PCT789T */
+        .flags     = MACHINE_AGP_INTERNAL | MACHINE_IDE_DUAL | MACHINE_APM | MACHINE_ACPI | MACHINE_GAMEPORT | MACHINE_SOUND | M748MR_MODEM_FLAG | MACHINE_USB | MACHINE_VIDEO, /* Machine has internal modem: PCTel PCT789T */
         .ram       = {
             .min  = 8192,
             .max  = 1572864,
@@ -27210,6 +27218,9 @@ const machine_t machines[] = {
         .fdc_device               = NULL,
         .vid_device               = &sis6306_onboard_device,
         .snd_device               = &cmi8338_onboard_device,
+#ifdef USE_SOFTMODEM
+        .snd_sec_device           = &pct789t_onboard_device,
+#endif
         .net_device               = NULL,
         .aliases                  = { "" }
     },

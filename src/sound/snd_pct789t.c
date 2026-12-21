@@ -31,7 +31,6 @@
 #include <86box/86box.h>
 #include <86box/device.h>
 #include <86box/io.h>
-#include <86box/machine.h>
 #include <86box/pci.h>
 #include <86box/sound.h>
 #include <86box/timer.h>
@@ -741,12 +740,7 @@ pct789t_init(const device_t *info)
     uint32_t   type    = onboard ? (info->local & 0xffff) : (uint32_t) device_get_config_int("device_id");
     pct789t_t *dev;
 
-    /* The options of an on-board modem are in the machine's configuration. */
-    if (onboard)
-        device_context(machine_get_device(machine));
     dev = pct789t_init_common(type, PCI_INTA, NULL);
-    if (onboard)
-        device_context_restore();
 
     pci_add_card(onboard ? PCI_ADD_MODEM : PCI_ADD_NORMAL, pct789t_pci_read, pct789t_pci_write, dev, dev->pci_slot);
 
@@ -796,6 +790,13 @@ static const device_config_t pct789t_config[] = {
   // clang-format on
 };
 
+static const device_config_t pct789t_onboard_config[] = {
+  // clang-format off
+#include <86box/modem/modem_softmodem_config.h>
+    { .name = "", .description = "", .type = CONFIG_END }
+  // clang-format on
+};
+
 const device_t pct789t_device = {
     .name          = "PCTel PCT789T",
     .internal_name = "pct789t",
@@ -821,5 +822,5 @@ const device_t pct789t_onboard_device = {
     .available     = NULL,
     .speed_changed = pct789t_speed_changed,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = pct789t_onboard_config
 };
