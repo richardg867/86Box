@@ -6,7 +6,7 @@
  *
  *          This file is part of the 86Box distribution.
  *
- *          AC'97 softmodem backend (DTMF decoding, regional line tones,
+ *          Softmodem backend (DTMF decoding, regional line tones,
  *          in-tree v90modem DSP, and shared serial-modem data layer).
  *
  * Authors: RichardG, <richardg867@gmail.com>
