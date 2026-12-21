@@ -99,7 +99,8 @@
 #define MACHINE_UART_TER          0x0000000000004000ULL /* sys has int ter UART */
 #define MACHINE_UART_QUA          0x0000000000008000ULL /* sys has int qua UART */
 #define MACHINE_GAMEPORT          0x0000000000010000ULL /* sys has int game port */
-#define MACHINE_SOUND             0x0000000000020000ULL /* sys has int sound */
+#define MACHINE_SOUND_PRI         0x0000000000020000ULL /* sys has int pri sound */
+#define MACHINE_SOUND_SEC         0x0000020000000000ULL /* sys has int sec sound */
 #define MACHINE_SOUND_FIXED       0x0000002000000000ULL /* sound slot 1 is fixed onboard */
 #define MACHINE_NIC_PRI           0x0000000000040000ULL /* sys has int pri NIC */
 #define MACHINE_NIC_SEC           0x0000000400000000ULL /* sys has int sec NIC */
@@ -135,6 +136,7 @@
 #define MACHINE_SUPER_IO_GAME     (MACHINE_SUPER_IO | MACHINE_GAMEPORT)
 #define MACHINE_SUPER_IO_DUAL     (MACHINE_SUPER_IO | MACHINE_LPT_SEC | \
                                    MACHINE_UART_TER | MACHINE_UART_QUA)
+#define MACHINE_SOUND             (MACHINE_SOUND_PRI)
 #define MACHINE_AV                (MACHINE_VIDEO | MACHINE_SOUND)    /* sys has video and sound */
 #define MACHINE_AG                (MACHINE_SOUND | MACHINE_GAMEPORT) /* sys has sound and game port */
 #define MACHINE_NIC               (MACHINE_NIC_PRI)
@@ -408,6 +410,7 @@ typedef struct _machine_ {
     const device_t        *vid_device;
     const device_t        *tablet_device;
     const device_t        *snd_device;
+    const device_t        *snd_sec_device; /* sound card 2 with MACHINE_SOUND_SEC */
     const device_t        *net_device;
     const device_t        *ide_device;  /* on-board IDE chip, not the chipset's */
     const device_t        *scsi_device; /* on-board SCSI chip */
@@ -419,6 +422,7 @@ typedef struct _machine_ {
     void                  *vid_device;
     void                  *tablet_device;
     void                  *snd_device;
+    void                  *snd_sec_device;
     void                  *net_device;
     void                  *ide_device;
     void                  *scsi_device;
@@ -465,6 +469,7 @@ extern const device_t *machine_get_fdc_device(int m);
 extern const device_t *machine_get_vid_device(int m);
 extern const device_t *machine_get_tablet_device(int m);
 extern const device_t *machine_get_snd_device(int m);
+extern const device_t *machine_get_snd_sec_device(int m);
 extern const device_t *machine_get_net_device(int m);
 extern const device_t *machine_get_pcmcia_device(int m);
 extern const device_t *machine_get_ide_device(int m);

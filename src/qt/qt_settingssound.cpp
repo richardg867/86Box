@@ -321,7 +321,7 @@ SettingsSound::onCurrentMachineChanged(const int machineId)
     QAbstractItemModel *models[SOUND_CARD_MAX]       = { 0 };
     int                 removeRows_[SOUND_CARD_MAX]  = { 0 };
     int                 selectedRows[SOUND_CARD_MAX] = { 0 };
-    int                 m_has_snd                    = machine_has_flags(machineId, MACHINE_SOUND);
+    int                 m_has_snd                    = (!!machine_has_flags_64(machineId, MACHINE_SOUND_PRI)) | ((!!machine_has_flags_64(machineId, MACHINE_SOUND_SEC)) << 1);
     const bool          m_fixed_snd                  = machine_has_flags_64(machineId, MACHINE_SOUND_FIXED);
 
     for (uint8_t i = 0; i < SOUND_CARD_MAX; ++i) {
@@ -346,16 +346,17 @@ SettingsSound::onCurrentMachineChanged(const int machineId)
                 if (i == 0) {
                     if (c != SOUND_INTERNAL)
                         continue;
-                } else if (c == SOUND_INTERNAL) {
+                } else if ((c == SOUND_INTERNAL) && !(m_has_snd & (1 << i))) {
                     continue;
                 }
-            } else if ((c == SOUND_INTERNAL) && ((i != 0) || !m_has_snd)) {
+            } else if ((c == SOUND_INTERNAL) && !(m_has_snd & (1 << i))) {
                 continue;
             }
 
             QString name = card.name;
-            if (i == 0 && c == SOUND_INTERNAL && m_has_snd && machine_get_snd_device(machineId)) {
-                const QString devName = DeviceConfig::DeviceName(machine_get_snd_device(machineId), machine_get_snd_device(machineId)->internal_name, 0);
+            const device_t *internal = (i == 1) ? machine_get_snd_sec_device(machineId) : machine_get_snd_device(machineId);
+            if (c == SOUND_INTERNAL && internal) {
+                const QString devName = DeviceConfig::DeviceName(internal, internal->internal_name, 0);
                 name += QStringLiteral(" (%1)").arg(devName);
             }
             int row = rows[i].add(name, c);
@@ -374,7 +375,7 @@ SettingsSound::onCurrentMachineChanged(const int machineId)
         cbox[i]->setCurrentIndex(selectedRows[i]);
     }
     if (m_fixed_snd)
-        ui->pushButtonConfigureSoundCard1->setEnabled(m_has_snd && device_has_config(machine_get_snd_device(machineId)));
+        ui->pushButtonConfigureSoundCard1->setEnabled((m_has_snd & 1) && device_has_config(machine_get_snd_device(machineId)));
 
     // Midi Out
     auto *model      = ui->comboBoxMidiOut->model();
@@ -447,8 +448,8 @@ SettingsSound::updateSoundInputEnabled()
 
         const int sndCard = cbox->currentData().toInt();
         if (sndCard == SOUND_INTERNAL) {
-            const device_t *dev = machine_get_snd_device(machineId);
-            if (machine_has_flags(machineId, MACHINE_SOUND) && (dev != nullptr) &&
+            const device_t *dev = (i == 2) ? machine_get_snd_sec_device(machineId) : machine_get_snd_device(machineId);
+            if (machine_has_flags_64(machineId, (i == 2) ? MACHINE_SOUND_SEC : MACHINE_SOUND_PRI) && (dev != nullptr) &&
                 (dev->flags & DEVICE_AUDIO_IN))
                 hasInput = true;
         } else if (sound_card_has_input(sndCard)) {
@@ -504,7 +505,10 @@ SettingsSound::on_comboBoxSoundCard2_currentIndexChanged(int index)
 
     int sndCard = ui->comboBoxSoundCard2->currentData().toInt();
 
-    ui->pushButtonConfigureSoundCard2->setEnabled(sound_card_has_config(sndCard));
+    if (sndCard == SOUND_INTERNAL)
+        ui->pushButtonConfigureSoundCard2->setEnabled(machine_has_flags_64(machineId, MACHINE_SOUND_SEC) && device_has_config(machine_get_snd_sec_device(machineId)));
+    else
+        ui->pushButtonConfigureSoundCard2->setEnabled(sound_card_has_config(sndCard));
     if (!inMachineChange)
         soundCardCurrent[1] = sndCard;
     updateSoundInputEnabled();
@@ -515,6 +519,8 @@ SettingsSound::on_pushButtonConfigureSoundCard2_clicked()
 {
     int             sndCard = ui->comboBoxSoundCard2->currentData().toInt();
     const device_t *device  = sound_card_getdevice(sndCard);
+    if (sndCard == SOUND_INTERNAL)
+        device = machine_get_snd_sec_device(machineId);
     sound_card_cfg_changed[1] |= DeviceConfig::ConfigureDevice(device, 2);
 }
 

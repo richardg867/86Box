@@ -1044,7 +1044,7 @@ VMManagerSystem::setupVars()
             auto audio_device        = sound_card_getdevice(audio_id);
             auto audio_name          = DeviceConfig::DeviceName(audio_device, sound_card_get_internal_name(audio_id), 1);
             if ((ci != -1) && (QString(audio_internal_name) == "internal")) {
-                auto internal_device = machine_get_snd_device(ci);
+                auto internal_device = (device_number == "2") ? machine_get_snd_sec_device(ci) : machine_get_snd_device(ci);
                 if (internal_device)
                     audio_name.append(QString(" (%1)").arg(DeviceConfig::DeviceName(internal_device, internal_device->internal_name, 0)));
             }

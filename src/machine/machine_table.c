@@ -29464,6 +29464,15 @@ machine_get_snd_device(int m)
 }
 
 const device_t *
+machine_get_snd_sec_device(int m)
+{
+    if (machines[m].snd_sec_device)
+        return (machines[m].snd_sec_device);
+
+    return (NULL);
+}
+
+const device_t *
 machine_get_net_device(int m)
 {
     if (machines[m].net_device)

@@ -5532,6 +5532,8 @@ ide_plan(ide_owner_t owners[IDE_BUS_MAX], int mach, const int hdc[], const int s
     }
     if ((snd[0] == SOUND_INTERNAL) && (m->snd_device != NULL))
         ide_plan_claim(&plan, ide_plan_boards(m->snd_device, 1), m->snd_device, 1, 1);
+    if ((snd[1] == SOUND_INTERNAL) && (m->snd_sec_device != NULL))
+        ide_plan_claim(&plan, ide_plan_boards(m->snd_sec_device, 2), m->snd_sec_device, 2, 1);
 
     /* Then the sound cards, and the disk controllers with boards of their
        own; a PCI card that can take any pair (IDE_BOARDS_PCI_CARD) comes
