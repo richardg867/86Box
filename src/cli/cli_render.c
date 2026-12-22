@@ -74,11 +74,14 @@ enum {
     CLI_RENDER_MDA   = 0x11,
 };
 
+#define CLI_RENDER_PALETTE_MS 100 /* minimum time between palette updates */
+
 typedef struct {
     uint16_t framebuffer[CLI_RENDER_FB_SIZE]; /* characters and attributes last sent by the video card */
     uint16_t rendered[CLI_RENDER_FB_SIZE];    /* characters and attributes currently on the terminal */
     uint8_t  invalidate, do_blink;
-    int      columns, palette_gen;
+    int      columns;
+    uint32_t palette[16], palette_time; /* colors currently on the terminal */
 } cli_render_line_t;
 
 typedef struct _cli_render_png_ {
@@ -173,7 +176,7 @@ static void *libsixel_handle = NULL,
 static char    infobox[256];
 static uint8_t palette_4bit[16], palette_8bit[16], sixel_color_mask[3];
 static int     cursor_x = -1, cursor_y = -1, cursor_visible = -1, cursor_moved = 1; /* visible: -1 = unknown */
-static ATOMIC_INT          palette_gen;
+static uint32_t            clear_color, clear_time;
 static uint32_t            colors_8bit[256], palette_24bit[16];
 static double              sixel_color_factor[3];
 static time_t              gfx_last = 0;
@@ -674,9 +677,6 @@ cli_render_setpal(monitor_t *monitor, uint8_t index, uint32_t color)
     cli_render_findclosest(color, &palette_4bit[index], &palette_8bit[index]);
     palette_24bit[index] = color;
 
-    /* Partial line updates must not mix colors from different palettes. */
-    ATOMIC_INC(palette_gen);
-
     cli_render_log("CLI Render: setpal(%d, %06X) = %d/%d\n",
                    index, color, palette_4bit[index], palette_8bit[index]);
 }
@@ -695,6 +695,28 @@ cli_render_clearbg(char *p)
     return p;
 }
 
+static uint32_t
+cli_render_getcolor(uint8_t index)
+{
+    /* Get the color as seen by the terminal, to ignore changes it can't display. */
+    switch (cli_term.color_level) {
+        case TERM_COLOR_3BIT:
+            return palette_4bit[index] & 7;
+
+        case TERM_COLOR_4BIT:
+            return palette_4bit[index];
+
+        case TERM_COLOR_8BIT:
+            return palette_8bit[index];
+
+        case TERM_COLOR_24BIT:
+            return palette_24bit[index];
+
+        default:
+            return 0;
+    }
+}
+
 static void
 cli_render_updateline(int y)
 {
@@ -706,27 +728,32 @@ cli_render_updateline(int y)
     if (!line || !line->columns || (y >= cli_term.size_y))
         return;
     int columns = MIN(line->columns, cli_term.size_x);
+    int full    = line->invalidate;
 
-    /* Find the first changed character. */
-    int x = 0;
-    if (!line->invalidate) {
-        while ((x < columns) && (line->framebuffer[x] == line->rendered[x]))
-            x++;
-        if (x >= columns)
-            return;
+    /* Look for palette changes, which affect existing characters using those colors. These are
+       rate limited to not flood the terminal on palette fades. If characters are rendered with
+       new colors before then, invalidate those colors so that they are looked at again later. */
+    uint8_t  mda              = render_data.prev_mode == CLI_RENDER_MDA;
+    uint32_t now              = plat_get_ticks();
+    int      update_palette   = full || ((now - line->palette_time) >= CLI_RENDER_PALETTE_MS);
+    uint16_t changed_colors   = 0;
+    uint16_t postponed_colors = 0;
+    for (int i = 0; !mda && (i < 16); i++) {
+        uint32_t color = cli_render_getcolor(i);
+        if (color == line->palette[i])
+            continue;
+        if (update_palette) {
+            line->palette[i] = color;
+            changed_colors |= 1 << i;
+        } else {
+            postponed_colors |= 1 << i;
+        }
     }
-
-    /* Render the entire line if it was invalidated, or if the palette has
-       changed since then, as the existing characters have outdated colors. */
-    int gen  = ATOMIC_LOAD(palette_gen);
-    int full = line->invalidate || (line->palette_gen != gen);
-    if (full)
-        x = 0;
-    line->invalidate  = 0;
-    line->palette_gen = gen;
+    if (changed_colors)
+        line->palette_time = now;
+    line->invalidate = 0;
 
     /* Start with a fresh state. Formatting is always reset between lines. */
-    uint8_t mda              = render_data.prev_mode == CLI_RENDER_MDA;
     uint8_t sgr_started      = 0;
     uint8_t sgr_blackout     = -1;
     uint8_t prev_sgr_fg      = 0;
@@ -739,11 +766,18 @@ cli_render_updateline(int y)
     char    in_charset       = 'B';
     int     cx               = -1;
 
-    for (; x < columns; x++) {
-        /* Skip characters which are already on the terminal. */
+    for (int x = 0; x < columns; x++) {
+        /* Skip characters which are already on the terminal with the right colors. */
         uint16_t chr_attr = line->framebuffer[x];
-        if (!full && (chr_attr == line->rendered[x]))
-            continue;
+        if (!full && (chr_attr == line->rendered[x])) {
+            if (!changed_colors)
+                continue;
+            uint16_t colors = 1 << cga_ansi_palette[(chr_attr >> 12) & (line->do_blink ? 7 : 15)];
+            if ((chr_attr & 0xff) && ((chr_attr & 0xff) != 0x20) && ((chr_attr & 0xff) != 0xff))
+                colors |= 1 << cga_ansi_palette[(chr_attr >> 8) & 15]; /* not a blank character */
+            if (!(colors & changed_colors))
+                continue;
+        }
         line->rendered[x] = chr_attr;
 
         /* Output what we have so far if the buffer is almost full. */
@@ -881,6 +915,14 @@ cli_render_updateline(int y)
         }
     }
 
+    /* Stop if nothing was rendered. */
+    if (cx < 0)
+        return;
+    for (int i = 0; i < 16; i++) {
+        if (postponed_colors & (1 << i))
+            line->palette[i] = 0xffffffff;
+    }
+
     /* Go back to the ASCII charset if we switched out of it. */
     if (in_charset != 'B')
         p += sprintf(p, "\033(B");
@@ -945,6 +987,9 @@ cli_render_clearscreen(int forget)
     char buf[256];
     strcpy(cli_render_clearbg(buf), "\033[2J\033[0m");
     fputs(buf, CLI_RENDER_OUTPUT);
+
+    clear_color = cli_render_getcolor(0);
+    clear_time  = plat_get_ticks();
 
     for (int i = 0; i < CLI_RENDER_MAX_LINES; i++) {
         if (lines[i]) {
@@ -1382,6 +1427,10 @@ cli_render_process(void *priv)
                     render_data.prev_rowcount = render_data.rowcount;
                     cli_render_clearscreen(1);
                 }
+
+                /* Clear the screen if the black color has changed, as that is also used outside the text. */
+                if ((render_data.y == 0) && (render_data.mode == CLI_RENDER_CGA) && (cli_render_getcolor(0) != clear_color) && ((plat_get_ticks() - clear_time) >= CLI_RENDER_PALETTE_MS))
+                    cli_render_clearscreen(0);
 
                 /* Get line structure. */
                 cli_render_line_t *line = cli_render_getline(render_data.y);
