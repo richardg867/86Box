@@ -183,6 +183,7 @@ static cli_render_line_t  *lines[CLI_RENDER_MAX_LINES];
 static struct {
     thread_t *thread;
     event_t  *wake_render_thread, *render_complete;
+    ATOMIC_INT render_pending;
 
     uint8_t mode, block, invalidate_all;
 
@@ -223,6 +224,17 @@ cli_render_log(const char *fmt, ...)
 #    define cli_render_log(fmt, ...)
 #endif
 
+/* The render thread can also be woken up by title and side-band output, so it
+   must be told when there is a rendering request to be completed. Otherwise,
+   it would signal completion of a request while that is still being filled or
+   rendered, allowing the next one (such as the next text line) to overwrite it. */
+static void
+cli_render_submit(void)
+{
+    ATOMIC_STORE(render_data.render_pending, 1);
+    thread_set_event(render_data.wake_render_thread);
+}
+
 void
 cli_render_blank(monitor_t *monitor)
 {
@@ -233,7 +245,7 @@ cli_render_blank(monitor_t *monitor)
 
     render_data.mode = CLI_RENDER_BLANK;
 
-    thread_set_event(render_data.wake_render_thread);
+    cli_render_submit();
 }
 
 void
@@ -255,14 +267,14 @@ cli_render_gfx(monitor_t *monitor, const char *str)
 
         /* Render image if we have valid data. */
         if (ATOMIC_LOAD(cli_blit) == 2) {
-            if (render_data.mode != CLI_RENDER_GFX) {
-                thread_wait_event(render_data.render_complete, -1);
-                thread_reset_event(render_data.render_complete);
-            }
+            /* Don't wait for an image that is still being rendered. */
+            if (thread_wait_event(render_data.render_complete, (render_data.mode == CLI_RENDER_GFX) ? 0 : -1))
+                return;
+            thread_reset_event(render_data.render_complete);
 
             render_data.mode = CLI_RENDER_GFX;
 
-            thread_set_event(render_data.wake_render_thread);
+            cli_render_submit();
         }
 
         return;
@@ -328,7 +340,7 @@ cli_render_gfx_box(monitor_t *monitor, const char *str)
     infobox[sizeof(infobox) - 1] = '\0';
     render_data.infobox          = infobox;
 
-    thread_set_event(render_data.wake_render_thread);
+    cli_render_submit();
 }
 
 void
@@ -357,7 +369,7 @@ cli_render_cga(monitor_t *monitor, uint8_t y, uint8_t rowcount,
     render_data.con       = con;
     render_data.y         = y;
 
-    thread_set_event(render_data.wake_render_thread);
+    cli_render_submit();
 }
 
 void
@@ -385,7 +397,7 @@ cli_render_mda(monitor_t *monitor, uint8_t y, uint8_t rowcount, int xlimit,
     render_data.con       = con;
     render_data.y         = y;
 
-    thread_set_event(render_data.wake_render_thread);
+    cli_render_submit();
 }
 
 void
@@ -436,7 +448,7 @@ cli_render_monitorenter(void)
             cli_term.decrqss_cursor);
 
     if (render_data.block != 2) {
-        thread_set_event(render_data.wake_render_thread);
+        cli_render_submit();
         thread_wait_event(render_data.render_complete, -1); /* avoid race conditions */
     }
 }
@@ -1045,16 +1057,21 @@ cli_render_process(void *priv)
         prev_sgr_blink, prev_sgr_bg, prev_sgr_fg,
         in_charset, new_cx, new_cy;
     uint16_t           chr_attr;
-    int                i, w, x;
+    int                i, w, x, pending = 1;
     cli_render_line_t *line;
     png_structp        png_ptr;
     png_infop          info_ptr;
 
     while (1) {
-        thread_set_event(render_data.render_complete);
+        /* Signal completion only if there was a rendering request. */
+        if (pending) {
+            ATOMIC_STORE(render_data.render_pending, 0);
+            thread_set_event(render_data.render_complete);
+        }
 
         thread_wait_event(render_data.wake_render_thread, -1);
         thread_reset_event(render_data.wake_render_thread);
+        pending = ATOMIC_LOAD(render_data.render_pending);
 
         /* Output any requested title change. */
         if (render_data.title[0]) {
@@ -1099,7 +1116,7 @@ cli_render_process(void *priv)
             fputc(fifo8_pop(&render_data.sideband), CLI_RENDER_OUTPUT);
 
         /* Trigger invalidation on a mode transition. */
-        if (render_data.mode != render_data.prev_mode) {
+        if (pending && (render_data.mode != render_data.prev_mode)) {
             if (render_data.prev_mode == CLI_RENDER_BLANK)
                 render_data.infobox = NULL; /* invalidate infobox when exiting BLANK */
             else if (render_data.prev_mode == CLI_RENDER_GFX)
@@ -1123,6 +1140,12 @@ cli_render_process(void *priv)
                     cli_render_updateline(lines[i]->buffer, i, 1, cursor_x, cursor_y);
                 }
             }
+        }
+
+        /* The rendering data is only valid if there is a request. */
+        if (!pending) {
+            fflush(CLI_RENDER_OUTPUT);
+            continue;
         }
 
         /* Render according to the current mode. */
