@@ -1092,6 +1092,7 @@ emu8008_init(UNUSED(const device_t *info))
 
     /* Creative Gameport Joystick (VIRTUAL\*CTL7009) */
     dev->gameport = gameport_add(&gameport_pnp_device);
+    gameport_set_pci(dev->gameport);
 
     /* Legacy SB16 ISA/DDMA companion (VIRTUAL\SB16EMULATION) */
     dev->sb_legacy = device_add(&sb_emu8008_legacy_device);

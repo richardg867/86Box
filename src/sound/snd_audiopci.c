@@ -3153,6 +3153,7 @@ es1370_init(const device_t *info)
     dev->line_mon = sound_line_monitor_add(es1370_line_gain, dev);
 
     dev->gameport = gameport_add(&gameport_pnp_device);
+    gameport_set_pci(dev->gameport);
     gameport_remap(dev->gameport, 0x200);
 
     pci_add_card((info->local & 1) ? PCI_ADD_SOUND : PCI_ADD_NORMAL, es1370_pci_read, es1370_pci_write, dev, &dev->pci_slot);
@@ -3212,6 +3213,7 @@ es1371_init(const device_t *info)
     dev->line_mon = sound_line_monitor_add(es1371_line_gain, dev);
 
     dev->gameport = gameport_add(&gameport_pnp_device);
+    gameport_set_pci(dev->gameport);
     gameport_remap(dev->gameport, 0x200);
 
     pci_add_card((info->local & 1) ? PCI_ADD_SOUND : PCI_ADD_NORMAL, es1371_pci_read, es1371_pci_write, dev, &dev->pci_slot);

@@ -7819,6 +7819,7 @@ ess_solo1_legacy_init(void)
     sb_dsp_set_mpu(&ess->dsp, ess->mpu);
 
     ess->gameport = gameport_add(&gameport_pnp_device);
+    gameport_set_pci(ess->gameport);
 
     sb_dsp_setaddr(&ess->dsp, 0);
     sb_dsp_setirq(&ess->dsp, 0);

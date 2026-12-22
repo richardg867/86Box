@@ -1991,8 +1991,10 @@ vortex2_init(UNUSED(const device_t *info))
        answers there and the card's legacy byte reads as an empty port. */
     timer_add(&dev->fm_timer[0], fm_timer1, dev, 0);
     timer_add(&dev->fm_timer[1], fm_timer2, dev, 0);
-    if (device_get_config_int("gameport"))
+    if (device_get_config_int("gameport")) {
         dev->gameport = gameport_add(&gameport_pnp_device);
+        gameport_set_pci(dev->gameport);
+    }
 
     vortex2_speed_changed(dev);
     timer_add(&dev->block_timer, vortex2_block, dev, 1);

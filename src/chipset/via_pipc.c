@@ -2162,6 +2162,7 @@ pipc_init(const device_t *info)
         dev->src_snd = sound_source_add_stream(I_NORMAL, pipc_sb_get_buffer, dev);
 
         dev->gameport = gameport_add(&gameport_sio_device);
+        gameport_set_pci(dev->gameport);
 
         dev->sio = device_add(&via_vt82c686_sio_device);
         dev->hwm = device_add(&via_vt82c686_hwm_device);

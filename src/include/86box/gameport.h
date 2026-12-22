@@ -218,6 +218,7 @@ extern void    joystick_usb_a0_over(void *priv);
 extern void  gameport_update_joystick_type(uint8_t gp);
 extern void  gameport_remap(void *priv, uint16_t address);
 extern void  gameport_remap_alt(void *priv, uint16_t address, uint8_t len);
+extern void  gameport_set_pci(void *priv);
 extern void  gameport_set_decode(void *priv, int read_enabled, int write_enabled);
 extern void *gameport_add(const device_t *gameport_type);
 

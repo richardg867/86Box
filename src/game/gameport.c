@@ -26,6 +26,7 @@
 #include <86box/86box.h>
 #include <86box/machine.h>
 #include "cpu.h"
+#include "x86.h"
 #include <86box/device.h>
 #include <86box/io.h>
 #include <86box/timer.h>
@@ -52,6 +53,7 @@ typedef struct _gameport_ {
     uint8_t                     alt_len;
     uint8_t                     read_enabled;
     uint8_t                     write_enabled;
+    uint8_t                     pci_isa_bridge;
     struct _joystick_instance_ *joystick;
     struct _gameport_          *next;
 } gameport_t;
@@ -447,6 +449,18 @@ gameport_time(joystick_instance_t *joystick, int nr, int axis)
 }
 
 static void
+gameport_io_cycles(const gameport_t *dev)
+{
+    if (dev->pci_isa_bridge) {
+        /* An I/O access which goes through a PCI to ISA bridge takes about 5 ISA clocks,
+           plus 6 for each byte the bridge splits it into: 1.39 us for a byte, 2.13 us for
+           a word (measured on a PIIX4). This runs once per byte, so spread out the 5. */
+        cycles -= ISA_CYCLES((5 + (6 * io_size))) / io_size;
+    } else
+        cycles -= ISA_CYCLES((8 << (is_pcjr || machine_is_pcjx(machine))));
+}
+
+static void
 gameport_write(UNUSED(uint16_t addr), UNUSED(uint8_t val), void *priv)
 {
     gameport_t          *dev      = (gameport_t *) priv;
@@ -465,7 +479,7 @@ gameport_write(UNUSED(uint16_t addr), UNUSED(uint8_t val), void *priv)
     /* Notify the interface. */
     joystick->intf->write(joystick->dat);
 
-    cycles -= ISA_CYCLES((8 << (is_pcjr || machine_is_pcjx(machine))));
+    gameport_io_cycles(dev);
 }
 
 static uint8_t
@@ -492,7 +506,7 @@ gameport_read(UNUSED(uint16_t addr), void *priv)
     const uint8_t ret     = joystick->state | buttons;
 #endif
 
-    cycles -= ISA_CYCLES((8 << (is_pcjr || machine_is_pcjx(machine))));
+    gameport_io_cycles(dev);
 
     return ret;
 }
@@ -623,6 +637,16 @@ gameport_remap(void *priv, uint16_t address)
     gameport_remap_common(dev, address, dev->alt_addr, dev->alt_len);
 }
 
+/* Mark a port as part of a PCI device, which is not behind the PCI to ISA bridge. */
+void
+gameport_set_pci(void *priv)
+{
+    gameport_t *dev = (gameport_t *) priv;
+
+    if (dev)
+        dev->pci_isa_bridge = 0;
+}
+
 /* Map the same port at a second address, for chips that decode it at both a
    fixed legacy address and a relocatable one (such as a PCI BAR). */
 void
@@ -688,6 +712,9 @@ gameport_init(const device_t *info)
     dev->joystick = joystick_instance[joy_insn];
     dev->read_enabled  = 1;
     dev->write_enabled = 1;
+
+    /* ISA is behind a bridge on PCI machines. PC-98 has a C-bus instead. */
+    dev->pci_isa_bridge = machine_has_bus(machine, MACHINE_BUS_PCI) && !IS_ARCH(machine, MACHINE_PC98);
 
     /* Map game port to the default address. Not applicable on PnP-only ports. */
     dev->len = (info->local >> 16) & 0xff;

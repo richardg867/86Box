@@ -1800,6 +1800,7 @@ cmi8x38_init(const device_t *info)
 
     /* Initialize game port. */
     dev->gameport = gameport_add(&gameport_pnp_device);
+    gameport_set_pci(dev->gameport);
 
     /* Initialize I/O traps. */
     if (dev->type == CMEDIA_CMI8338) {

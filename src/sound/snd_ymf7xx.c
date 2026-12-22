@@ -2456,6 +2456,7 @@ ymf7xx_init(const device_t *info)
     dev->sb->mpu->tx_limit = 16; /* 16-byte transmit FIFO */
 
     dev->gameport = gameport_add(&gameport_pnp_1io_device);
+    gameport_set_pci(dev->gameport);
 
     /* AC'97 codec. */
     ac97_codec_attach(&dev->codec, 1);
