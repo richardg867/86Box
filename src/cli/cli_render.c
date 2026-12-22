@@ -75,10 +75,10 @@ enum {
 };
 
 typedef struct {
-    uint16_t framebuffer[CLI_RENDER_FB_SIZE];
-    char     buffer[CLI_RENDER_ANSIBUF_SIZE];
-    uint8_t  invalidate, full_width, do_render, do_blink;
-    int      columns;
+    uint16_t framebuffer[CLI_RENDER_FB_SIZE]; /* characters and attributes last sent by the video card */
+    uint16_t rendered[CLI_RENDER_FB_SIZE];    /* characters and attributes currently on the terminal */
+    uint8_t  invalidate, do_blink;
+    int      columns, palette_gen;
 } cli_render_line_t;
 
 typedef struct _cli_render_png_ {
@@ -171,8 +171,9 @@ static void *libsixel_handle = NULL,
             *libsixel_dither = NULL, *libsixel_output = NULL;
 
 static char    infobox[256];
-static uint8_t palette_4bit[16], palette_8bit[16], sixel_color_mask[3],
-    cursor_x = -1, cursor_y = -1;
+static uint8_t palette_4bit[16], palette_8bit[16], sixel_color_mask[3];
+static int     cursor_x = -1, cursor_y = -1, cursor_visible = -1, cursor_moved = 1; /* visible: -1 = unknown */
+static ATOMIC_INT          palette_gen;
 static uint32_t            colors_8bit[256], palette_24bit[16];
 static double              sixel_color_factor[3];
 static time_t              gfx_last = 0;
@@ -431,10 +432,9 @@ cli_render_monitorenter(void)
     }
 
     /* Set up terminal. */
-    cursor_x = cursor_y = -1;
     fprintf(CLI_RENDER_OUTPUT,
             "\033[0m"        /* reset formatting */
-            "\033[1;1H"      /* move cursor to top left corner */
+            "\033[1H"        /* move cursor to top left corner */
             "\033[2J\033[3J" /* clear screen */
             "\033[%d q"      /* set cursor style to default (from query response, or default 0 which some terminals accept) */
             "\033[?25h"      /* show cursor */
@@ -599,6 +599,9 @@ cli_render_setcolorlevel(void)
             break;
     }
 
+    /* Partial line updates must not mix color levels. */
+    render_data.invalidate_all = 1;
+
     /* Get libsixel dither object. */
     if (sixel_dither_get) {
         /* Limit level to what is supported by the color register count. */
@@ -671,6 +674,9 @@ cli_render_setpal(monitor_t *monitor, uint8_t index, uint32_t color)
     cli_render_findclosest(color, &palette_4bit[index], &palette_8bit[index]);
     palette_24bit[index] = color;
 
+    /* Partial line updates must not mix colors from different palettes. */
+    ATOMIC_INC(palette_gen);
+
     cli_render_log("CLI Render: setpal(%d, %06X) = %d/%d\n",
                    index, color, palette_4bit[index], palette_8bit[index]);
 }
@@ -682,7 +688,7 @@ cli_render_clearbg(char *p)
     sprintf(p, "\033[0;");
     p += 4; /* get rid of gcc warning */
     int i = 0;
-    if ((render_data.mode < 0x10) || !(i = cli_term.setcolor(p, 0, 1)))
+    if ((render_data.prev_mode < CLI_RENDER_CGA) || !(i = cli_term.setcolor(p, 0, 1)))
         *--p = '\0';
     p += i;
     p += sprintf(p, "m");
@@ -690,49 +696,263 @@ cli_render_clearbg(char *p)
 }
 
 static void
-cli_render_updateline(char *buf, uint8_t y, uint8_t full_width, uint8_t new_cx, uint8_t new_cy)
+cli_render_updateline(int y)
 {
-    /* Get line. */
-    cli_render_line_t *line = cli_render_getline(y);
-    if (!line)
+    char  buf[CLI_RENDER_ANSIBUF_SIZE];
+    char *p = buf;
+
+    /* Don't render lines which are empty or beyond the terminal's limit. */
+    cli_render_line_t *line = lines[y];
+    if (!line || !line->columns || (y >= cli_term.size_y))
+        return;
+    int columns = MIN(line->columns, cli_term.size_x);
+
+    /* Find the first changed character. */
+    int x = 0;
+    if (!line->invalidate) {
+        while ((x < columns) && (line->framebuffer[x] == line->rendered[x]))
+            x++;
+        if (x >= columns)
+            return;
+    }
+
+    /* Render the entire line if it was invalidated, or if the palette has
+       changed since then, as the existing characters have outdated colors. */
+    int gen  = ATOMIC_LOAD(palette_gen);
+    int full = line->invalidate || (line->palette_gen != gen);
+    if (full)
+        x = 0;
+    line->invalidate  = 0;
+    line->palette_gen = gen;
+
+    /* Start with a fresh state. Formatting is always reset between lines. */
+    uint8_t mda              = render_data.prev_mode == CLI_RENDER_MDA;
+    uint8_t sgr_started      = 0;
+    uint8_t sgr_blackout     = -1;
+    uint8_t prev_sgr_fg      = 0;
+    uint8_t prev_sgr_bg      = 0;
+    uint8_t prev_sgr_ul      = 0;
+    uint8_t prev_sgr_int     = 0;
+    uint8_t prev_sgr_reverse = 0;
+    uint8_t prev_sgr_blink   = 0;
+    int     prev_attr        = -1;
+    char    in_charset       = 'B';
+    int     cx               = -1;
+
+    for (; x < columns; x++) {
+        /* Skip characters which are already on the terminal. */
+        uint16_t chr_attr = line->framebuffer[x];
+        if (!full && (chr_attr == line->rendered[x]))
+            continue;
+        line->rendered[x] = chr_attr;
+
+        /* Output what we have so far if the buffer is almost full. */
+        if ((p - buf) > (sizeof(buf) - 256)) {
+            fwrite(buf, 1, p - buf, CLI_RENDER_OUTPUT);
+            p = buf;
+        }
+
+        /* Move to this character if required. */
+        if (cx < 0) {
+            if (x == 0)
+                p += sprintf(p, "\033[%dH", y + 1);
+            else
+                p += sprintf(p, "\033[%d;%dH", y + 1, x + 1);
+            if (mda)
+                p = cli_render_clearbg(p);
+        } else if (cx != x) {
+            char move[16];
+            int  move_len = (x == (cx + 1)) ? sprintf(move, "\033[C") : sprintf(move, "\033[%dC", x - cx);
+
+            /* Print the unchanged characters in between again if that takes up no more
+               bandwidth than moving over them, and requires no formatting changes. */
+            char gap[32];
+            int  gap_len = 0;
+            for (int i = cx; i < x; i++) {
+                uint8_t     chr = (mda && !(line->framebuffer[i] & 0x7700)) ? 0 : (line->framebuffer[i] & 0xff);
+                const char *str = cli_term.can_utf8 ? cp437[chr] : &cp437_fallback[chr][1];
+                gap_len += strlen(str);
+                if ((gap_len > move_len) || ((line->framebuffer[i] >> 8) != prev_attr) || (!cli_term.can_utf8 && (cp437_fallback[chr][0] != in_charset))) {
+                    gap_len = 0;
+                    break;
+                }
+                strcpy(&gap[gap_len - strlen(str)], str);
+            }
+            p += sprintf(p, "%s", gap_len ? gap : move);
+        }
+        cx = x + 1;
+
+        /* Set formatting if it's different from the last character's. */
+        uint8_t chr  = chr_attr & 0xff;
+        uint8_t attr = chr_attr >> 8;
+        if (!mda && (attr != prev_attr)) {
+            /* If blinking is enabled, use the top bit for that instead of bright background. */
+            uint8_t sgr_fg    = cga_ansi_palette[attr & 15];
+            uint8_t sgr_bg    = cga_ansi_palette[(attr >> 4) & (line->do_blink ? 7 : 15)];
+            uint8_t sgr_blink = line->do_blink && (attr & 0x80);
+
+            /* Set foreground color. */
+            if ((prev_attr < 0) || (sgr_fg != prev_sgr_fg)) {
+                APPEND_SGR();
+                p += cli_term.setcolor(p, sgr_fg, 0);
+                prev_sgr_fg = sgr_fg;
+            }
+
+            /* Set background color. */
+            if ((prev_attr < 0) || (sgr_bg != prev_sgr_bg)) {
+                APPEND_SGR();
+                p += cli_term.setcolor(p, sgr_bg, 1);
+                prev_sgr_bg = sgr_bg;
+            }
+
+            /* Set blink. */
+            if (sgr_blink != prev_sgr_blink) {
+                APPEND_SGR();
+                p += sprintf(p, sgr_blink ? ((cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? "6" : "5") : "25");
+                prev_sgr_blink = sgr_blink;
+            }
+        } else if (mda) {
+            uint8_t attr77 = attr & 0x77;
+            if (!attr77) {
+                /* Create a blank space by discarding all attributes then printing a space. */
+                if (!sgr_blackout) {
+                    APPEND_SGR();
+                    p += sprintf(p, "0;");
+                    p += cli_term.setcolor(p, 0, 1);
+                    prev_sgr_ul = prev_sgr_int = prev_sgr_blink = prev_sgr_reverse = 0;
+                }
+                sgr_blackout = 1;
+                chr          = 0;
+            } else {
+                sgr_blackout = 0;
+
+                /* Set reverse. */
+                uint8_t sgr_reverse = (attr77 == 0x70);
+                if (sgr_reverse != prev_sgr_reverse) {
+                    APPEND_SGR();
+                    p += sprintf(p, sgr_reverse ? "7" : "27");
+                    prev_sgr_reverse = sgr_reverse;
+                }
+
+                /* Set underline. Cannot co-exist with reverse. */
+                uint8_t sgr_ul = ((attr & 0x07) == 1) && !sgr_reverse;
+                if (sgr_ul != prev_sgr_ul) {
+                    APPEND_SGR();
+                    p += sprintf(p, sgr_ul ? "4" : "24");
+                    prev_sgr_ul = sgr_ul;
+                }
+
+                /* Set blink, if enabled. */
+                uint8_t sgr_blink = (attr & 0x80) && line->do_blink;
+                if (sgr_blink != prev_sgr_blink) {
+                    APPEND_SGR();
+                    p += sprintf(p, sgr_blink ? ((cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? "6" : "5") : "25");
+                    prev_sgr_blink = sgr_blink;
+                }
+
+                /* Set intense. Cannot co-exist with both reverse and blink simultaneously. */
+                uint8_t sgr_int = (attr & 0x08) && !(sgr_reverse && sgr_blink);
+                if (sgr_int != prev_sgr_int) {
+                    APPEND_SGR();
+                    p += sprintf(p, sgr_int ? "1" : "22");
+                    prev_sgr_int = sgr_int;
+                }
+            }
+        }
+        prev_attr = attr;
+
+        /* Finish any SGRs we may have started. */
+        if (sgr_started) {
+            sgr_started = 0;
+            *p++        = 'm';
+        }
+
+        /* Add character. */
+        if (cli_term.can_utf8) {
+            p += sprintf(p, "%s", cp437[chr]);
+        } else {
+            /* Switch charsets if required. */
+            if (in_charset != cp437_fallback[chr][0]) {
+                in_charset = cp437_fallback[chr][0];
+                p += sprintf(p, "\033(%s", cp437_fallback[chr]);
+            } else {
+                p += sprintf(p, "%s", &cp437_fallback[chr][1]);
+            }
+        }
+    }
+
+    /* Go back to the ASCII charset if we switched out of it. */
+    if (in_charset != 'B')
+        p += sprintf(p, "\033(B");
+
+    /* Clear any leftovers from a wider line. */
+    if (full && (columns < cli_term.size_x)) {
+        p = cli_render_clearbg(p);
+        p += sprintf(p, "\033[K");
+    }
+
+    /* Reset formatting and output rendered line. */
+    p += sprintf(p, "\033[0m");
+    fwrite(buf, 1, p - buf, CLI_RENDER_OUTPUT);
+
+    /* The cursor must be moved back to its place. */
+    cursor_moved = 1;
+}
+
+static void
+cli_render_updatecursor(void)
+{
+    /* The cursor is hidden if it's disabled or beyond the terminal's limit. */
+    int visible = (cursor_x >= 0) && (cursor_y >= 0) && (cursor_x < cli_term.size_x) && (cursor_y < cli_term.size_y);
+    if (visible && (cursor_moved || (cursor_visible != 1)))
+        fprintf(CLI_RENDER_OUTPUT, "\033[%d;%dH", cursor_y + 1, cursor_x + 1);
+    if (visible != cursor_visible)
+        fputs(visible ? "\033[?25h" : "\033[?25l", CLI_RENDER_OUTPUT);
+    cursor_moved   = 0;
+    cursor_visible = visible;
+}
+
+static void
+cli_render_updateinfobox(const char *text)
+{
+    if (!text[0])
         return;
 
-    /* Update line if required and within the terminal's limit. */
-    if ((y < cli_term.size_y) && buf && ((buf == line->buffer) || strcmp(buf, line->buffer))) {
-        /* Copy line to buffer. */
-        if (buf && (buf != line->buffer))
-            strcpy(line->buffer, buf);
+    int         w         = strlen(text);
+    const char *box_start = cli_term.can_utf8 ? "" : "\033(0";
+    const char *box_end   = cli_term.can_utf8 ? "" : "\033(B";
 
-        /* Move to line, reset formatting and clear line if required. */
-        char sgr[256], *p = sgr;
-        p += sprintf(p, "\033[%d;1H", y + 1);
-        p                = cli_render_clearbg(p);
-        line->full_width = full_width;
-        if (!full_width)
-            strcpy(p, "\033[2K");
-        fputs(sgr, CLI_RENDER_OUTPUT);
+    /* Render top line. */
+    fprintf(CLI_RENDER_OUTPUT, "\033[0m\033[1H\033[30;47m%s%s", box_start, cli_term.can_utf8 ? cp437[0xc9] : "\x6C");
+    for (int i = 0; i < w; i++)
+        fputs(cli_term.can_utf8 ? cp437[0xcd] : "\x71", CLI_RENDER_OUTPUT);
+    fprintf(CLI_RENDER_OUTPUT, "%s%s", cli_term.can_utf8 ? cp437[0xbb] : "\x6B", box_end);
 
-        /* Print line. */
-        fputs(line->buffer, CLI_RENDER_OUTPUT);
-        fputs("\033[0m", CLI_RENDER_OUTPUT);
+    /* Render middle line. */
+    const char *side = cli_term.can_utf8 ? cp437[0xba] : "\x78";
+    fprintf(CLI_RENDER_OUTPUT, "\033[2H%s%s%s%s%s%s%s", box_start, side, box_end, text, box_start, side, box_end);
 
-        /* Force cursor update. */
-        cursor_x = ~new_cx;
+    /* Render bottom line. */
+    fprintf(CLI_RENDER_OUTPUT, "\033[3H%s%s", box_start, cli_term.can_utf8 ? cp437[0xc8] : "\x6D");
+    for (int i = 0; i < w; i++)
+        fputs(cli_term.can_utf8 ? cp437[0xcd] : "\x71", CLI_RENDER_OUTPUT);
+    fprintf(CLI_RENDER_OUTPUT, "%s%s\033[0m", cli_term.can_utf8 ? cp437[0xbc] : "\x6A", box_end);
+}
+
+static void
+cli_render_clearscreen(int forget)
+{
+    char buf[256];
+    strcpy(cli_render_clearbg(buf), "\033[2J\033[0m");
+    fputs(buf, CLI_RENDER_OUTPUT);
+
+    for (int i = 0; i < CLI_RENDER_MAX_LINES; i++) {
+        if (lines[i]) {
+            lines[i]->invalidate = 1;
+            if (forget)
+                lines[i]->columns = 0;
+        }
     }
-
-    /* Update cursor if required. */
-    if ((new_cx != cursor_x) || (new_cy != cursor_y)) {
-        cursor_x = new_cx;
-        cursor_y = new_cy;
-
-        if ((cursor_x >= cli_term.size_x) || (cursor_y >= cli_term.size_y)) /* cursor disabled */
-            fputs("\033[?25l", CLI_RENDER_OUTPUT);
-        else /* cursor enabled */
-            fprintf(CLI_RENDER_OUTPUT, "\033[%d;%dH\033[?25h", cursor_y + 1, cursor_x + 1);
-    }
-
-    /* Flush output. */
-    fflush(CLI_RENDER_OUTPUT);
 }
 
 void
@@ -1047,22 +1267,14 @@ cli_render_process_screenshot(char *path, uint32_t *buf, int start_x, int start_
 static void
 cli_render_process(void *priv)
 {
-    char    buf[CLI_RENDER_ANSIBUF_SIZE], *p;
-    uint8_t has_changed, full_width = 1,
-        chr, attr, attr77,
-        sgr_started, sgr_blackout,
-        sgr_ul, sgr_int, sgr_reverse,
-        sgr_blink, sgr_bg, sgr_fg,
-        prev_sgr_ul, prev_sgr_int, prev_sgr_reverse,
-        prev_sgr_blink, prev_sgr_bg, prev_sgr_fg,
-        in_charset, new_cx, new_cy;
-    uint16_t           chr_attr;
-    int                i, w, x, pending = 1;
-    cli_render_line_t *line;
-    png_structp        png_ptr;
-    png_infop          info_ptr;
+    char buf[CLI_RENDER_ANSIBUF_SIZE];
+    char infobox_text[sizeof(infobox) + 32] = { 0 };
+    int  pending                            = 1;
 
     while (1) {
+        /* Flush any output from the previous run. */
+        fflush(CLI_RENDER_OUTPUT);
+
         /* Signal completion only if there was a rendering request. */
         if (pending) {
             ATOMIC_STORE(render_data.render_pending, 0);
@@ -1075,27 +1287,24 @@ cli_render_process(void *priv)
 
         /* Output any requested title change. */
         if (render_data.title[0]) {
-            p = buf;
+            char *p = buf;
             p += sprintf(p, "\033]0;");
-            for (i = 0; render_data.title[i]; i++) {
+            for (int i = 0; render_data.title[i]; i++) {
                 if (cli_term.can_utf8 && (render_data.title[i] >= 0x80)) {
                     /* Encode UTF-8. */
-                    if (render_data.title[i] < 0x800) {
-                        w = 1;
-                        x = 0xc0;
-                    } else if (render_data.title[i] < 0x10000) {
-                        w = 2;
-                        x = 0xe0;
-                    } else if (render_data.title[i] < 0x200000) {
-                        w = 3;
-                        x = 0xf0;
-                    } else {
+                    int shift;
+                    if (render_data.title[i] < 0x800)
+                        shift = 1;
+                    else if (render_data.title[i] < 0x10000)
+                        shift = 2;
+                    else if (render_data.title[i] < 0x200000)
+                        shift = 3;
+                    else
                         continue;
-                    }
-                    *p++ = ~(0x7f >> w) | ((render_data.title[i] >> (w * 6)) & (0x3f >> w));
-                    while (w > 0) {
-                        w--;
-                        *p++ = 0x80 | ((render_data.title[i] >> (w * 6)) & 0x3f);
+                    *p++ = ~(0x7f >> shift) | ((render_data.title[i] >> (shift * 6)) & (0x3f >> shift));
+                    while (shift > 0) {
+                        shift--;
+                        *p++ = 0x80 | ((render_data.title[i] >> (shift * 6)) & 0x3f);
                     }
                 } else if ((render_data.title[i] >= 0x20) && (render_data.title[i] <= 0x7e)) {
                     *p++ = render_data.title[i];
@@ -1116,307 +1325,107 @@ cli_render_process(void *priv)
             fputc(fifo8_pop(&render_data.sideband), CLI_RENDER_OUTPUT);
 
         /* Trigger invalidation on a mode transition. */
-        if (pending && (render_data.mode != render_data.prev_mode)) {
+        int mode_changed = pending && (render_data.mode != render_data.prev_mode);
+        if (mode_changed) {
             if (render_data.prev_mode == CLI_RENDER_BLANK)
                 render_data.infobox = NULL; /* invalidate infobox when exiting BLANK */
             else if (render_data.prev_mode == CLI_RENDER_GFX)
                 ATOMIC_STORE(cli_blit, 0); /* stop blitting when exiting GFX */
             render_data.prev_mode      = render_data.mode;
             render_data.invalidate_all = 1;
+            infobox_text[0]            = '\0';
+            cursor_x = cursor_y = -1;
         }
 
-        /* Invalidate all lines if requested. */
+        /* Invalidate and redraw everything if requested. */
         if (render_data.invalidate_all) {
             render_data.invalidate_all = 0;
 
-            /* Clear screen. */
-            strcpy(cli_render_clearbg(buf), "\033[2J\033[3J");
-            fputs(buf, CLI_RENDER_OUTPUT);
+            fputs("\033[3J", CLI_RENDER_OUTPUT);
+            cli_render_clearscreen(mode_changed);
+            cursor_visible = -1;
 
-            /* Invalidate and redraw each line. */
-            for (i = 0; i < CLI_RENDER_MAX_LINES; i++) {
-                if (lines[i]) {
-                    lines[i]->invalidate = 1;
-                    cli_render_updateline(lines[i]->buffer, i, 1, cursor_x, cursor_y);
-                }
+            if (render_data.prev_mode == CLI_RENDER_BLANK) {
+                cli_render_updateinfobox(infobox_text);
+            } else if (render_data.prev_mode >= CLI_RENDER_CGA) {
+                for (int i = 0; i < CLI_RENDER_MAX_LINES; i++)
+                    cli_render_updateline(i);
             }
+            cli_render_updatecursor();
         }
 
         /* The rendering data is only valid if there is a request. */
-        if (!pending) {
-            fflush(CLI_RENDER_OUTPUT);
+        if (!pending)
             continue;
-        }
 
         /* Render according to the current mode. */
         switch (render_data.mode) {
             case CLI_RENDER_BLANK:
-                /* Render infobox if required. */
-                if (render_data.infobox) {
-                    /* Render middle line, while determining the box's width. */
-                    p = buf;
-                    p += sprintf(p, "\033[30;47m");
-                    if (cli_term.can_utf8)
-                        p += sprintf(p, "%s", cp437[0xba]);
-                    else
-                        p += sprintf(p, "\033(0\x78\033(B");
-                    w = sprintf(p, render_data.infobox, render_data.infobox_sx, render_data.infobox_sy);
-                    p += w;
-                    if (cli_term.can_utf8)
-                        sprintf(p, "%s", cp437[0xba]);
-                    else
-                        sprintf(p, "\033(0\x78\033(B");
-                    cli_render_updateline(buf, 1, 0, -1, -1);
-
-                    /* Render top line. */
-                    if (cli_term.can_utf8) {
-                        p = buf + 8;
-                        p += sprintf(p, "%s", cp437[0xc9]);
-                        for (i = 0; i < w; i++)
-                            p += sprintf(p, "%s", cp437[0xcd]);
-                        sprintf(p, "%s", cp437[0xbb]);
-                    } else {
-                        p    = buf + 11;
-                        *p++ = '\x6C';
-                        for (i = 0; i < w; i++)
-                            *p++ = '\x71';
-                        sprintf(p, "\x6B\033(B");
-                    }
-                    cli_render_updateline(buf, 0, 0, -1, -1);
-
-                    /* Render bottom line. */
-                    if (cli_term.can_utf8) {
-                        p = buf + 8;
-                        memcpy(p, cp437[0xc8], 3);
-                        p += 3;
-                        p += 3 * w;
-                        memcpy(p, cp437[0xbc], 3);
-                    } else {
-                        p    = buf + 11;
-                        *p++ = '\x6D';
-                        p += w;
-                        *p = '\x6A';
-                    }
-                    cli_render_updateline(buf, 2, 0, -1, -1);
-
-                    i = 3;
-                } else {
-                    i = 0;
-                }
-
-                /* Render blank lines where the infobox is not needed. */
+                /* Render infobox if it has changed. */
                 buf[0] = '\0';
-                x      = MIN(cli_term.size_y, CLI_RENDER_MAX_LINES);
-                for (; i < x; i++) {
-                    if (lines[i])
-                        cli_render_updateline(buf, i, 0, -1, -1);
+                if (render_data.infobox)
+                    snprintf(buf, sizeof(infobox_text), render_data.infobox, render_data.infobox_sx, render_data.infobox_sy);
+                if (strcmp(buf, infobox_text)) {
+                    strcpy(infobox_text, buf);
+                    cli_render_clearscreen(1);
+                    cli_render_updateinfobox(infobox_text);
                 }
                 break;
 
             case CLI_RENDER_CGA:
             case CLI_RENDER_MDA:
-                /* Set initial state. */
-                p      = NULL;
-                new_cx = render_data.con ? cursor_x : -1;
-                new_cy = cursor_y;
-
-                /* Get line structure. */
-                line = cli_render_getline(render_data.y);
-                if (!line)
-                    goto next;
-
                 /* The text line count changes along with the character height. Clear the screen
                    and forget about its contents, so that no lines beyond the new limits are left
                    behind, and all lines within them are re-rendered as they come in. This is only
                    done at the top, as the character height may change halfway through the screen. */
                 if ((render_data.y == 0) && (render_data.rowcount != render_data.prev_rowcount)) {
                     render_data.prev_rowcount = render_data.rowcount;
-
-                    strcpy(cli_render_clearbg(buf), "\033[2J");
-                    fputs(buf, CLI_RENDER_OUTPUT);
-
-                    for (i = 0; i < CLI_RENDER_MAX_LINES; i++) {
-                        if (lines[i]) {
-                            lines[i]->invalidate = 1;
-                            lines[i]->buffer[0]  = '\0';
-                        }
-                    }
+                    cli_render_clearscreen(1);
                 }
 
-                /* Determine if this line was invalidated and should be re-rendered. */
-                has_changed = 0;
-                full_width  = 1;
-                if (line->invalidate) {
-                    line->invalidate = 0;
-                    has_changed      = 1;
-                }
-                if (render_data.do_render != line->do_render) {
-                    line->do_render = render_data.do_render;
-                    has_changed     = 1;
-                }
+                /* Get line structure. */
+                cli_render_line_t *line = cli_render_getline(render_data.y);
+                if (!line)
+                    break;
+
+                /* Changing the blink mode affects characters which have not changed. */
                 if (render_data.do_blink != line->do_blink) {
-                    line->do_blink = render_data.do_blink;
-                    has_changed    = 1;
+                    line->do_blink   = render_data.do_blink;
+                    line->invalidate = 1;
                 }
 
-                /* Copy framebuffer while determining whether or not
-                   it has changed, as well as the cursor position. */
-                for (i = x = 0; (i < render_data.xlimit) && (x < cli_term.size_x); i += render_data.xinc, x++) {
-                    /* Compare and copy 16-bit character+attribute value. */
-                    chr_attr = *((uint16_t *) &render_data.fb[(render_data.fb_base << 1) & render_data.fb_mask]);
-                    if (chr_attr != line->framebuffer[x]) {
-                        has_changed          = 1;
-                        line->framebuffer[x] = chr_attr;
-                    }
+                /* Hide cursor if it's disabled. */
+                if (!render_data.con)
+                    cursor_x = cursor_y = -1;
+
+                /* Copy framebuffer while looking for the cursor position. */
+                uint32_t fb_base = render_data.fb_base;
+                int      columns = 0;
+                for (int i = 0; (i < render_data.xlimit) && (columns < CLI_RENDER_FB_SIZE); i += render_data.xinc) {
+                    if (render_data.do_render)
+                        line->framebuffer[columns] = AS_U16(render_data.fb[(fb_base << 1) & render_data.fb_mask]);
+                    else
+                        line->framebuffer[columns] = 0;
 
                     /* If the cursor is on this location, set it as the new cursor position. */
-                    if ((render_data.fb_base == render_data.ca) && render_data.con) {
-                        new_cx = x;
-                        new_cy = render_data.y;
+                    if ((fb_base == render_data.ca) && render_data.con && ((cursor_x != columns) || (cursor_y != render_data.y))) {
+                        cursor_x     = columns;
+                        cursor_y     = render_data.y;
+                        cursor_moved = 1;
                     }
 
-                    render_data.fb_base += render_data.fb_step;
+                    columns++;
+                    fb_base += render_data.fb_step;
                 }
 
-                /* Clear leftover characters if the text column count has changed. */
-                if (x != line->columns) {
-                    line->columns = x;
-                    has_changed   = 1;
-                    full_width    = 0;
+                /* Render the entire line if the text column count has changed. */
+                if (columns != line->columns) {
+                    line->columns    = columns;
+                    line->invalidate = 1;
                 }
 
-                /* Don't render if the framebuffer hasn't changed. */
-                if (!has_changed)
-                    goto next;
-
-                /* Start with a fresh state. */
-                p           = buf;
-                *p          = '\0';
-                sgr_started = prev_sgr_blink = prev_sgr_bg = prev_sgr_fg = prev_sgr_ul = prev_sgr_int = prev_sgr_reverse = 0;
-                in_charset                                                                                               = 'B';
-                sgr_blackout                                                                                             = -1;
-
-                /* Render each character. */
-                for (i = x = 0; (i < render_data.xlimit) && (x < cli_term.size_x); i += render_data.xinc, x++) {
-                    if (render_data.do_render) {
-                        chr_attr = line->framebuffer[x];
-                        chr      = chr_attr & 0xff;
-                        attr     = chr_attr >> 8;
-                    } else {
-                        chr = attr = 0;
-                    }
-
-                    if (render_data.mode == CLI_RENDER_CGA) {
-                        /* Set foreground color. */
-                        sgr_fg = cga_ansi_palette[attr & 15];
-                        if ((x == 0) || (sgr_fg != prev_sgr_fg)) {
-                            APPEND_SGR();
-                            p += cli_term.setcolor(p, sgr_fg, 0);
-                            prev_sgr_fg = sgr_fg;
-                        }
-
-                        /* If blinking is enabled, use the top bit for that instead of bright background. */
-                        if (render_data.do_blink) {
-                            sgr_blink = attr & 0x80;
-                            attr &= 0x7f;
-                        } else
-                            sgr_blink = 0;
-
-                        /* Set background color. */
-                        sgr_bg = cga_ansi_palette[attr >> 4];
-                        if ((x == 0) || (sgr_bg != prev_sgr_bg)) {
-                            APPEND_SGR();
-                            p += cli_term.setcolor(p, sgr_bg, 1);
-                            prev_sgr_bg = sgr_bg;
-                        }
-
-                        /* Set blink. */
-                        if ((x == 0) || (sgr_blink != prev_sgr_blink)) {
-                            APPEND_SGR();
-                            p += sprintf(p, sgr_blink ? ((cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? "6" : "5") : "25");
-                            prev_sgr_blink = sgr_blink;
-                        }
-                    } else {
-                        attr77 = attr & 0x77;
-                        if (!attr77) {
-                            /* Create a blank space by discarding all attributes then printing a space. */
-                            if (!sgr_blackout) {
-                                APPEND_SGR();
-                                p += sprintf(p, "0");
-                                sgr_blackout = 1;
-                                prev_sgr_ul = prev_sgr_int = prev_sgr_blink = prev_sgr_reverse = 0;
-                            }
-                            chr = 0;
-                        } else {
-                            sgr_blackout = 0;
-
-                            /* Set reverse. */
-                            sgr_reverse = (attr77 == 0x70);
-                            if (sgr_reverse != prev_sgr_reverse) {
-                                APPEND_SGR();
-                                p += sprintf(p, sgr_reverse ? "7" : "27");
-                                prev_sgr_reverse = sgr_reverse;
-                            }
-
-                            /* Set underline. Cannot co-exist with reverse. */
-                            sgr_ul = ((attr & 0x07) == 1) && !sgr_reverse;
-                            if (sgr_ul != prev_sgr_ul) {
-                                APPEND_SGR();
-                                p += sprintf(p, sgr_ul ? "4" : "24");
-                                prev_sgr_ul = sgr_ul;
-                            }
-
-                            /* Set blink, if enabled. */
-                            sgr_blink = (attr & 0x80) && render_data.do_blink;
-                            if (sgr_blink != prev_sgr_blink) {
-                                APPEND_SGR();
-                                p += sprintf(p, sgr_blink ? ((cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? "6" : "5") : "25");
-                                prev_sgr_blink = sgr_blink;
-                            }
-
-                            /* Set intense. Cannot co-exist with both reverse and blink simultaneously. */
-                            sgr_int = (attr & 0x08) && !(sgr_reverse && sgr_blink);
-                            if (sgr_int != prev_sgr_int) {
-                                APPEND_SGR();
-                                p += sprintf(p, sgr_int ? "1" : "22");
-                                prev_sgr_int = sgr_int;
-                            }
-                        }
-                    }
-
-                    /* Finish any SGRs we may have started. */
-                    if (sgr_started) {
-                        sgr_started = 0;
-                        *p++        = 'm';
-                    }
-
-                    /* Add character. */
-                    if (cli_term.can_utf8) {
-                        p += sprintf(p, "%s", cp437[chr]);
-                    } else {
-                        /* Switch charsets if required. */
-                        if (in_charset != cp437_fallback[chr][0]) {
-                            in_charset = cp437_fallback[chr][0];
-                            p += sprintf(p, "\033(%s", cp437_fallback[chr]);
-                        } else {
-                            p += sprintf(p, "%s", &cp437_fallback[chr][1]);
-                        }
-                    }
-                }
-
-                /* Go back to the ASCII charset if we switched out of it. */
-                if (in_charset != 'B')
-                    p += sprintf(p, "\033(B");
-
-                /* Output rendered line. */
-                *p = '\0';
-                p  = buf;
-next:
-                cli_render_updateline(p, render_data.y, full_width, new_cx, new_cy);
-
-                /* Don't re-render if the next thread call is
-                   just for text output with no rendering tasks. */
-                render_data.y = CLI_RENDER_MAX_LINES + 1;
+                cli_render_updateline(render_data.y);
+                cli_render_updatecursor();
                 break;
 
             case CLI_RENDER_GFX:
@@ -1425,13 +1434,13 @@ next:
                     break;
 
                 /* Reset formatting and move cursor to top left corner. */
-                sprintf(cli_render_clearbg(buf), "\033[1;1H");
+                sprintf(cli_render_clearbg(buf), "\033[1H");
                 fputs(buf, CLI_RENDER_OUTPUT);
 
                 if (cli_term.gfx_level & (TERM_GFX_PNG | TERM_GFX_PNG_KITTY)) {
                     /* Initialize PNG data. */
-                    png_ptr   = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-                    png_size  = 0;
+                    png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+                    png_size            = 0;
                     png_first = png_current = malloc(sizeof(cli_render_png_t));
                     png_first->size         = 0;
                     png_first->next         = NULL;
@@ -1440,7 +1449,7 @@ next:
                     png_set_write_fn(png_ptr, NULL, cli_render_process_pngwrite, cli_render_process_pngflush);
 
                     /* Output PNG to data buffer. */
-                    info_ptr = png_create_info_struct(png_ptr);
+                    png_infop info_ptr = png_create_info_struct(png_ptr);
                     png_set_IHDR(png_ptr, info_ptr, render_data.blit_sx, render_data.blit_sy,
                                  8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
                                  PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
@@ -1469,12 +1478,12 @@ next:
                     } else if (cli_term.gfx_level & TERM_GFX_PNG_KITTY) {
                         /* Output image in chunks of up to 4096
                            base64-encoded bytes (3072 real bytes). */
-                        i = 1;
+                        int first = 1;
                         while (png_first) {
                             /* Output header. */
                             fputs("\033_G", CLI_RENDER_OUTPUT);
-                            if (i) {
-                                i = 0;
+                            if (first) {
+                                first = 0;
                                 fputs("a=T,f=100,q=1,", CLI_RENDER_OUTPUT);
                             }
                             fprintf(CLI_RENDER_OUTPUT, "m=%d;", !!png_first->next);
@@ -1494,9 +1503,6 @@ next:
                 } else if (cli_term.gfx_level & TERM_GFX_SIXEL) {
                     cli_render_process_sixel(render_data.blit_fb, render_data.blit_sx, render_data.blit_sy);
                 }
-
-                /* Flush output. */
-                fflush(CLI_RENDER_OUTPUT);
 
                 /* Update render time to keep track of framerate. */
                 gfx_last = time(NULL);
@@ -1598,5 +1604,5 @@ cli_render_close(void)
     }
 
     /* Reset terminal and switch back to xterm's Main Screen Buffer. */
-    fputs("\033[0m\033[999;1H\033[?25h\033[?1049l", CLI_RENDER_OUTPUT);
+    fputs("\033[0m\033[999H\033[?25h\033[?1049l", CLI_RENDER_OUTPUT);
 }
