@@ -1225,32 +1225,23 @@ cli_render_process(void *priv)
                 if (!line)
                     goto next;
 
-                /* Handle changes in text line count. */
-                w = cli_term.size_y / MAX(render_data.rowcount, 1);
-                if (w < render_data.prev_rowcount) {
-                    /* Reset background color. */
-                    cli_render_clearbg(buf);
+                /* The text line count changes along with the character height. Clear the screen
+                   and forget about its contents, so that no lines beyond the new limits are left
+                   behind, and all lines within them are re-rendered as they come in. This is only
+                   done at the top, as the character height may change halfway through the screen. */
+                if ((render_data.y == 0) && (render_data.rowcount != render_data.prev_rowcount)) {
+                    render_data.prev_rowcount = render_data.rowcount;
+
+                    strcpy(cli_render_clearbg(buf), "\033[2J");
                     fputs(buf, CLI_RENDER_OUTPUT);
 
-                    /* Blank all lines beyond the new screen limits. */
-                    x = MIN(cli_term.size_y, CLI_RENDER_MAX_LINES);
-                    x = MIN(render_data.prev_rowcount, x);
-                    for (i = w; i <= x; i++) {
-                        if (lines[i])
-                            lines[i]->invalidate = 0;
-                        fprintf(CLI_RENDER_OUTPUT, "\033[%d;1H\033[2K", i);
-                    }
-                } else if (w > render_data.prev_rowcount) {
-                    /* Redraw all lines beyond the previous screen limits. */
-                    x = MIN(w, CLI_RENDER_MAX_LINES);
-                    for (i = render_data.prev_rowcount - 1; i <= x; i++) {
+                    for (i = 0; i < CLI_RENDER_MAX_LINES; i++) {
                         if (lines[i]) {
                             lines[i]->invalidate = 1;
-                            cli_render_updateline(lines[i]->buffer, i, 0, new_cx, new_cy);
+                            lines[i]->buffer[0]  = '\0';
                         }
                     }
                 }
-                render_data.prev_rowcount = w;
 
                 /* Determine if this line was invalidated and should be re-rendered. */
                 has_changed = 0;
