@@ -1088,7 +1088,7 @@ cmi8x38_pci_read(int func, int addr, UNUSED(int len), void *priv)
     }
 #ifdef USE_SOFTMODEM
     else if ((func == 1) && dev->modem)
-        ret = pct789t_pci_read(func, addr, len, dev->modem);
+        ret = pct789t_pci_read(0, addr, len, dev->modem);
 #endif
 
     return ret;
@@ -1103,7 +1103,7 @@ cmi8x38_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
     if ((func == 1) && dev->modem) {
         /* The subsystem ID write enable is assumed to be for both functions. */
         if (((addr & 0xfc) != 0x2c) || (dev->io_regs[0x1a] & 0x01))
-            pct789t_pci_write(func, addr, len, val, dev->modem);
+            pct789t_pci_write(0, addr, len, val, dev->modem);
         return;
     }
 #endif

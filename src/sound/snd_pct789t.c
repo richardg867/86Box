@@ -589,7 +589,7 @@ pct789t_pci_read(int func, int addr, UNUSED(int len), void *priv)
     const pct789t_t *dev = (pct789t_t *) priv;
     uint8_t          ret = 0xff;
 
-    if (func == ((dev->type == PCTEL_CMI8738) ? 1 : 0))
+    if (!func)
         ret = dev->pci_regs[addr & 0xff];
 
     pct789t_log("PCT789T: pci_read(%02X) = %02X\n", addr, ret);
@@ -603,7 +603,7 @@ pct789t_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
     pct789t_t *dev = (pct789t_t *) priv;
     uint8_t    old;
 
-    if (func != ((dev->type == PCTEL_CMI8738) ? 1 : 0))
+    if (func)
         return;
 
     pct789t_log("PCT789T: pci_write(%02X, %02X)\n", addr, val);
