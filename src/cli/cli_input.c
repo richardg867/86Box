@@ -816,7 +816,14 @@ cli_input_process(void *priv)
             continue;
         }
 #else
-        c = getchar();
+        /* Don't use stdio here, as exit() would then wait on the
+           stdin lock held by this thread until a key is pressed. */
+        uint8_t buf;
+        ssize_t ret;
+        do {
+            ret = read(STDIN_FILENO, &buf, 1);
+        } while ((ret < 0) && (errno == EINTR));
+        c = (ret == 1) ? buf : EOF;
 #endif
         cli_input_log_key("process", c);
 
