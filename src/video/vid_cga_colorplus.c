@@ -373,6 +373,7 @@ colorplus_standalone_init(UNUSED(const device_t *info))
     int display_type;
 
     colorplus_t *colorplus = calloc(1, sizeof(colorplus_t));
+    colorplus->cga.monitor = video_monitor_pending;
 
     video_inform_card(NULL, &timing_colorplus, VIDEO_FLAG_TYPE_CGA, colorplus->cga.monitor);
 
