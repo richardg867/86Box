@@ -28,6 +28,9 @@
 #    define CLI_RENDER_GFXBUF_W     (2048 + 64)
 #    define CLI_RENDER_GFXBUF_H     (2048 + 64)
 
+/* Whether a 6845-compatible CRTC has its cursor enabled. */
+#define CLI_RENDER_CURSOR(crtc) ((((crtc)[0x0a] & 0x60) != 0x20) && (((crtc)[0x0b] & 0x1f) >= ((crtc)[0x0a] & 0x1f)))
+
 enum {
     /* No color capability. */
     TERM_COLOR_NONE = 0,
@@ -105,8 +108,8 @@ extern void cli_render_cga(struct monitor_t *monitor, uint8_t cy, uint8_t rowcou
                            const uint8_t *fb, uint32_t fb_base, uint32_t fb_mask, uint8_t fb_step,
                            uint8_t do_render, uint8_t do_blink,
                            uint32_t ca, uint8_t con);
-extern void cli_render_mda(struct monitor_t *monitor, int xlimit, uint8_t rowcount,
-                           const uint8_t *fb, uint16_t fb_base,
+extern void cli_render_mda(struct monitor_t *monitor, uint8_t y, uint8_t rowcount, int xlimit,
+                           const uint8_t *fb, uint16_t fb_base, uint32_t fb_mask,
                            uint8_t do_render, uint8_t do_blink,
                            uint16_t ca, uint8_t con);
 

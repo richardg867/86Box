@@ -380,6 +380,15 @@ genius_lines(genius_t *genius)
     return ret;
 }
 
+#ifdef USE_CLI
+static int
+genius_cga_graphics(genius_t *genius)
+{
+    return (genius->cga_ctrl & 8) &&
+           (!(genius->genius_control & 0x10) || (genius->genius_control & 0x08) || (genius->cga_ctrl & 2));
+}
+#endif
+
 /* Draw a single line of the screen in either text mode */
 static void
 genius_textline(genius_t *genius, uint8_t background, int mda, int cols80)
@@ -459,11 +468,13 @@ genius_textline(genius_t *genius, uint8_t background, int mda, int cols80)
         cursorline = ((crtc[10] & 0x1F) <= scanline) && ((crtc[11] & 0x1F) >= scanline);
 
 #ifdef USE_CLI
-    if ((dl % 8) == 0)
-        cli_render_mda(genius->monitor, w, crtc[9] & 0x1f,
-                       framebuf, memaddr,
+    /* Both displays can be enabled at once, but only one fits on the terminal.
+       Prioritize CGA graphics, then MDA text, then CGA text. */
+    if ((scanline == 0) && (mda ? !genius_cga_graphics(genius) : !(genius->mda_ctrl & 8)))
+        cli_render_mda(genius->monitor, row, charh - 1, w,
+                       framebuf, memaddr, 0x3fff,
                        1, ctrl & 0x20,
-                       cursoraddr, ctrl & 8);
+                       cursoraddr, CLI_RENDER_CURSOR(crtc));
 #endif
 
     for (int x = 0; x < w; x++) {
@@ -672,6 +683,10 @@ genius_poll(void *priv)
             /* If graphics display enabled, draw graphics on top
              * of the blanked line */
             if (genius->cga_ctrl & 8) {
+#ifdef USE_CLI
+                if (genius_cga_graphics(genius))
+                    cli_render_gfx(genius->monitor, "Genius %dx%d");
+#endif
                 if (((genius->genius_control & 0x11) == 0x00) || (genius->genius_control & 0x08))
                     genius_cgaline(genius);
                 else if ((genius->genius_control & 0x11) == 0x01)

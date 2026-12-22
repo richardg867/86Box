@@ -194,11 +194,11 @@ nga_poll(void *priv)
                 if ((nga->cga.cgamode & CGA_MODE_FLAG_HIGHRES) && !(nga->cga.cgamode & CGA_MODE_FLAG_GRAPHICS)) {
 #ifdef USE_CLI
                     if ((nga->cga.displine % 8) == 0)
-                        cli_render_cga(nga->cga.monitor, nga->cga.memaddr / nga->cga.crtc[1], nga->cga.crtc[9] & 0x1f,
+                        cli_render_cga(nga->cga.monitor, nga->cga.vc, nga->cga.crtc[9] & 0x1f,
                                 nga->cga.crtc[1], 1,
-                                nga->cga.charbuffer, 0, sizeof(nga->cga.charbuffer) - 1, 1,
+                                nga->cga.vram + nga->base, nga->cga.memaddr, 0x3fff, 1,
                                 nga->cga.cgamode & 0x08, nga->cga.cgamode & 0x20,
-                                cursoraddr - nga->cga.memaddr, !(nga->cga.crtc[0x0a] & 0x20) && ((nga->cga.crtc[0x0b] & 0x1f) >= (nga->cga.crtc[0x0a] & 0x1f)));
+                                cursoraddr, !(nga->cga.crtc[0x0a] & 0x20) && ((nga->cga.crtc[0x0b] & 0x1f) >= (nga->cga.crtc[0x0a] & 0x1f)));
 #endif
                     /* for each text column */
                     for (x = 0; x < nga->cga.crtc[CGA_CRTC_HDISP]; x++) {
@@ -241,9 +241,9 @@ nga_poll(void *priv)
                 else if (!(nga->cga.cgamode & CGA_MODE_FLAG_GRAPHICS)) {
 #ifdef USE_CLI
                     if ((nga->cga.displine % 8) == 0)
-                        cli_render_cga(nga->cga.monitor, nga->cga.memaddr / nga->cga.crtc[1], nga->cga.crtc[9] & 0x1f,
+                        cli_render_cga(nga->cga.monitor, nga->cga.vc, nga->cga.crtc[9] & 0x1f,
                                 nga->cga.crtc[1], 1,
-                                nga->cga.vram, nga->cga.memaddr << 1, 0x3fff, 1,
+                                nga->cga.vram + nga->base, nga->cga.memaddr, 0x3fff, 1,
                                 nga->cga.cgamode & 0x08, nga->cga.cgamode & 0x20,
                                 cursoraddr, !(nga->cga.crtc[0x0a] & 0x20) && ((nga->cga.crtc[0x0b] & 0x1f) >= (nga->cga.crtc[0x0a] & 0x1f)));
 #endif
@@ -282,6 +282,9 @@ nga_poll(void *priv)
                     }
                 } else {
                     /* high res modes */
+#ifdef USE_CLI
+                    cli_render_gfx(nga->cga.monitor, "NGA %dx%d");
+#endif
                     if (nga->cga.cgamode & 0x40) {
                         /* 640x400x2 mode */
                         if (nga->cga.cgamode & 0x4 || nga->cga.cgamode & CGA_MODE_FLAG_HIGHRES_GRAPHICS) {

@@ -356,11 +356,11 @@ ogc_poll(void *priv)
                 if (ogc->cga.cgamode & CGA_MODE_FLAG_HIGHRES) {
 #ifdef USE_CLI
                     if ((ogc->cga.displine % 8) == 0)
-                        cli_render_cga(ogc->cga.monitor, ogc->cga.memaddr / ogc->cga.crtc[1], ogc->cga.crtc[9] & 0x1f,
+                        cli_render_cga(ogc->cga.monitor, ogc->cga.vc, ogc->cga.crtc[9] & 0x1f,
                                 ogc->cga.crtc[1], 1,
-                                ogc->cga.charbuffer, 0, sizeof(ogc->cga.charbuffer) - 1, 1,
+                                ogc->cga.vram + ogc->base, ogc->cga.memaddr, 0x3fff, 1,
                                 ogc->cga.cgamode & 0x08, ogc->cga.cgamode & 0x20,
-                                cursoraddr - ogc->cga.memaddr, !(ogc->cga.crtc[0x0a] & 0x20) && ((ogc->cga.crtc[0x0b] & 0x1f) >= (ogc->cga.crtc[0x0a] & 0x1f)));
+                                cursoraddr, !(ogc->cga.crtc[0x0a] & 0x20) && ((ogc->cga.crtc[0x0b] & 0x1f) >= (ogc->cga.crtc[0x0a] & 0x1f)));
 #endif
                     /* for each text column */
                     for (x = 0; x < ogc->cga.crtc[CGA_CRTC_HDISP]; x++) {
@@ -417,9 +417,9 @@ ogc_poll(void *priv)
                 else if (!(ogc->cga.cgamode & CGA_MODE_FLAG_GRAPHICS)) {
 #ifdef USE_CLI
                     if ((ogc->cga.displine % 8) == 0)
-                        cli_render_cga(ogc->cga.monitor, ogc->cga.memaddr / ogc->cga.crtc[1], ogc->cga.crtc[9] & 0x1f,
+                        cli_render_cga(ogc->cga.monitor, ogc->cga.vc, ogc->cga.crtc[9] & 0x1f,
                                 ogc->cga.crtc[1], 1,
-                                ogc->cga.vram, ogc->cga.memaddr << 1, 0x3fff, 1,
+                                ogc->cga.vram + ogc->base, ogc->cga.memaddr, 0x3fff, 1,
                                 ogc->cga.cgamode & 0x08, ogc->cga.cgamode & 0x20,
                                 cursoraddr, !(ogc->cga.crtc[0x0a] & 0x20) && ((ogc->cga.crtc[0x0b] & 0x1f) >= (ogc->cga.crtc[0x0a] & 0x1f)));
 #endif
@@ -471,6 +471,9 @@ ogc_poll(void *priv)
                     }
                 } else {
                     /* 640x400 mode */
+#ifdef USE_CLI
+                    cli_render_gfx(ogc->cga.monitor, "OGC %dx%d");
+#endif
                     if (ogc->ctrl_3de & 1) {
                         dat2    = ((ogc->cga.scanline & 1) * 0x4000) | (ogc->lineff * 0x2000);
                         cols[0] = 0;

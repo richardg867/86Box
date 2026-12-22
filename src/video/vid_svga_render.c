@@ -167,8 +167,8 @@ svga_render_text_40(svga_t *svga)
 
 #ifdef USE_CLI
     if ((svga->scanline == 0) && (svga->displine < svga->monitor->mon_ysize))
-        cli_render_cga(svga->monitor, (svga->memaddr >> 2) / 40, svga->rowcount,
-                svga->hdisp + svga->scrollcache, xinc,
+        cli_render_cga(svga->monitor, (svga->vc >> !!svga->linedbl) / (svga->rowcount + 1), svga->rowcount,
+                svga->hdisp, xinc,
                 svga->vram, svga->memaddr, svga->vram_display_mask, 4,
                 svga->crtc[0x17] & 0x80, svga->attrregs[0x10] & 0x08,
                 svga->cursoraddr, !(svga->crtc[0x0a] & 0x20) && ((svga->crtc[0x0b] & 0x1f) >= (svga->crtc[0x0a] & 0x1f)));
@@ -261,8 +261,8 @@ svga_render_text_80(svga_t *svga)
 
 #ifdef USE_CLI
     if ((svga->scanline == 0) && (svga->displine < svga->monitor->mon_ysize))
-        cli_render_cga(svga->monitor, (svga->memaddr >> 2) / 80, svga->rowcount,
-                svga->hdisp + svga->scrollcache, xinc,
+        cli_render_cga(svga->monitor, (svga->vc >> !!svga->linedbl) / (svga->rowcount + 1), svga->rowcount,
+                svga->hdisp, xinc,
                 svga->vram, svga->memaddr, svga->vram_display_mask, 4,
                 svga->crtc[0x17] & 0x80, svga->attrregs[0x10] & 0x08,
                 svga->cursoraddr, !(svga->crtc[0x0a] & 0x20) && ((svga->crtc[0x0b] & 0x1f) >= (svga->crtc[0x0a] & 0x1f)));

@@ -177,8 +177,8 @@ mda_poll(void *priv)
 
 #ifdef USE_CLI
             if ((mda->displine % 8) == 0)
-                cli_render_mda(mda->monitor, mda->crtc[1], mda->crtc[0x09] & 0x1f,
-                              mda->vram, mda->memaddr,
+                cli_render_mda(mda->monitor, mda->vc, mda->crtc[0x09] & 0x1f, mda->crtc[1],
+                              mda->vram, mda->memaddr, 0xfff,
                               1, mda->mode & MDA_MODE_BLINK,
                               cursoraddr, !(mda->crtc[0x0a] & 0x20) && ((mda->crtc[0x0b] & 0x1f) >= (mda->crtc[0x0a] & 0x1f)));
 #endif

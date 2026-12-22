@@ -769,8 +769,8 @@ text_line(incolor_t *dev, uint16_t cursoraddr)
         uint8_t c = dev->crtc[INCOLOR_CRTC_XMODE] & 5;
         if ((c == 0) || (c == 4)) {
             if (dev->crtc[INCOLOR_CRTC_EXCEPT] & INCOLOR_EXCEPT_ALTATTR)
-                cli_render_mda(dev->monitor, dev->crtc[1], dev->crtc[9] & 0x1f,
-                               dev->vram, dev->memaddr,
+                cli_render_mda(dev->monitor, dev->vc, dev->crtc[9] & 0x1f, dev->crtc[1],
+                               dev->vram, dev->memaddr, 0xfff,
                                dev->ctrl & 8, dev->ctrl & INCOLOR_CTRL_BLINK,
                                cursoraddr, !(dev->crtc[0x0a] & 0x20) && ((dev->crtc[0x0b] & 0x1f) >= (dev->crtc[0x0a] & 0x1f)));
             else

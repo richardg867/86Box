@@ -78,6 +78,7 @@ typedef struct {
     uint16_t framebuffer[CLI_RENDER_FB_SIZE];
     char     buffer[CLI_RENDER_ANSIBUF_SIZE];
     uint8_t  invalidate, full_width, do_render, do_blink;
+    int      columns;
 } cli_render_line_t;
 
 typedef struct _cli_render_png_ {
@@ -360,12 +361,12 @@ cli_render_cga(monitor_t *monitor, uint8_t y, uint8_t rowcount,
 }
 
 void
-cli_render_mda(monitor_t *monitor, int xlimit, uint8_t rowcount,
-               const uint8_t *fb, uint16_t fb_base,
+cli_render_mda(monitor_t *monitor, uint8_t y, uint8_t rowcount, int xlimit,
+               const uint8_t *fb, uint16_t fb_base, uint32_t fb_mask,
                uint8_t do_render, uint8_t do_blink,
                uint16_t ca, uint8_t con)
 {
-    if (render_data.block || (monitor != cli_render_monitor))
+    if (render_data.block || (monitor != cli_render_monitor) || (xlimit <= 0))
         return;
     thread_wait_event(render_data.render_complete, -1);
     thread_reset_event(render_data.render_complete);
@@ -376,13 +377,13 @@ cli_render_mda(monitor_t *monitor, int xlimit, uint8_t rowcount,
     render_data.xinc      = 1;
     render_data.fb        = fb;
     render_data.fb_base   = fb_base;
-    render_data.fb_mask   = 0xfff;
+    render_data.fb_mask   = fb_mask;
     render_data.fb_step   = 1;
     render_data.do_render = do_render;
     render_data.do_blink  = do_blink;
     render_data.ca        = ca;
     render_data.con       = con;
-    render_data.y         = fb_base / xlimit;
+    render_data.y         = y;
 
     thread_set_event(render_data.wake_render_thread);
 }
@@ -1035,7 +1036,7 @@ static void
 cli_render_process(void *priv)
 {
     char    buf[CLI_RENDER_ANSIBUF_SIZE], *p;
-    uint8_t has_changed,
+    uint8_t has_changed, full_width = 1,
         chr, attr, attr77,
         sgr_started, sgr_blackout,
         sgr_ul, sgr_int, sgr_reverse,
@@ -1202,7 +1203,7 @@ cli_render_process(void *priv)
                     goto next;
 
                 /* Handle changes in text line count. */
-                w = cli_term.size_y / render_data.rowcount;
+                w = cli_term.size_y / MAX(render_data.rowcount, 1);
                 if (w < render_data.prev_rowcount) {
                     /* Reset background color. */
                     cli_render_clearbg(buf);
@@ -1230,6 +1231,7 @@ cli_render_process(void *priv)
 
                 /* Determine if this line was invalidated and should be re-rendered. */
                 has_changed = 0;
+                full_width  = 1;
                 if (line->invalidate) {
                     line->invalidate = 0;
                     has_changed      = 1;
@@ -1260,6 +1262,13 @@ cli_render_process(void *priv)
                     }
 
                     render_data.fb_base += render_data.fb_step;
+                }
+
+                /* Clear leftover characters if the text column count has changed. */
+                if (x != line->columns) {
+                    line->columns = x;
+                    has_changed   = 1;
+                    full_width    = 0;
                 }
 
                 /* Don't render if the framebuffer hasn't changed. */
@@ -1389,7 +1398,7 @@ cli_render_process(void *priv)
                 *p = '\0';
                 p  = buf;
 next:
-                cli_render_updateline(p, render_data.y, 1, new_cx, new_cy);
+                cli_render_updateline(p, render_data.y, full_width, new_cx, new_cy);
 
                 /* Don't re-render if the next thread call is
                    just for text output with no rendering tasks. */

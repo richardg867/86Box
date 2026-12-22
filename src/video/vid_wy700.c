@@ -559,25 +559,31 @@ wy700_textline(wy700_t *wy700)
         cursorline = ((wy700->real_crtc[10] & 0x1F) <= scanline) && ((wy700->real_crtc[11] & 0x1F) >= scanline);
     }
 
+#ifdef USE_CLI
+    if ((wy700->displine & 31) == 0) {
+        uint8_t rowcount = wy700->real_crtc[9] & 0x1f;
+        uint8_t enabled  = wy700->enabled && (wy700->cga_ctrl & 8);
+        uint8_t con      = CLI_RENDER_CURSOR(wy700->real_crtc);
+
+        if (mda)
+            cli_render_mda(wy700->monitor, wy700->displine >> 5, rowcount, w,
+                           wy700->vram, memaddr, 0xfff,
+                           enabled, wy700->cga_ctrl & 0x20,
+                           cursoraddr, con);
+        else
+            cli_render_cga(wy700->monitor, wy700->displine >> 5, rowcount,
+                           w, 1,
+                           wy700->vram, memaddr, 0x3fff, 1,
+                           enabled, wy700->cga_ctrl & 0x20,
+                           cursoraddr, con);
+    }
+#endif
+
     for (int x = 0; x < w; x++) {
         chr        = wy700->vram[(addr + 2 * x) & 0x3FFF];
         attr       = wy700->vram[(addr + 2 * x + 1) & 0x3FFF];
         drawcursor = ((memaddr == cursoraddr) && cursorline && wy700->enabled && (wy700->cga_ctrl & 8) && (wy700->blink & 16));
         blink      = ((wy700->blink & 16) && (wy700->cga_ctrl & 0x20) && (attr & 0x80) && !drawcursor);
-
-#ifdef USE_CLI
-    if (mda)
-        cli_render_mda(wy700->monitor, w, wy700->real_crtc[0x09] & 0x1f,
-                wy700->vram, memaddr,
-                1, wy700->cga_ctrl & 0x20,
-                cursoraddr, !(wy700->real_crtc[0x0a] & 0x20) && ((wy700->real_crtc[0x0b] & 0x1f) >= (wy700->real_crtc[0x0a] & 0x1f)));
-    else
-        cli_render_cga(wy700->monitor, w, wy700->real_crtc[0x09] & 0x1f,
-                w, 1,
-                wy700->vram, memaddr, 0x3fff, 1,
-                1, wy700->cga_ctrl & 0x20,
-                cursoraddr, !(wy700->real_crtc[0x0a] & 0x20) && ((wy700->real_crtc[0x0b] & 0x1f) >= (wy700->real_crtc[0x0a] & 0x1f)));
-#endif
 
         if (wy700->cga_ctrl & 0x20)
             attr &= 0x7F;

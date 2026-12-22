@@ -147,15 +147,16 @@ ega_render_text(ega_t *ega)
             p += dotwidth;
         }
 
-        for (int x = 0; x < (ega->hdisp + ega->scrollcache); x += charwidth) {
 #ifdef USE_CLI
-            if (ega->scanline == 0)
-                cli_render_cga(ega->monitor, (ega->memaddr >> 2) / 80, ega->rowcount,
-                        ega->hdisp + ega->scrollcache, charwidth,
-                        ega->vram, ega->memaddr, ega->vrammask, 4,
-                        ega->crtc[0x17] & 0x80, ega->attrregs[0x10] & 0x08,
-                        ega->cursoraddr, !(ega->crtc[0x0a] & 0x20) && ((ega->crtc[0x0b] & 0x1f) >= (ega->crtc[0x0a] & 0x1f)));
+        if (ega->scanline == 0)
+            cli_render_cga(ega->monitor, (ega->vc >> !!ega->linedbl) / (ega->rowcount + 1), ega->rowcount,
+                    ega->hdisp, charwidth,
+                    ega->vram, ega->memaddr, ega->vrammask, 4,
+                    ega->crtc[0x17] & 0x80, ega->attrregs[0x10] & 0x08,
+                    ega->cursoraddr, !(ega->crtc[0x0a] & 0x20) && ((ega->crtc[0x0b] & 0x1f) >= (ega->crtc[0x0a] & 0x1f)));
 #endif
+
+        for (int x = 0; x < (ega->hdisp + ega->scrollcache); x += charwidth) {
             uint32_t addr = ega->remap_func(ega, ega->memaddr) & ega->vrammask;
 
             int drawcursor = ((ega->memaddr == ega->cursoraddr) && ega->cursorvisible && ega->cursoron);
@@ -251,6 +252,10 @@ ega_render_graphics(ega_t *ega)
         }
         p += dotwidth;
     }
+
+#ifdef USE_CLI
+    cli_render_gfx(ega->monitor, "EGA %dx%d");
+#endif
 
     for (int x = 0; x <= (ega->hdisp + ega->scrollcache); x += charwidth) {
         uint32_t addr = ega->remap_func(ega, ega->memaddr) & ega->vrammask;

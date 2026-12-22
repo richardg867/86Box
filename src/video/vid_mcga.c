@@ -797,11 +797,12 @@ mcga_render_text(mcga_t *dev, int y)
     const uint16_t cursor = ((dev->crtc[0x0e] << 8) | dev->crtc[0x0f]) & 0x3fff;
 
 #ifdef USE_CLI
-    cli_render_cga(dev->monitor, y, height,
-                   cols, 1,
-                   dev->vram, 0x8000, 0x7fff, 1,
-                   dev->cga_mode & 0x08, dev->blink & 0x08,
-                   cursor, !(dev->crtc[0x0a] & 0x20));
+    if (glyph_line == 0)
+        cli_render_cga(dev->monitor, row, height - 1,
+                       cols, 1,
+                       dev->vram + 0x8000, start + (row * cols), 0x7fff, 1,
+                       dev->cga_mode & 0x08, dev->cga_mode & 0x20,
+                       cursor, !(dev->crtc[0x0a] & 0x20));
 #endif
 
     for (int column = 0; column < cols; column++) {

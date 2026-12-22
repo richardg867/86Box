@@ -389,11 +389,11 @@ cga_render(cga_t *cga, int line)
     if (cga->cgamode & CGA_MODE_FLAG_HIGHRES) { /* 80-column text */
 #ifdef USE_CLI
         if ((cga->displine % 8) == 0)
-            cli_render_cga(cga->monitor, cga->memaddr / cga->crtc[1], cga->crtc[9] & 0x1f,
+            cli_render_cga(cga->monitor, cga->vc, cga->crtc[9] & 0x1f,
                     cga->crtc[1], 1,
-                    cga->charbuffer, 0, sizeof(cga->charbuffer) - 1, 1,
+                    cga->vram, cga->memaddr, 0x3fff, 1,
                     cga->cgamode & 0x08, cga->cgamode & 0x20,
-                    cursoraddr - cga->memaddr, !(cga->crtc[0x0a] & 0x20) && ((cga->crtc[0x0b] & 0x1f) >= (cga->crtc[0x0a] & 0x1f)));
+                    cursoraddr, !(cga->crtc[0x0a] & 0x20) && ((cga->crtc[0x0b] & 0x1f) >= (cga->crtc[0x0a] & 0x1f)));
 #endif
         for (x = 0; x < cga->crtc[CGA_CRTC_HDISP]; x++) {
             if (cga->cgamode & CGA_MODE_FLAG_VIDEO_ENABLE) {
@@ -427,9 +427,9 @@ cga_render(cga_t *cga, int line)
     } else if (!(cga->cgamode & CGA_MODE_FLAG_GRAPHICS)) {
 #ifdef USE_CLI
         if ((cga->displine % 8) == 0)
-            cli_render_cga(cga->monitor, cga->memaddr / cga->crtc[1], cga->crtc[9] & 0x1f,
+            cli_render_cga(cga->monitor, cga->vc, cga->crtc[9] & 0x1f,
                     cga->crtc[1], 1,
-                    cga->vram, cga->memaddr << 1, 0x3fff, 1,
+                    cga->vram, cga->memaddr, 0x3fff, 1,
                     cga->cgamode & 0x08, cga->cgamode & 0x20,
                     cursoraddr, !(cga->crtc[0x0a] & 0x20) && ((cga->crtc[0x0b] & 0x1f) >= (cga->crtc[0x0a] & 0x1f)));
 #endif
@@ -465,6 +465,9 @@ cga_render(cga_t *cga, int line)
             cga->memaddr++;
         }
     } else if (!(cga->cgamode & CGA_MODE_FLAG_HIGHRES_GRAPHICS)) { /* not hi-res (but graphics) => 4-color mode (2bpp) */
+#ifdef USE_CLI
+        cli_render_gfx(cga->monitor, "CGA %dx%d");
+#endif
         cols[0] = (cga->cgacol & 15) | 16;
         col     = (cga->cgacol & 16) ? 24 : 16;
         if (cga->cgamode & CGA_MODE_FLAG_BW) {
@@ -503,6 +506,9 @@ cga_render(cga_t *cga, int line)
             cga->memaddr++;
         }
     } else { /* 2-color hi-res graphics mode (1bpp) */
+#ifdef USE_CLI
+        cli_render_gfx(cga->monitor, "CGA %dx%d");
+#endif
         cols[0] = 0;
         cols[1] = (cga->cgacol & 15) + 16;
         for (x = 0; x < cga->crtc[CGA_CRTC_HDISP]; x++) {
