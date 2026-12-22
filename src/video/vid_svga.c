@@ -797,12 +797,12 @@ svga_set_ramdac_type(svga_t *svga, int type)
                 svga->pallook[c] = makecol32((svga->vgapal[c].r & 0x3f) * 4,
                                              (svga->vgapal[c].g & 0x3f) * 4,
                                              (svga->vgapal[c].b & 0x3f) * 4);
+        }
 
 #ifdef USE_CLI
-            if (c < 16)
-                cli_render_setpal(svga->monitor, cga_ansi_palette[c], svga->pallook[svga->egapal[c]]);
+        for (int c = 0; c < 16; c++)
+            cli_render_setpal(svga->monitor, cga_ansi_palette[c], svga->pallook[svga->egapal[c]]);
 #endif
-        }
     }
 }
 

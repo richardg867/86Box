@@ -1616,8 +1616,8 @@ no_libsixel:
             color |= (i == 6) ? 0x005500 : 0x00aa00; /* account for brown */
         if (i & 4)
             color |= 0xaa0000;
-        palette_24bit[i] = ~color; /* force processing */
-        cli_render_setpal(NULL, i, color);
+        palette_24bit[cga_ansi_palette[i]] = ~color; /* force processing */
+        cli_render_setpal(NULL, cga_ansi_palette[i], color);
     }
 
     /* Start rendering thread. */
