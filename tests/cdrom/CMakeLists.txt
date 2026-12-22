@@ -7,8 +7,10 @@ if(BUILD_TESTING)
         cdrom_mcn_test.cpp
         cdrom_image_toc_test.cpp
         cdrom_image_nrg_test.cpp
+        cdrom_cdtext_test.cpp
         ../../src/cdrom/cdrom.c
         ../../src/cdrom/cdrom_table.c
+        ../../src/cdrom/cdrom_cdtext.c
         ../../src/cdrom/cdrom_image.c
         ../../src/utils/crc.c
         ../../src/utils/crc32.c

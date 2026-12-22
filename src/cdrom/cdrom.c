@@ -2806,6 +2806,27 @@ cdrom_get_current_subcodeq_playstatus(cdrom_t *dev, uint8_t *b, const int nec)
 }
 
 int
+cdrom_read_cdtext(const cdrom_t *dev, uint8_t *b, const int max_len)
+{
+    const uint8_t *packs = NULL;
+    size_t         size  = 0;
+
+    if ((dev->ops != NULL) && (dev->ops->get_cdtext != NULL))
+        size = dev->ops->get_cdtext(dev->local, &packs);
+    if (size == 0)
+        return -1;
+
+    /* The length is that of all packs, even if not all of them are transferred. */
+    b[0] = (uint8_t) (((size + 2) >> 8) & 0xff);
+    b[1] = (uint8_t) ((size + 2) & 0xff);
+    b[2] = 0x00; /* Reserved */
+    b[3] = 0x00; /* Reserved */
+    memcpy(&(b[4]), packs, size);
+
+    return MIN((int) size + 4, max_len);
+}
+
+int
 cdrom_read_pma(const cdrom_t *dev, uint8_t *b, const int max_len)
 {
     if (max_len < 4)

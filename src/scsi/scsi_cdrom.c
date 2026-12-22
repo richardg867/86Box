@@ -4320,6 +4320,16 @@ scsi_cdrom_command(scsi_common_t *sc, const uint8_t *cdb)
                     scsi_cdrom_set_buf_len(dev, BufLen, &len);
                     scsi_cdrom_data_command_finish(dev, len, len, len, 0);
                 }
+            } else if ((toc_format == CD_TOC_CDTEXT) && !dev->drv->is_early && !dev->drv->blank_media) {
+                len = cdrom_read_cdtext(dev->drv, dev->buffer, max_len);
+
+                /* If the returned length is -1, this means the disc has no CD-Text. */
+                if (len == -1)
+                    scsi_cdrom_invalid_field(dev, toc_format);
+                else {
+                    scsi_cdrom_set_buf_len(dev, BufLen, &len);
+                    scsi_cdrom_data_command_finish(dev, len, len, len, 0);
+                }
             } else
                 scsi_cdrom_invalid_field(dev, toc_format);
             break;
@@ -5038,7 +5048,7 @@ scsi_cdrom_command(scsi_common_t *sc, const uint8_t *cdb)
                     /* Persistent and current. */
                     b[2] = (2 << 2) | 0x02 | 0x01;
                     b[3] = 4;
-                    b[4] = 0;
+                    b[4] = dev->drv->is_early ? 0x00 : 0x01; /* CD-Text. */
 
                     alloc_length += 8;
                     b += 8;

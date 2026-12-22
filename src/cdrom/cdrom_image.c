@@ -47,6 +47,7 @@
 #include <86box/cdrom.h>
 #include <86box/cdrom_image.h>
 #include <86box/cdrom_image_viso.h>
+#include <86box/cdrom_cdtext.h>
 #include <86box/fs_name.h>
 #include <86box/media_archive.h>
 
@@ -61,7 +62,7 @@
 #define NO_CHIPHER_IDS_ENUM
 #include "../utils/mds.h"
 
-#define MAX_LINE_LENGTH     512
+#define MAX_LINE_LENGTH     4096
 #define MAX_FILENAME_LENGTH 256
 #define CROSS_LEN           512
 
@@ -171,6 +172,9 @@ typedef struct cd_image_writable_t {
 
     blindwrite_block_t *blindwrite_blocks;
     uint32_t            blindwrite_block_count;
+
+    uint8_t *cdtext;      /* CD-Text packs. */
+    size_t   cdtext_size;
 } cd_image_t;
 
 typedef enum
@@ -2845,9 +2849,80 @@ image_load_toc(cd_image_t *img, const char *tocfile)
     return ret;
 }
 
+/* Get the rest of the line as a CD-Text string. Only the quotes around it are
+   removed, as many sheets have other ones inside, which they can't escape. */
+static char *
+image_cue_get_text(char *line)
+{
+    char *end;
+
+    line += strspn(line, " \t");
+    end = line + strlen(line);
+    while ((end > line) && ((end[-1] == ' ') || (end[-1] == '\t')))
+        end--;
+    if (line[0] == '"') {
+        line++;
+        if ((end > line) && (end[-1] == '"'))
+            end--;
+    }
+    *end = '\0';
+
+    return line;
+}
+
+static void
+image_load_cdtext_file(cd_image_t *img, const char *filename)
+{
+    FILE    *fp = plat_fopen(filename, "rb");
+    /* The most that a READ TOC/PMA/ATIP response can have. */
+    uint8_t *data = (uint8_t *) malloc(65536);
+
+    if ((fp != NULL) && (data != NULL)) {
+        size_t size = fread(data, 1, 65536, fp);
+
+        free(img->cdtext);
+        img->cdtext = cdtext_parse_file(data, size, &img->cdtext_size);
+    }
+
+    image_log(img->log, "    [CDTEXT  ] Loading file \"%s\" %s\n",
+              filename, img->cdtext ? "successful" : "failed");
+
+    free(data);
+    if (fp != NULL)
+        fclose(fp);
+}
+
+static void
+image_encode_cdtext(cd_image_t *img, const cdtext_t *cdtext)
+{
+    int first = 100;
+    int last  = 0;
+
+    /* A CD-Text file takes precedence over the texts in the sheet. */
+    if (img->cdtext != NULL)
+        return;
+
+    for (int i = 0; i < img->tracks_num; i++) {
+        int point = img->tracks[i].point;
+
+        if ((point >= 1) && (point <= 99)) {
+            first = MIN(first, point);
+            last  = MAX(last, point);
+        }
+    }
+
+    img->cdtext = cdtext_encode(cdtext, first, last, &img->cdtext_size);
+    image_log(img->log, "CD-Text: %i packs\n", (int) (img->cdtext_size / CDTEXT_PACK_SIZE));
+}
+
 static int
 image_load_cue_fp(cd_image_t *img, const char *cuefile, FILE *fp)
 {
+    static const char *const cdtext_commands[CDTEXT_TYPES] = {
+        "TITLE", "PERFORMER", "SONGWRITER", "COMPOSER", "ARRANGER", "MESSAGE"
+    };
+    cdtext_t       cdtext                        = { 0 };
+    int            cdtext_track                  = 0;
     track_t       *ct                            = NULL;
     track_index_t *ci                            = NULL;
     track_file_t  *tf                            = NULL;
@@ -2992,6 +3067,7 @@ image_load_cue_fp(cd_image_t *img, const char *cuefile, FILE *fp)
                 t = 1;
 
             last_t           = t;
+            cdtext_track     = t;
             ct               = image_insert_track(img, session, t);
 
             for (int i = 2; i >= 0; i--)
@@ -3204,18 +3280,37 @@ image_load_cue_fp(cd_image_t *img, const char *cuefile, FILE *fp)
                 break;
             }
             memcpy(img->mcn, catalog, 14);
-        } else if (!strcmp(command, "CDTEXTFILE") ||
-                   !strcmp(command, "ISRC") || !strcmp(command, "PERFORMER") ||
-                   !strcmp(command, "SONGWRITER") || !strcmp(command, "TITLE") ||
-                   !strcmp(command, "COMPOSER") || !strcmp(command, "")) {
+        } else if (!strcmp(command, "CDTEXTFILE")) {
+            char filename[MAX_FILENAME_LENGTH] = { 0 };
+            char ansi[MAX_FILENAME_LENGTH]     = { 0 };
+
+            /* The disc is good without it. */
+            if (image_cue_get_buffer(ansi, sizeof(ansi), &line, 0) && ansi[0]) {
+                if (!path_abs(ansi))
+                    path_append_filename(filename, pathname, ansi);
+                else
+                    strcpy(filename, ansi);
+                image_load_cdtext_file(img, filename);
+            }
+            success = 1;
+        } else if (!strcmp(command, "ISRC") || !strcmp(command, "")) {
             /* Ignored commands. */
             image_log(img->log, "    [CUE   ] Ignored command \"%s\" in Cue sheet\n",
                       command);
             success = 1;
         } else {
-            image_log(img->log, "    [CUE   ] Unsupported command \"%s\" in Cue sheet\n",
-                      command);
             success = 0;
+            for (int i = 0; i < CDTEXT_TYPES; i++) {
+                if (!strcmp(command, cdtext_commands[i])) {
+                    cdtext_set(&cdtext, i, cdtext_track, image_cue_get_text(line));
+                    success = 1;
+                    break;
+                }
+            }
+
+            if (!success)
+                image_log(img->log, "    [CUE   ] Unsupported command \"%s\" in Cue sheet\n",
+                          command);
         }
 
         if (!success)
@@ -3231,10 +3326,13 @@ image_load_cue_fp(cd_image_t *img, const char *cuefile, FILE *fp)
 
     tf = NULL;
 
-    if (success)
+    if (success) {
         image_process(img);
+        image_encode_cdtext(img, &cdtext);
+    }
+    cdtext_free(&cdtext);
 #ifndef IS_TEST
-    else
+    if (!success)
 #ifdef ENABLE_IMAGE_LOG
         log_warning(img->log, "    [CUE   ] Unable to open Cue sheet \"%s\"\n", cuefile);
 #else
@@ -5040,6 +5138,8 @@ image_close(void *local)
 
         mds_dpm_free(&img->dpm);
 
+        free(img->cdtext);
+
         free(img);
 
 #ifndef IS_TEST
@@ -5072,6 +5172,15 @@ image_get_cd_media_type(const void *local)
     return img->cd_media_type;
 }
 
+static size_t
+image_get_cdtext(const void *local, const uint8_t **packs)
+{
+    const cd_image_t *img = (const cd_image_t *) local;
+
+    *packs = img->cdtext;
+    return img->is_dvd ? 0 : img->cdtext_size;
+}
+
 static const cdrom_ops_t image_ops = {
     image_get_track_info,
     image_get_raw_track_info,
@@ -5098,7 +5207,9 @@ static const cdrom_ops_t image_ops = {
     NULL,
     image_get_dpm,
     NULL,
-    image_get_cd_media_type
+    image_get_cd_media_type,
+    NULL,
+    image_get_cdtext
 };
 
 /* Public functions. */

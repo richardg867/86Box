@@ -4,6 +4,7 @@
  * profiles GET CONFIGURATION reports. Discs come from a stand-in backend.
  */
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -408,6 +409,77 @@ TEST_F(MediaTest, NecAtapiRead10PhaseSize)
         EXPECT_EQ(dev->packet_len, 6144);
         EXPECT_EQ(tf.request_length, c.bytes);
         EXPECT_EQ(dev->max_transfer_len, c.bytes);
+    }
+}
+
+TEST_F(MediaTest, ReadTocCdText)
+{
+    static const uint8_t packs[36] = { 0x80, 0, 0, 0, 'T', 'e', 's', 't' };
+
+    for (const int bus : { CDROM_BUS_SCSI, CDROM_BUS_ATAPI }) {
+        for (const char *name : { "86cd", "86cdrw", "86cd100" }) {
+            for (const Disc *disc : { &kCd, &kCdR }) {
+                for (const int len : { 4, 22, 65535 }) {
+                    SCOPED_TRACE(std::string(name) + " " + std::to_string(bus) + " " + std::to_string(len));
+                    ide_t         ide{};
+                    ide_tf_t      tf{};
+                    const uint8_t cdb[12] = { 0x43, 2, 5, 0, 0, 0, 0, static_cast<uint8_t>(len >> 8), static_cast<uint8_t>(len) };
+
+                    ide.tf        = &tf;
+                    ide_drives[0] = &ide;
+                    attach(name, 1, bus);
+                    insert(*disc);
+
+                    /* The first pass is a disc without CD-Text. */
+                    for (int pass = 0; pass < 2; pass++) {
+                        ops.get_cdtext = pass ? +[](const void *, const uint8_t **p) {
+                            *p = packs;
+                            return sizeof(packs);
+                        } : nullptr;
+                        for (int i = 0; i < 2; i++) {
+                            tf.request_length = 65534;
+                            if (bus == CDROM_BUS_ATAPI)
+                                ide.packet_command(ide.sc, cdb);
+                            else {
+                                scsi_devices[0][0].buffer_length = -1;
+                                scsi_devices[0][0].command(reinterpret_cast<scsi_common_t *>(dev), cdb);
+                            }
+                            if ((dev->packet_status != PHASE_ERROR) || ((dev->tf->error >> 4) != SENSE_UNIT_ATTENTION))
+                                break;
+                        }
+
+                        if (pass && (disc == &kCd) && std::strcmp(name, "86cd100")) {
+                            ASSERT_EQ(dev->packet_status, (bus == CDROM_BUS_SCSI) ? PHASE_DATA_IN_DMA : PHASE_DATA_IN);
+                            EXPECT_EQ((bus == CDROM_BUS_SCSI) ? scsi_devices[0][0].buffer_length : dev->packet_len, std::min(len, 40));
+                            EXPECT_EQ((dev->buffer[0] << 8) | dev->buffer[1], 38);
+                            EXPECT_EQ(std::memcmp(&dev->buffer[4], packs, sizeof(packs)), 0);
+                        } else {
+                            EXPECT_EQ(dev->packet_status, PHASE_ERROR);
+                            EXPECT_EQ(dev->sense[2] & 0x0f, SENSE_ILLEGAL_REQUEST);
+                            EXPECT_EQ(dev->sense[12], 0x24);
+                        }
+                    }
+                    ide_drives[0] = nullptr;
+                }
+            }
+        }
+    }
+}
+
+TEST_F(MediaTest, CdReadFeatureReportsCdText)
+{
+    for (const char *name : { "86cd", "86cd100" }) {
+        attach(name);
+        insert(kCd);
+        const auto b = configuration();
+        int        found = 0;
+
+        for (size_t i = 8; (i + 4) <= b.size(); i += 4 + b[i + 3])
+            if (((b[i] << 8) | b[i + 1]) == 0x1e) {
+                EXPECT_EQ(b[i + 4], !cdrom_is_early(drv->type)) << name;
+                found++;
+            }
+        EXPECT_EQ(found, 1) << name;
     }
 }
 

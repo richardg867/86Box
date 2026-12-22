@@ -75,6 +75,7 @@ struct _device_;
 #define CD_TOC_NORMAL            0
 #define CD_TOC_SESSION           1
 #define CD_TOC_RAW               2
+#define CD_TOC_CDTEXT            5
 
 #define CD_IMAGE_HISTORY         10
 
@@ -317,6 +318,8 @@ typedef struct cdrom_ops_t {
     int      (*get_cd_media_type)(const void *local);
     /** Optional: called once when cdrom_load() is complete. The backend may call the core only after this. */
     void     (*activate)(void *local);
+    /** Optional: the CD-Text packs (18 bytes each) in the lead-in, and their total size; 0 if there are none. */
+    size_t   (*get_cdtext)(const void *local, const uint8_t **packs);
 } cdrom_ops_t;
 
 typedef struct cdrom {
@@ -528,6 +531,8 @@ extern void            cdrom_get_current_subcodeq(cdrom_t *dev, uint8_t *b, int 
 extern uint8_t         cdrom_get_current_subcodeq_playstatus(cdrom_t *dev, uint8_t *b, int nec);
 extern int             cdrom_read_toc(const cdrom_t *dev, uint8_t *b, const int type,
                                       const uint8_t start_track, const int msf, const int max_len);
+/* Reads the CD-Text packs, returning the length to transfer, or -1 if there are none. */
+extern int             cdrom_read_cdtext(const cdrom_t *dev, uint8_t *b, const int max_len);
 extern int             cdrom_read_pma(const cdrom_t *dev, uint8_t *b, const int max_len);
 extern int             cdrom_read_atip(const cdrom_t *dev, uint8_t *b, const int max_len);
 extern int             cdrom_read_toc_sony(const cdrom_t *dev, uint8_t *b, const uint8_t start_track,
