@@ -26,6 +26,7 @@
 #include <86box/mem.h>
 #include <86box/pic.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/device.h>
 #include <86box/plat_unused.h>
 
@@ -96,6 +97,9 @@
 
 typedef struct t2kvid_t {
     struct monitor_t *monitor;
+#ifdef USE_CLI
+    uint16_t          cli_text[TANDY2K_ROWS][TANDY2K_COLS];
+#endif
     uint8_t       chram[TANDY2K_CHRAM_SIZE];
     uint8_t       vram[TANDY2K_VRAM_PLANES][TANDY2K_VRAM_PLANE];
     uint8_t       vpac[0x40];
@@ -445,6 +449,9 @@ vid_render(t2kvid_t *vid)
     int gfx = (vid->board == TANDY2K_BOARD_MONO) ? !vid->vidout : ((vid->hires & 0x02) != 0);
 
     if (gfx && (vid->board != TANDY2K_BOARD_NONE)) {
+#ifdef USE_CLI
+        cli_render_gfx(vid->monitor, "Tandy 2000 %dx%d");
+#endif
         vid_render_hires(vid);
         return;
     }
@@ -489,6 +496,34 @@ vid_render(t2kvid_t *vid)
                 }
             }
         }
+
+#ifdef USE_CLI
+        /* Convert the controller's attributes to CGA ones. */
+        for (uint32_t col = 0; col < cells; col++) {
+            const uint8_t *cellp = vid_cell_ptr(vid, row_start + (col * 2));
+            uint8_t        code  = 0x00;
+            uint8_t        attr  = 0x07;
+
+            if (cellp != NULL) {
+                if (!(cellp[1] & 0x04))
+                    code = cellp[0];
+                if (cellp[1] & 0x80)
+                    attr = 0x70;
+                else if (cellp[1] & 0x40)
+                    attr = 0x0f;
+                if (cellp[1] & 0x20)
+                    attr |= 0x80;
+            }
+
+            vid->cli_text[row][col] = code | (attr << 8);
+        }
+
+        cli_render_cga(vid->monitor, row, TANDY2K_CELL_H - 1,
+                       cells, 1,
+                       (const uint8_t *) vid->cli_text[row], 0, 0xffffffff, 1,
+                       1, 1,
+                       vid->vpac[0x19], row == vid->vpac[0x18]);
+#endif
 
         for (int line = 0; line < TANDY2K_CELL_H; line++) {
             uint32_t *p = vid->monitor->target_buffer->line[(row * TANDY2K_CELL_H) + line];

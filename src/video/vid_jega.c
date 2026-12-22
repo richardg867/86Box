@@ -34,6 +34,7 @@
 #include <86box/rom.h>
 #include <86box/device.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_ega.h>
 #include <86box/vid_svga.h>
 #include <86box/vid_vga.h>
@@ -243,6 +244,10 @@ jega_render_text(void *priv)
     if (*firstline_draw == 2000)
         *firstline_draw = *displine;
     *lastline_draw = *displine;
+
+#ifdef USE_CLI
+    cli_render_gfx((monitor_t *) monitor, "JEGA %dx%d");
+#endif
 
     if (*fullchange) {
 #ifdef USE_DOUBLE_WIDTH_AND_LINE_CHARS

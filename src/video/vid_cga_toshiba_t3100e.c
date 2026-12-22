@@ -62,6 +62,7 @@
 #include <86box/timer.h>
 #include "cpu.h"
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_cga.h>
 #include <86box/m_at_t3100e.h>
 #include <86box/plat_unused.h>
@@ -265,6 +266,14 @@ t3100e_text_row80(t3100e_t *t3100e)
     } else {
         cursorline = ((t3100e->cga.crtc[CGA_CRTC_CURSOR_START] & 0x0F) * 2 <= scanline) && ((t3100e->cga.crtc[CGA_CRTC_CURSOR_END] & 0x0F) * 2 >= scanline);
     }
+#ifdef USE_CLI
+    if (scanline == 0)
+        cli_render_cga(t3100e->cga.monitor, t3100e->displine >> 4, 15,
+                       80, 1,
+                       t3100e->vram, memaddr, 0x7fff, 1,
+                       t3100e->cga.cgamode & CGA_MODE_FLAG_VIDEO_ENABLE, t3100e->cga.cgamode & CGA_MODE_FLAG_BLINK,
+                       cursoraddr, CLI_RENDER_CURSOR(t3100e->cga.crtc));
+#endif
     for (uint8_t x = 0; x < 80; x++) {
         chr        = t3100e->vram[(addr + 2 * x) & 0x7FFF];
         attr       = t3100e->vram[(addr + 2 * x + 1) & 0x7FFF];
@@ -326,6 +335,14 @@ t3100e_text_row40(t3100e_t *t3100e)
     } else {
         cursorline = ((t3100e->cga.crtc[CGA_CRTC_CURSOR_START] & 0x0F) * 2 <= scanline) && ((t3100e->cga.crtc[CGA_CRTC_CURSOR_END] & 0x0F) * 2 >= scanline);
     }
+#ifdef USE_CLI
+    if (scanline == 0)
+        cli_render_cga(t3100e->cga.monitor, t3100e->displine >> 4, 15,
+                       40, 1,
+                       t3100e->vram, memaddr, 0x7fff, 1,
+                       t3100e->cga.cgamode & CGA_MODE_FLAG_VIDEO_ENABLE, t3100e->cga.cgamode & CGA_MODE_FLAG_BLINK,
+                       cursoraddr, CLI_RENDER_CURSOR(t3100e->cga.crtc));
+#endif
     for (uint8_t x = 0; x < 40; x++) {
         chr        = t3100e->vram[(addr + 2 * x) & 0x7FFF];
         attr       = t3100e->vram[(addr + 2 * x + 1) & 0x7FFF];
@@ -380,6 +397,9 @@ t3100e_cgaline6(t3100e_t *t3100e)
     } else {
         addr = ((t3100e->displine >> 1) & 1) * 0x2000 + (t3100e->displine >> 2) * 80 + ((memaddr & ~1) << 1);
     }
+#ifdef USE_CLI
+    cli_render_gfx(t3100e->cga.monitor, "T3100e %dx%d");
+#endif
     for (uint8_t x = 0; x < 80; x++) {
         dat = t3100e->vram[addr & 0x7FFF];
         addr++;
@@ -413,6 +433,9 @@ t3100e_cgaline4(t3100e_t *t3100e)
     {
         addr = ((t3100e->displine >> 1) & 1) * 0x2000 + (t3100e->displine >> 2) * 80 + ((memaddr & ~1) << 1);
     }
+#ifdef USE_CLI
+    cli_render_gfx(t3100e->cga.monitor, "T3100e %dx%d");
+#endif
     for (uint8_t x = 0; x < 80; x++) {
         dat = t3100e->vram[addr & 0x7FFF];
         addr++;

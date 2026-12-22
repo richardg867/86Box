@@ -23,6 +23,7 @@
 #include <86box/mem.h>
 #include <86box/timer.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_cga_comp.h>
 #include <86box/vid_ibm5140.h>
@@ -322,6 +323,45 @@ lcd_feedback(ibm5140_video_t *video)
     return (nibble & 1) ? (data & 15) : (data >> 4);
 }
 
+#ifdef USE_CLI
+static void
+lcd_present_cli(ibm5140_video_t *video, int enabled)
+{
+    unsigned       scale      = lcd_text_scale(video);
+    unsigned       columns    = lcd_columns(video);
+    unsigned       height     = lcd_char_height(video);
+    const uint8_t *cursor_reg = &video->regs[(video->function & 2) ? 0x0a : 0x17];
+
+    if (!enabled) {
+        cli_render_blank(video->monitor);
+        return;
+    }
+    if (lcd_graphics(video)) {
+        cli_render_gfx(video->monitor, "PC Convertible %dx%d");
+        return;
+    }
+
+    for (unsigned row = 0; (row < video->regs[6]) && ((row * height) < LCD_HEIGHT); row++) {
+        unsigned address = lcd_start(video);
+        unsigned scan    = row * height;
+
+        /* Same panel split as lcd_character. */
+        if ((video->function & 1) && (scan >= LCD_HEIGHT / 2)) {
+            address += ((video->regs[0x19] << 8) | video->regs[0x1a]) / scale;
+            scan = scan - LCD_HEIGHT / 2 + (video->regs[0x1b] & 31);
+        }
+        address = (address + (scan / height) * columns) & 0x1fff;
+
+        cli_render_cga(video->monitor, row, height - 1,
+                       columns, 1,
+                       video->vram, address, 0x3fff, 1,
+                       1, video->mode & 0x20,
+                       ((video->regs[0x0e] << 8) | video->regs[0x0f]) & 0x1fff,
+                       ((cursor_reg[0] & 0x60) != 0x20) && ((cursor_reg[1] & 31) >= (cursor_reg[0] & 31)));
+    }
+}
+#endif
+
 static void
 lcd_present(ibm5140_video_t *video)
 {
@@ -334,6 +374,9 @@ lcd_present(ibm5140_video_t *video)
     const uint32_t *const level_color             = video->level_color;
     uint8_t              *level                   = video->level;
     video_wait_for_buffer_monitor(video->monitor);
+#ifdef USE_CLI
+    lcd_present_cli(video, enabled);
+#endif
     for (unsigned y = 0; y < LCD_HEIGHT; y++) {
         uint32_t *line = monitor->target_buffer->line[y];
         for (unsigned column = 0; column < LCD_WIDTH / 8; column++) {

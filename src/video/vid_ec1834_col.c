@@ -40,6 +40,7 @@
 #include <86box/rom.h>
 #include <86box/timer.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_upd7220.h>
 
 #define COL_FONT_PATH "roms/machines/ec1834/col_font.bin"
@@ -133,6 +134,10 @@ typedef struct ec1834_col_t {
     uint64_t gdc_usec;
     uint64_t gdc_rem;
     uint64_t line_rem;
+
+#ifdef USE_CLI
+    uint16_t cli_text[CLI_RENDER_MAX_LINES][COL_MAX_CYCLES * 2];
+#endif
 } ec1834_col_t;
 
 static const video_timings_t timing_ec1834_col = { .type = VIDEO_ISA, .write_b = 8, .write_w = 8, .write_l = 16, .read_b = 8, .read_w = 8, .read_l = 16 };
@@ -539,9 +544,28 @@ col_render_line(ec1834_col_t *dev, unsigned y)
     memset(dst, 0, (col_width(dev) + COL_BORDER * 2) * sizeof(uint32_t));
     dst += COL_BORDER;
 
+#ifdef USE_CLI
+    unsigned  lr     = MAX(gdc->lr, 1);
+    unsigned  cy     = y / lr;
+    uint16_t *cells  = NULL;
+    int       cell   = 0;
+    int       cursor = -1;
+#endif
+
     /* The graphics bit blackens the 640x480 picture (seen on hardware). */
-    if (!gdc->de || !(dev->mode & MODE_VIDEO) || (planes && graph) || !upd7220_get_display_line(gdc, y, &line))
+    if (!gdc->de || !(dev->mode & MODE_VIDEO) || (planes && graph) || !upd7220_get_display_line(gdc, y, &line)) {
+#ifdef USE_CLI
+        cli_render_blank(dev->monitor);
+#endif
         return;
+    }
+
+#ifdef USE_CLI
+    if (planes || graph)
+        cli_render_gfx(dev->monitor, "EC 1834 %dx%d");
+    else if (((y % lr) == 0) && (cy < CLI_RENDER_MAX_LINES))
+        cells = dev->cli_text[cy];
+#endif
 
     for (int cycle = 0; cycle < count; cycle++, dst += DOTS_PER_CYCLE) {
         /* Zoom holds an address for several cycles. */
@@ -562,6 +586,13 @@ col_render_line(ec1834_col_t *dev, unsigned y)
         if (pair) {
             for (int half = 0; half < 2; half++) {
                 const uint32_t word = (addr & ~1u) | half;
+#ifdef USE_CLI
+                if (cells) {
+                    if (gdc->dc && line.character && !(((word) ^ gdc->ead) & 0x1fff))
+                        cursor = cell;
+                    cells[cell++] = dev->vram[0][col_vram_addr(dev, word | lc)] | (dev->vram[1][col_vram_addr(dev, word | lc)] << 8);
+                }
+#endif
 
                 if (planes)
                     col_render_planes(dev, dst + half * 8, word, 1);
@@ -573,6 +604,13 @@ col_render_line(ec1834_col_t *dev, unsigned y)
 
         if (line.step == 2)
             addr = (addr & ~1u) | (cycle & 1);
+#ifdef USE_CLI
+        if (cells) {
+            if (gdc->dc && line.character && !(((addr) ^ gdc->ead) & 0x1fff))
+                cursor = cell;
+            cells[cell++] = dev->vram[0][col_vram_addr(dev, addr | lc)] | (dev->vram[1][col_vram_addr(dev, addr | lc)] << 8);
+        }
+#endif
         if (planes)
             col_render_planes(dev, dst, addr, 2);
         else if (graph)
@@ -580,6 +618,15 @@ col_render_line(ec1834_col_t *dev, unsigned y)
         else
             col_render_alpha(dev, dst, addr | lc, row, upd7220_cursor_visible(gdc, &line, addr, dev->frame), 2);
     }
+
+#ifdef USE_CLI
+    if (cells)
+        cli_render_cga(dev->monitor, cy, lr - 1,
+                       cell, 1,
+                       (const uint8_t *) cells, 0, 0xffffffff, 1,
+                       1, dev->mode & MODE_BLINK,
+                       cursor, cursor >= 0);
+#endif
 }
 
 static void

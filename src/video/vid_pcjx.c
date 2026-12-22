@@ -26,6 +26,7 @@
 #include <86box/pit.h>
 #include <86box/device.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_cga_comp.h>
 #include "cpu.h"
@@ -466,11 +467,72 @@ vid_cell(pcjx_video_t *video, uint16_t memaddr, int scanline, uint8_t pixels[16]
     }
 }
 
+#ifdef USE_CLI
+static void
+vid_render_cli(pcjx_video_t *video)
+{
+    const uint8_t *registers = video->array;
+    const uint8_t *vram      = NULL;
+    uint32_t       page;
+    int            graphics;
+    int            dbcs      = 0;
+
+    if (!video->cg2) {
+        graphics = !(video->pb & 4);
+        if ((video->array[0] & 8) && (video->jx_array[1] & 0x10))
+            vram = video->vram;
+    } else {
+        int     enabled1 = (video->array[0] & 8) && (video->jx_array[1] & 0x10);
+        int     enabled2 = (video->jx_array[0] & 8) && (video->jx_array[1] & 0x20);
+        uint8_t mixer    = video->array[6] & 15;
+
+        /* The mixer can present either video processor by itself. */
+        if (mixer == 0)
+            enabled2 = 0;
+        else if (mixer == 1)
+            enabled1 = 0;
+
+        if (enabled1 && enabled2) {
+            cli_render_gfx(video->monitor, "PCjx %dx%d");
+            return;
+        }
+
+        if (enabled2) {
+            registers = video->jx_array;
+            page      = (video->pg2 & 3) << 14;
+            if (video->dedicated_vram && ((page + 0x4000) <= 0x8000))
+                vram = video->dedicated_vram + page;
+            dbcs = registers[0] & 0x40;
+        } else if (enabled1) {
+            page = (video->memctrl & 7) << 14;
+            if (video->shared_ram && ((page + 0x4000) <= video->shared_size))
+                vram = video->shared_ram + page;
+        }
+        graphics = registers[0] & 2;
+    }
+
+    if (!vram || (video->array[4] & 3))
+        cli_render_blank(video->monitor);
+    else if (graphics || dbcs) /* there is no way to output Japanese text */
+        cli_render_gfx(video->monitor, "PCjx %dx%d");
+    else if (video->scanline == 0)
+        cli_render_cga(video->monitor, video->vc, video->crtc[9] & 0x1f,
+                       video->crtc[1], 1,
+                       vram, video->memaddr, 0x3fff, 1,
+                       1, registers[3] & 2,
+                       (video->crtc[15] | (video->crtc[14] << 8)) & 0x3fff, CLI_RENDER_CURSOR(video->crtc));
+}
+#endif
+
 static void
 vid_render(pcjx_video_t *video, int line, int ho_s, int ho_d)
 {
     uint8_t pixels[16];
     int width = (pcjx_raster_mode(video) & 1) ? 8 : 16;
+
+#ifdef USE_CLI
+    vid_render_cli(video);
+#endif
 
     hline(video->monitor->target_buffer, 0, line, video->crtc[1] * width + ho_s, (video->array[2] & 15) + 16);
     for (int x = 0; x < video->crtc[1]; x++) {

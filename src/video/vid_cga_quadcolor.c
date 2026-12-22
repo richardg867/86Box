@@ -41,6 +41,7 @@
 #include <86box/rom.h>
 #include <86box/device.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_quadcolor.h>
 #include <86box/vid_cga_comp.h>
@@ -316,6 +317,14 @@ quadcolor_render(quadcolor_t *quadcolor, int line)
             quadcolor->monitor->target_buffer->line[line][column + (quadcolor->crtc[CGA_CRTC_HDISP] << 4) + 8] = cols[0];
     }
     if (quadcolor->cgamode & CGA_MODE_FLAG_HIGHRES) { /* 80-column text */
+#ifdef USE_CLI
+        if (quadcolor->scanline == 0)
+            cli_render_cga(quadcolor->monitor, quadcolor->vc, quadcolor->crtc[CGA_CRTC_MAX_SCANLINE_ADDR] & 0x1f,
+                           quadcolor->crtc[CGA_CRTC_HDISP], 1,
+                           quadcolor->vram, quadcolor->memaddr ^ (quadcolor->page_offset >> 1), DEVICE_VRAM_MASK, 1,
+                           quadcolor->cgamode & CGA_MODE_FLAG_VIDEO_ENABLE, quadcolor->cgamode & CGA_MODE_FLAG_BLINK,
+                           cursoraddr ^ (quadcolor->page_offset >> 1), CLI_RENDER_CURSOR(quadcolor->crtc));
+#endif
         for (x = 0; x < quadcolor->crtc[CGA_CRTC_HDISP]; x++) {
             if (quadcolor->cgamode & CGA_MODE_FLAG_VIDEO_ENABLE) {
                 chr  = quadcolor->charbuffer[x << 1];
@@ -348,6 +357,14 @@ quadcolor_render(quadcolor_t *quadcolor, int line)
         }
     } else if (!(quadcolor->cgamode & CGA_MODE_FLAG_GRAPHICS)) {
         /* Not graphics (nor 80-column text) => 40-column text. */
+#ifdef USE_CLI
+        if (quadcolor->scanline == 0)
+            cli_render_cga(quadcolor->monitor, quadcolor->vc, quadcolor->crtc[CGA_CRTC_MAX_SCANLINE_ADDR] & 0x1f,
+                           quadcolor->crtc[CGA_CRTC_HDISP], 1,
+                           quadcolor->vram, quadcolor->memaddr ^ (quadcolor->page_offset >> 1), DEVICE_VRAM_MASK, 1,
+                           quadcolor->cgamode & CGA_MODE_FLAG_VIDEO_ENABLE, quadcolor->cgamode & CGA_MODE_FLAG_BLINK,
+                           cursoraddr ^ (quadcolor->page_offset >> 1), CLI_RENDER_CURSOR(quadcolor->crtc));
+#endif
         for (x = 0; x < quadcolor->crtc[CGA_CRTC_HDISP]; x++) {
             if (quadcolor->cgamode & CGA_MODE_FLAG_VIDEO_ENABLE) {
                 chr  = quadcolor->vram[(quadcolor->page_offset ^ (quadcolor->memaddr << 1)) & DEVICE_VRAM_MASK];
@@ -384,6 +401,9 @@ quadcolor_render(quadcolor_t *quadcolor, int line)
         }
     } else if (!(quadcolor->cgamode & CGA_MODE_FLAG_HIGHRES_GRAPHICS)) {
         /* Not hi-res (but graphics) => 4-color mode. */
+#ifdef USE_CLI
+        cli_render_gfx(quadcolor->monitor, "Quadcolor %dx%d");
+#endif
         cols[0] = (quadcolor->cgacol & 15) | 16;
         col     = (quadcolor->cgacol & 16) ? 24 : 16;
         if (quadcolor->cgamode & CGA_MODE_FLAG_BW) {
@@ -416,6 +436,9 @@ quadcolor_render(quadcolor_t *quadcolor, int line)
         }
     } else {
         /* 2-color hi-res graphics mode. */
+#ifdef USE_CLI
+        cli_render_gfx(quadcolor->monitor, "Quadcolor %dx%d");
+#endif
         /* Background color (Quadcolor-specific). */
         cols[0] = quadcolor->quadcolor_ctrl & 15;
         cols[1] = (quadcolor->cgacol & 15) + 16;

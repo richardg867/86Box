@@ -26,6 +26,7 @@
 #include <86box/device.h>
 #include <86box/timer.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_svga.h>
 #include <86box/vid_svga_render.h>
 #include <86box/plat_unused.h>
@@ -1148,6 +1149,15 @@ chips_45x_render_text_ext(svga_t *svga)
 
     p    = &svga->monitor->target_buffer->line[(svga->displine + svga->y_add) & 2047][(svga->x_add) & 2047];
     xinc = (svga->seqregs[1] & 1) ? 8 : 9;
+
+#ifdef USE_CLI
+    if ((svga->scanline == 0) && (svga->displine < svga->monitor->mon_ysize))
+        cli_render_cga(svga->monitor, (svga->vc >> !!svga->linedbl) / (svga->rowcount + 1), svga->rowcount,
+                       svga->hdisp, xinc,
+                       svga->vram, svga->memaddr, svga->vram_display_mask, 4,
+                       1, svga->attrregs[0x10] & 0x08,
+                       svga->cursoraddr, CLI_RENDER_CURSOR(svga->crtc));
+#endif
 
     for (int x = 0; x < (svga->hdisp + svga->scrollcache); x += xinc) {
         addr = svga->remap_func(svga, svga->memaddr) & svga->vram_display_mask;

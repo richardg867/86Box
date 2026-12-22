@@ -37,6 +37,7 @@
 #include <86box/mem.h>
 #include <86box/timer.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/plat_unused.h>
 
 #define MIND_VRAM_BASE   0x000b8000
@@ -68,6 +69,9 @@ typedef struct {
 
     mem_mapping_t vram_map;
     monitor_t     *monitor;
+#ifdef USE_CLI
+    uint16_t       cli_text[25][40];
+#endif
     pc_timer_t    timer;
     pc_timer_t    scan_timer;
     pc_timer_t    vblank_timer;
@@ -711,6 +715,17 @@ mind_render(mindset_vid_t *vid)
         const uint8_t *font = vid->vram + 0x2000;
 
         for (int row = 0; row < 25; row++) {
+#ifdef USE_CLI
+            /* The attributes are not displayed. */
+            for (int col = 0; col < 40; col++)
+                vid->cli_text[row][col] = vid->vram[((row * 40) + col) * 2] | 0x0f00;
+            cli_render_cga(vid->monitor, row, 7,
+                           40, 1,
+                           (const uint8_t *) vid->cli_text[row], 0, 0xffffffff, 1,
+                           1, 0,
+                           0, 0);
+#endif
+
             for (int col = 0; col < 40; col++) {
                 uint8_t cell = vid->vram[((row * 40) + col) * 2];
 
@@ -733,6 +748,10 @@ mind_render(mindset_vid_t *vid)
 
         return;
     }
+
+#ifdef USE_CLI
+    cli_render_gfx(vid->monitor, "Mindset %dx%d");
+#endif
 
     if (!(vid->dispctrl & 0x2000)) {
         /* Native formats: display RAM is read as a stream of 16-bit words with

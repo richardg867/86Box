@@ -32,6 +32,7 @@
 #include <86box/rom.h>
 #include <86box/device.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_cga_comp.h>
 #include <86box/plat_unused.h>
@@ -320,6 +321,15 @@ compaq_plasma_poll(void *priv)
                         cursorline = (cursorvisible <= scanline) && (cursorinvisible >= scanline);
                     }
 
+#ifdef USE_CLI
+                    if (scanline == 0)
+                        cli_render_cga(self->cga.monitor, self->cga.displine >> 4, 15,
+                                       80, 1,
+                                       self->cga.vram, memaddr, 0x7fff, 1,
+                                       self->cga.cgamode & CGA_MODE_FLAG_VIDEO_ENABLE, self->cga.cgamode & CGA_MODE_FLAG_BLINK,
+                                       cursoraddr, CLI_RENDER_CURSOR(self->cga.crtc));
+#endif
+
                     /* for each text column */
                     for (x = 0; x < 80; x++) {
                         /* video output enabled */
@@ -451,6 +461,15 @@ compaq_plasma_poll(void *priv)
                         cursorline = (cursorvisible <= scanline) && (cursorinvisible >= scanline);
                     }
 
+#ifdef USE_CLI
+                    if (scanline == 0)
+                        cli_render_cga(self->cga.monitor, self->cga.displine >> 4, 15,
+                                       40, 1,
+                                       self->cga.vram, memaddr, 0x7fff, 1,
+                                       self->cga.cgamode & CGA_MODE_FLAG_VIDEO_ENABLE, self->cga.cgamode & CGA_MODE_FLAG_BLINK,
+                                       cursoraddr, CLI_RENDER_CURSOR(self->cga.crtc));
+#endif
+
                     for (x = 0; x < 40; x++) {
                         /* video output enabled */
                         if (self->cga.cgamode & 0x08) {
@@ -557,6 +576,9 @@ compaq_plasma_poll(void *priv)
                         memaddr++;
                     }
                 } else {
+#ifdef USE_CLI
+                    cli_render_gfx(self->cga.monitor, "Compaq Plasma %dx%d");
+#endif
                     if (self->cga.cgamode & CGA_MODE_FLAG_HIGHRES_GRAPHICS) {
                         /* 640x400 mode */
                         if (self->port_23c6 & 0x01) /* 640*400 */ {

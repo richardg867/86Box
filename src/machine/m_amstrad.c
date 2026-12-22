@@ -68,6 +68,7 @@
 #include <86box/sound.h>
 #include <86box/snd_speaker.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_ega.h>
 #include <86box/vid_mda.h>
@@ -394,6 +395,17 @@ ams1512_render(amsvid_t *vid, int line)
             }
         }
     }
+#ifdef USE_CLI
+    if (!(vid->cgamode & CGA_MODE_FLAG_HIGHRES) && (vid->cgamode & CGA_MODE_FLAG_GRAPHICS))
+        cli_render_gfx(vid->monitor, "PC1512 %dx%d");
+    else if (vid->scanline == 0)
+        cli_render_cga(vid->monitor, vid->vc, vid->crtc[9] & 0x1f,
+                       (vid->cgamode & CGA_MODE_FLAG_HIGHRES) ? 80 : 40, 1,
+                       vid->vram, vid->memaddr, 0x3fff, 1,
+                       1, vid->cgamode & CGA_MODE_FLAG_BLINK,
+                       cursoraddr, CLI_RENDER_CURSOR(vid->crtc));
+#endif
+
     if (vid->cgamode & CGA_MODE_FLAG_HIGHRES) {
         for (uint8_t x = 0; x < 80; x++) {
             chr        = vid->vram[(vid->memaddr << 1) & 0x3fff];
@@ -1402,6 +1414,13 @@ lcdm_poll(amsvid_t *vid)
             if (mda->displine < mda->firstline)
                 mda->firstline = mda->displine;
             mda->lastline = mda->displine;
+#ifdef USE_CLI
+            if (mda->scanline == 0)
+                cli_render_mda(vid->monitor, mda->vc, mda->crtc[MDA_CRTC_MAX_SCANLINE_ADDR] & 0x1f, mda->crtc[MDA_CRTC_HDISP],
+                               mda->vram, mda->memaddr, 0xfff,
+                               1, mda->mode & MDA_MODE_BLINK,
+                               cursoraddr, CLI_RENDER_CURSOR(mda->crtc));
+#endif
             for (x = 0; x < mda->crtc[MDA_CRTC_HDISP]; x++) {
                 chr        = mda->vram[(mda->memaddr << 1) & 0xfff];
                 attr       = mda->vram[((mda->memaddr << 1) + 1) & 0xfff];
@@ -1532,6 +1551,16 @@ lcdc_poll(amsvid_t *vid)
             }
             cga->lastline = cga->displine;
 
+#ifdef USE_CLI
+            if ((cga->cgamode & CGA_MODE_FLAG_HIGHRES) ? (cga->cgamode & 0x40) : (cga->cgamode & CGA_MODE_FLAG_GRAPHICS))
+                cli_render_gfx(vid->monitor, "PPC512 %dx%d");
+            else if (cga->scanline == 0)
+                cli_render_cga(vid->monitor, cga->vc, cga->crtc[CGA_CRTC_MAX_SCANLINE_ADDR] & 0x1f,
+                               cga->crtc[CGA_CRTC_HDISP], 1,
+                               cga->vram, cga->memaddr, 0x3fff, 1,
+                               1, cga->cgamode & CGA_MODE_FLAG_BLINK,
+                               cursoraddr, CLI_RENDER_CURSOR(cga->crtc));
+#endif
             if (cga->cgamode & CGA_MODE_FLAG_HIGHRES) {
                 for (x = 0; x < cga->crtc[CGA_CRTC_HDISP]; x++) {
                     chr        = cga->charbuffer[x << 1];

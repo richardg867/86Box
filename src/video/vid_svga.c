@@ -1955,6 +1955,13 @@ svga_poll(void *priv)
 
             wx = x;
 
+#ifdef USE_CLI
+            /* Displays driven by an accelerator or vendor-specific renderer have no hooks of their own. */
+            if (svga->override || ((svga->render != svga_render_blank) && !svga->scrblank &&
+                                   ((svga->gdcreg[6] & 1) || (svga->attrregs[0x10] & 1))))
+                cli_render_gfx(svga->monitor, "VGA %dx%d");
+#endif
+
             if (!svga->override) {
                 if (svga->vertical_linedbl) {
                     wy = (svga->lastline - svga->firstline) << 1;

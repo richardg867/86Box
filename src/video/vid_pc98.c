@@ -31,6 +31,7 @@
 #include "vid_cl54xx_pc98.h"
 #include <86box/vid_pc98_wab.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/ui.h>
 #include "cpu.h"
 #include <limits.h>
@@ -1551,6 +1552,13 @@ pc98_render_lines(pc98_86box_t *d, unsigned first, unsigned last)
         memset(d->monitor->target_buffer->line[y], 0, PC98_MAX_WIDTH * sizeof(uint32_t));
         d->linear_rows[y] = 0;
     }
+
+#ifdef USE_CLI
+    if (d->core.video_ff[7] && !(d->core.dpms_ctrl & 0xc0u))
+        cli_render_gfx(d->monitor, "PC-98 %dx%d");
+    else
+        cli_render_blank(d->monitor);
+#endif
 
     if (d->core.video_ff[7] && !(d->core.dpms_ctrl & 0xc0u)) {
         const pc98_layout_t *layout = &d->layout;

@@ -35,6 +35,7 @@
 #include <86box/rom.h>
 #include <86box/plat.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_ps55da2.h>
 #include <86box/vid_svga.h>
 #include <86box/vid_svga_render.h>
@@ -2122,6 +2123,10 @@ da2_render_blank(da2_t *da2)
         da2->firstline_draw = da2->displine;
     da2->lastline_draw = da2->displine;
 
+#ifdef USE_CLI
+    cli_render_blank(da2->monitor);
+#endif
+
     for (x = 0; x < da2->hdisp; x++) {
         for (xx = 0; xx < cwidth; xx++)
             ((uint32_t *) da2->monitor->target_buffer->line[da2->displine])[(x * cwidth) + xx + 32] = 0;
@@ -2134,6 +2139,10 @@ da2_render_text(da2_t *da2)
     if (da2->firstline_draw == 2000)
         da2->firstline_draw = da2->displine;
     da2->lastline_draw = da2->displine;
+
+#ifdef USE_CLI
+    cli_render_gfx(da2->monitor, "PS/55 %dx%d");
+#endif
 
     if (da2->fullchange) {
         int       offset = (8 - da2->scrollcache) + 24;
@@ -2272,6 +2281,10 @@ da2_render_textm3(da2_t *da2)
         da2->firstline_draw = da2->displine;
     da2->lastline_draw = da2->displine;
 
+#ifdef USE_CLI
+    cli_render_gfx(da2->monitor, "PS/55 %dx%d");
+#endif
+
     if (da2->fullchange) {
         int       offset = (8 - da2->scrollcache) + 24;
         uint32_t *p      = &((uint32_t *) da2->monitor->target_buffer->line[da2->displine])[offset];
@@ -2376,6 +2389,10 @@ da2_render_color_4bpp(da2_t *da2)
         if (da2->firstline_draw == 2000)
             da2->firstline_draw = da2->displine;
         da2->lastline_draw = da2->displine;
+
+#ifdef USE_CLI
+    cli_render_gfx(da2->monitor, "PS/55 %dx%d");
+#endif
         // da2_log("d %X\n", da2->memaddr);
 
         for (x = 0; x <= da2->hdisp; x += 8) /* hdisp = 1024 */
@@ -2424,6 +2441,10 @@ da2_render_color_8bpp(da2_t *da2)
         if (da2->firstline_draw == 2000)
             da2->firstline_draw = da2->displine;
         da2->lastline_draw = da2->displine;
+
+#ifdef USE_CLI
+    cli_render_gfx(da2->monitor, "PS/55 %dx%d");
+#endif
         // da2_log("d %X\n", da2->memaddr);
 
         for (x = 0; x <= da2->hdisp; x += 8) /* hdisp = 1024 */

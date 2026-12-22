@@ -59,6 +59,7 @@
 #include <86box/serial.h>
 #include <86box/snd_speaker.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/machine.h>
 #include <86box/plat_unused.h>
 #define EMU_DEVICE_H
@@ -983,6 +984,10 @@ epoch_render_blank(epoch_t *epoch)
         epoch->firstline_draw = epoch->displine;
     epoch->lastline_draw = epoch->displine;
 
+#ifdef USE_CLI
+    cli_render_blank(epoch->monitor);
+#endif
+
     for (x = 0; x < epoch->hdisp + epoch->scrollcache; x++) {
         for (xx = 0; xx < epoch->char_width; xx++)
             ((uint32_t *) epoch->monitor->target_buffer->line[epoch->displine])[(x * epoch->char_width) + xx] = 0;
@@ -997,6 +1002,10 @@ epoch_render_text(epoch_t *epoch)
     if (epoch->firstline_draw == 2000)
         epoch->firstline_draw = epoch->displine;
     epoch->lastline_draw = epoch->displine;
+
+#ifdef USE_CLI
+    cli_render_gfx(epoch->monitor, "5550 %dx%d");
+#endif
 
     if (epoch->fullchange) {
         int       offset = (8 - epoch->scrollcache) + 24;
@@ -1231,6 +1240,9 @@ epoch_render_color_4bpp(epoch_t *epoch)
         if (epoch->firstline_draw == 2000)
             epoch->firstline_draw = epoch->displine;
         epoch->lastline_draw = epoch->displine;
+#ifdef USE_CLI
+        cli_render_gfx(epoch->monitor, "5550 %dx%d");
+#endif
         // epoch_log("d %X\n", epoch->memaddr);
         int readvaddr = (epoch->memaddr * 8) + (epoch->scanline * 128);
         for (x = 0; x <= epoch->hdisp; x += 8) /* hdisp = 1024 */

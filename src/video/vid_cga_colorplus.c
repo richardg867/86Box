@@ -29,6 +29,7 @@
 #include <86box/pit.h>
 #include <86box/mem.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/mouse.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_colorplus.h>
@@ -173,6 +174,9 @@ colorplus_poll(void *priv)
             for (c = 0; c < 8; c++) {
                 colorplus->cga.monitor->target_buffer->line[colorplus->cga.displine][c] = colorplus->cga.monitor->target_buffer->line[colorplus->cga.displine][c + (colorplus->cga.crtc[CGA_CRTC_HDISP] << 4) + 8] = (colorplus->cga.cgacol & 15) + 16;
             }
+#ifdef USE_CLI
+            cli_render_gfx(colorplus->cga.monitor, "ColorPlus %dx%d");
+#endif
             if (colorplus->control & COLORPLUS_320x200_MODE) {
                 for (x = 0; x < colorplus->cga.crtc[CGA_CRTC_HDISP]; x++) {
                     dat0 = (plane0[((colorplus->cga.memaddr << 1) & 0x1fff) + ((colorplus->cga.scanline & 1) * 0x2000)] << 8) | plane0[((colorplus->cga.memaddr << 1) & 0x1fff) + ((colorplus->cga.scanline & 1) * 0x2000) + 1];

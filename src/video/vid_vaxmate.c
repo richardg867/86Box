@@ -44,6 +44,7 @@
 #include <86box/mem.h>
 #include <86box/pit.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/plat_unused.h>
 
 /* Dot clock: the video gate array runs from the 22.367195 MHz crystal for every mode except
@@ -542,6 +543,15 @@ vaxmate_vid_render_text(vaxmate_vid_t *vid, int line)
     if ((cursormode != 0x01) && cursorblink)
         cursorscan = (vid->scanline >= cursorstart) && (vid->scanline <= cursorend);
 
+#ifdef USE_CLI
+    if (vid->scanline == 0)
+        cli_render_cga(vid->monitor, vid->displine >> 4, 15,
+                       cols, 1,
+                       vid->vram + vid->text_base, vid->memaddr, 0x7fff, 1,
+                       1, blink_en,
+                       cursoraddr, (cursormode != 0x01) && (cursorend >= cursorstart));
+#endif
+
     for (x = 0; x < cols; x++) {
         /* text_base is the byte base (B0000->0, B8000->0x8000) and memaddr
            is the character address, so double it before adding the base. */
@@ -593,6 +603,10 @@ vaxmate_vid_render_graphics(vaxmate_vid_t *vid, int line, int displine)
 
     if (l >= m->lines)
         return;
+
+#ifdef USE_CLI
+    cli_render_gfx(vid->monitor, "VAXmate %dx%d");
+#endif
 
     off = (m->origin - 0xb0000u) + (uint32_t) (l % m->planes) * m->stride
         + (uint32_t) (l / m->planes) * m->rowbytes;

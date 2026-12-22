@@ -43,6 +43,7 @@
 #include <86box/sound.h>
 #include <86box/snd_sn76489.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_cga_comp.h>
 #include <86box/m_tandy1k.h>
@@ -495,6 +496,17 @@ vid_render(tandy_t *dev, int line, int hos_offs)
     for (c = c_start; c < 8 - vid->hsync_offset; c++) {
         vid->monitor->target_buffer->line[line][out_x + c] = border_val;
     }
+
+#ifdef USE_CLI
+    if ((dev->is_sl2 && SL_EXT(vid)) || (vid->array[3] & 0x18) || ((vid->mode & 0x03) == 0x02))
+        cli_render_gfx(vid->monitor, "Tandy 1000 %dx%d");
+    else if (vid->scanline == 0)
+        cli_render_cga(vid->monitor, vid->vc, vid->crtc[9] & 0x1f,
+                       vid->crtc[1], 1,
+                       vid->vram, vid->memaddr, 0x3fff, 1,
+                       1, vid->mode & 0x20,
+                       cursoraddr, CLI_RENDER_CURSOR(vid->crtc));
+#endif
 
     if (dev->is_sl2 && SL_EXT(vid)) { /*640x200x16*/
         for (x = 0; x < vid->crtc[1] * 2; x++) {

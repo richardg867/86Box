@@ -33,6 +33,7 @@
 #include <86box/rom.h>
 #include <86box/device.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_v6355.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_cga_comp.h>
@@ -562,6 +563,14 @@ v6355_render(v6355_t *v6355, int line)
     /* Render screen data. */
     if (v6355->cgamode & 1) {
         /* High-res text */
+#ifdef USE_CLI
+        if (v6355->sc == 0)
+            cli_render_cga(v6355->monitor, v6355->vc, 7,
+                           width / 8, 1,
+                           v6355->vram, v6355->ma, 0x3fff, 1,
+                           v6355->cgamode & 0x08, v6355->cgamode & 0x20,
+                           ca, CLI_RENDER_CURSOR(v6355->crtc));
+#endif
         v6355_line_text80(v6355, pixel, ca);
         v6355_pointer(v6355, pixel);
 
@@ -579,6 +588,14 @@ v6355_render(v6355_t *v6355, int line)
         }
     } else if (!(v6355->cgamode & 2)) {
         /* Low-res text */
+#ifdef USE_CLI
+        if (v6355->sc == 0)
+            cli_render_cga(v6355->monitor, v6355->vc, 7,
+                           width / 16, 1,
+                           v6355->vram, v6355->ma, 0x3fff, 1,
+                           v6355->cgamode & 0x08, v6355->cgamode & 0x20,
+                           ca, CLI_RENDER_CURSOR(v6355->crtc));
+#endif
         v6355_line_text40(v6355, pixel, ca);
         v6355_pointer(v6355, pixel);
 
@@ -596,6 +613,9 @@ v6355_render(v6355_t *v6355, int line)
         }
     } else if (!(v6355->cgamode & 16)) {
         /* Low-res graphics: bit 6 selects packed 160x200x16. */
+#ifdef USE_CLI
+        cli_render_gfx(v6355->monitor, "V6355 %dx%d");
+#endif
         if (v6355->cgamode & 0x40)
             v6355_line_graphics160(v6355, pixel);
         else
@@ -609,6 +629,9 @@ v6355_render(v6355_t *v6355, int line)
     } else {
         /* High-res graphics 
          * XXX There should be a branch for 640x200x16 graphics somewhere around here */
+#ifdef USE_CLI
+        cli_render_gfx(v6355->monitor, "V6355 %dx%d");
+#endif
         v6355_line_graphics640(v6355, pixel);
         v6355_pointer(v6355, pixel);
 

@@ -62,6 +62,7 @@
 #include <86box/timer.h>
 #include "cpu.h"
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_cga.h>
 #include <86box/plat_unused.h>
 
@@ -377,6 +378,14 @@ f82c425_text_row(f82c425_t *f82c425)
         cursorline = ((f82c425->cga.crtc[CGA_CRTC_CURSOR_START] & 0x0F) <= scanline) && ((f82c425->cga.crtc[CGA_CRTC_CURSOR_END] & 0x0F) >= scanline);
     }
 
+#ifdef USE_CLI
+    if (scanline == 0)
+        cli_render_cga(f82c425->cga.monitor, f82c425->displine >> 3, 7,
+                       columns, 1,
+                       f82c425->vram, memaddr, 0x3fff, 1,
+                       1, f82c425->cga.cgamode & CGA_MODE_FLAG_BLINK,
+                       cursoraddr, ((f82c425->cga.cgamode & CGA_MODE_FLAG_VIDEO_ENABLE) != 0) && CLI_RENDER_CURSOR(f82c425->cga.crtc));
+#endif
     for (int x = 0; x < columns; x++) {
         chr        = f82c425->vram[(addr + 2 * x) & 0x3FFF];
         attr       = f82c425->vram[(addr + 2 * x + 1) & 0x3FFF];
@@ -422,6 +431,9 @@ f82c425_cgaline6(f82c425_t *f82c425)
 
     addr = ((f82c425->displine) & 1) * 0x2000 + (f82c425->displine >> 1) * 80 + ((memaddr & ~1) << 1);
 
+#ifdef USE_CLI
+    cli_render_gfx(f82c425->cga.monitor, "82C425 %dx%d");
+#endif
     for (uint8_t x  = 0; x < 80; x++) {
         dat = f82c425->vram[addr & 0x3FFF];
         addr++;
@@ -445,6 +457,9 @@ f82c425_cgaline4(f82c425_t *f82c425)
     uint16_t memaddr = (f82c425->cga.crtc[CGA_CRTC_START_ADDR_LOW] | (f82c425->cga.crtc[CGA_CRTC_START_ADDR_HIGH] << 8)) & 0x3fff;
     addr        = ((f82c425->displine) & 1) * 0x2000 + (f82c425->displine >> 1) * 80 + ((memaddr & ~1) << 1);
 
+#ifdef USE_CLI
+    cli_render_gfx(f82c425->cga.monitor, "82C425 %dx%d");
+#endif
     for (uint8_t x = 0; x < 80; x++) {
         dat = f82c425->vram[addr & 0x3FFF];
         addr++;

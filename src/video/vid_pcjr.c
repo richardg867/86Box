@@ -31,6 +31,7 @@
 #include <86box/rom.h>
 #include <86box/device.h>
 #include <86box/video.h>
+#include <86box/cli.h>
 #include <86box/vid_cga.h>
 #include <86box/vid_cga_comp.h>
 #include <86box/vid_pcjr_comp.h>
@@ -358,6 +359,17 @@ vid_render(pcjr_t *pcjr, int line, int ho_s, int ho_d)
         default:
             break;
     }
+#ifdef USE_CLI
+    if (pcjr->array[0] & 2)
+        cli_render_gfx(pcjr->monitor, "PCjr %dx%d");
+    else if (pcjr->scanline == 0)
+        cli_render_cga(pcjr->monitor, pcjr->vc, pcjr->crtc[9] & 0x1f,
+                       pcjr->crtc[1], 1,
+                       pcjr->vram + offset, pcjr->memaddr, mask, 1,
+                       1, pcjr->array[3] & 4,
+                       cursoraddr, CLI_RENDER_CURSOR(pcjr->crtc));
+#endif
+
     switch ((pcjr->array[0] & 0x13) | ((pcjr->array[3] & 0x08) << 5)) {
         case 0x13: /*320x200x16*/
             for (x = 0; x < pcjr->crtc[1]; x++) {
