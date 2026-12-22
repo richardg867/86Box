@@ -328,12 +328,13 @@ pc87309_write(uint16_t port, uint8_t val, void *priv)
     uint8_t    ld    = dev->regs[0x07];
     uint8_t    reg   = dev->cur_reg - 0x30;
     uint8_t    index = (port & 1) ? 0 : 1;
-    uint8_t    old   = dev->regs[dev->cur_reg];
+    uint8_t    old   = 0;
 
     if (index) {
         dev->cur_reg = val;
         return;
     } else {
+        old = ((uint32_t) dev->cur_reg < sizeof(dev->regs)) ? dev->regs[dev->cur_reg] : 0;
 #ifdef ENABLE_PC87309_LOG
         if (dev->cur_reg >= 0x30)
             pc87309_log("[%04X:%08X] [W] (%04X) %02X:%02X = %02X\n",
@@ -728,7 +729,7 @@ pc87309_init(const device_t *info)
 
     dev->id = info->local & 0xff;
 
-    dev->fdc = device_add(&fdc_at_nsc_device);
+    dev->fdc = device_add_params(&fdc_at_nsc_device, (void *) FDC_FLAG_PNP);
 
     dev->uart[0] = device_add_inst(&ns16550_device, 1);
     dev->uart[1] = device_add_inst(&ns16550_device, 2);

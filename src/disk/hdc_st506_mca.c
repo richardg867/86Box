@@ -88,6 +88,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -108,9 +109,10 @@
 #include <86box/machine.h>
 #include "cpu.h"
 
-#define MFM_TIME          (100 * TIMER_USEC)
-#define MFM_SECTOR_TIME   (500 * TIMER_USEC)
-#define MFM_TYPE_USER 255 /* user drive type */
+#define MFM_TIME           (100 * TIMER_USEC)
+#define MFM_SECTOR_TIME    (500 * TIMER_USEC)
+#define MFM_TYPE_USER 255  /* user drive type */
+#define MFM_SLOT_MASK 0x07 /* planar slot mask */
 
 enum {
     STATE_IDLE = 0,
@@ -120,8 +122,7 @@ enum {
     STATE_SEND,
     STATE_SDATA,
     STATE_SDONE,
-    STATE_FINIT,
-    STATE_FDONE
+    STATE_MEDIA
 };
 
 /* Command values. These deviate from the PS/1 XTA ones. */
@@ -447,6 +448,8 @@ typedef struct mfm_t {
     uint8_t  head;   /* requested head# */
     uint8_t  sector; /* requested sector# */
     int count;       /* requested sector count */
+    uint32_t lba;        /* validated address pending media access */
+    bool     continuous; /* subsequent sector of this command */
 
     drive_t drives[MFM_NUM]; /* the attached drive(s) */
 
@@ -566,9 +569,15 @@ clear_unused_delay(mfm_t *dev, int cmd)
             dev->status &= ~ASR_INT_REQ;
 }
 
+static uint32_t
+track_lba(const drive_t *drive, uint8_t head)
+{
+    return ((uint32_t) drive->cur_cyl * drive->hpc + head) * drive->spt;
+}
+
 /* Get the logical (block) address of a CHS triplet. */
 static int
-get_sector(mfm_t *dev, drive_t *drive, off64_t *addr)
+get_sector(mfm_t *dev, drive_t *drive)
 {
     if (drive->cur_cyl != dev->track) {
         st506_mca_log("ST506: get_sector: wrong cylinder %d/%d\n",
@@ -583,16 +592,30 @@ get_sector(mfm_t *dev, drive_t *drive, off64_t *addr)
         return 1;
     }
 
-    if (dev->sector > drive->spt) {
-        st506_mca_log("ST506: get_sector: past end of sectors\n");
+    if ((dev->sector == 0) || (dev->sector > drive->spt)) {
+        st506_mca_log("ST506: get_sector: invalid sector %u\n", dev->sector);
         dev->ssb.mark_not_found = 1;
         return 1;
     }
 
     /* Calculate logical address (block number) of desired sector. */
-    *addr = ((((off64_t) dev->track * drive->hpc) + dev->head) * drive->spt) + dev->sector - 1;
+    dev->lba = track_lba(drive, dev->head) + dev->sector - 1;
 
     return 0;
+}
+
+/* Auto-seek is included in the first access. Format one track per timer. */
+static bool
+wait_for_media(mfm_t *dev, const drive_t *drive, uint8_t op, unsigned sectors)
+{
+    double usec = hdd_timing(drive->hdd_num, dev->lba, sectors, op, dev->continuous);
+    dev->continuous = true;
+    if (!usec)
+        return false;
+
+    dev->state = STATE_MEDIA;
+    timer_advance_u64(&dev->timer, (uint64_t) (usec * TIMER_USEC));
+    return true;
 }
 
 static void
@@ -624,6 +647,24 @@ do_finish(mfm_t *dev)
     set_intr(dev, 1);
 }
 
+/* DMA, verify and PIO all advance the same command after a sector. */
+static bool
+read_done(mfm_t *dev, drive_t *drive)
+{
+    dev->buf_idx = 0;
+    if (--dev->count == 0) {
+        ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
+        dev->ssb.cmd_syndrome = 0xD4;
+        dev->ssb.seek_end = 1;
+        do_finish(dev);
+        return true;
+    }
+
+    next_sector(dev, drive);
+    dev->state = STATE_SEND;
+    return false;
+}
+
 /* Seek to a cylinder. */
 static int
 do_seek(mfm_t *dev, drive_t *drive, uint16_t cyl)
@@ -644,22 +685,12 @@ static void
 do_format(mfm_t *dev, drive_t *drive, ccb_t *ccb)
 {
     int     start_cyl;
-    int     end_cyl;
     int     intr = 0;
     int     val;
     off64_t addr;
 #if 0
     fcb_t *fcb;
 #endif
-
-    /* Get the parameters from the CCB. */
-    if (ccb->cmd == CMD_FORMAT_DRIVE) {
-        start_cyl = 0;
-        end_cyl   = drive->tracks;
-    } else {
-        start_cyl = (ccb->cyl_low | (ccb->cyl_high << 8));
-        end_cyl   = start_cyl + 1;
-    }
 
     switch (dev->state) {
         case STATE_IDLE:
@@ -671,13 +702,16 @@ do_format(mfm_t *dev, drive_t *drive, ccb_t *ccb)
             if (dev->buf_len & 1)
                 dev->buf_len++; /* must be even */
 
-                /* Enable for PIO or DMA, as needed. */
+            /* Enable for PIO or DMA, as needed. */
 #if NOT_USED
-            if (dev->ctrl & ACR_DMA_EN)
+            if (dev->ctrl & ACR_DMA_EN) {
                 timer_advance_u64(&dev->timer, MFM_TIME);
-            else
-#endif
+            } else {
                 dev->status |= ASR_DATA_REQ;
+            }
+#else
+            dev->status |= ASR_DATA_REQ;
+#endif
             break;
 
         case STATE_RDATA:
@@ -705,10 +739,7 @@ do_format(mfm_t *dev, drive_t *drive, ccb_t *ccb)
 #if 0
         fcb = (fcb_t *)dev->data;
 #endif
-            dev->state = STATE_FINIT;
-            fallthrough;
-
-        case STATE_FINIT:
+            start_cyl = (ccb->cmd == CMD_FORMAT_DRIVE) ? 0 : (ccb->cyl_low | (ccb->cyl_high << 8));
 do_fmt:
             /* Activate the status icon. */
             ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 1);
@@ -722,10 +753,16 @@ do_fmt:
             dev->sector = 1;
 
             /* Get address of sector to write. */
-            if (get_sector(dev, drive, &addr)) {
+            if (get_sector(dev, drive)) {
                 intr = 1;
                 break;
             }
+            if (wait_for_media(dev, drive, HDD_OP_WRITE, drive->spt))
+                return;
+            fallthrough;
+
+        case STATE_MEDIA:
+            addr = dev->lba;
 
             /*
              * For now, we don't use the info from
@@ -738,12 +775,7 @@ do_fmt:
             hdd_image_zero(drive->hdd_num, addr, drive->spt);
 #endif
 
-            /* Done with this track. */
-            dev->state = STATE_FDONE;
-            fallthrough;
-        case STATE_FDONE:
-            /* One more track done. */
-            if (++start_cyl == end_cyl) {
+            if ((ccb->cmd == CMD_FORMAT_TRACK) || (dev->track + 1 == drive->tracks)) {
                 intr = 1;
                 break;
             }
@@ -751,8 +783,7 @@ do_fmt:
             /* De-activate the status icon. */
             ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
 
-            /* This saves us a LOT of code. */
-            dev->state = STATE_FINIT;
+            start_cyl = dev->track + 1;
             goto do_fmt;
 
         default:
@@ -795,6 +826,9 @@ st506_callback(void *priv)
         drive = &dev->drives[1];
     else
         drive = &dev->drives[0];
+
+    if (dev->state == STATE_IDLE)
+        dev->continuous = false;
 
     /* Clear the SSB error bits. */
     dev->ssb.track_0        = 0;
@@ -866,12 +900,18 @@ st506_callback(void *priv)
 
 do_send:
                     /* Get address of sector to load. */
-                    if (get_sector(dev, drive, &addr)) {
+                    if (get_sector(dev, drive)) {
                         /* De-activate the status icon. */
                         ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
                         do_finish(dev);
                         return;
                     }
+                    if (wait_for_media(dev, drive, HDD_OP_READ, 1))
+                        return;
+                    fallthrough;
+
+                case STATE_MEDIA:
+                    addr = dev->lba;
 
                     /* Read the block from the image. */
                     hdd_image_read(drive->hdd_num, addr, 1,
@@ -926,24 +966,8 @@ do_send:
                     break;
 
                 case STATE_SDONE:
-                    dev->buf_idx = 0;
-                    if (--dev->count == 0) {
-                        /* De-activate the status icon. */
-                        ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
-
-                        if (!(dev->ctrl & ACR_DMA_EN))
-                            dev->status &= ~(ASR_DATA_REQ | ASR_DIR);
-                        dev->ssb.cmd_syndrome = 0xD4;
-                        dev->ssb.seek_end = 1;
-                        do_finish(dev);
+                    if (read_done(dev, drive))
                         return;
-                    }
-
-                    /* Advance to next sector. */
-                    next_sector(dev, drive);
-
-                    /* This saves us a LOT of code. */
-                    dev->state = STATE_SEND;
                     goto do_send;
 
                 default:
@@ -976,7 +1000,14 @@ do_send:
 
                     /* Activate the status icon. */
                     ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 1);
+                    if (dev->head < drive->hpc) {
+                        dev->lba = track_lba(drive, dev->head);
+                        if (wait_for_media(dev, drive, HDD_OP_READ, 1))
+                            return;
+                    }
+                    fallthrough;
 
+                case STATE_MEDIA:
                     /* Ready to transfer the data out. */
                     dev->state = STATE_SDONE;
                     dev->buf_idx = 0;
@@ -1013,15 +1044,32 @@ do_send:
             do_finish(dev);
             break;
 
-        case CMD_RECALIBRATE: /* RECALIBRATE */
-            if (drive->present) {
-                dev->track = drive->cur_cyl = 0;
-                dev->ssb.seek_end = 1;
-            } else {
+        case CMD_RECALIBRATE:
+        case CMD_SEEK:
+            if (!drive->present) {
                 dev->ssb.not_ready = 1;
-                dev->intstat |= ISR_TERMINATION;
+                if (ccb->cmd == CMD_RECALIBRATE)
+                    dev->intstat |= ISR_TERMINATION;
+                do_finish(dev);
+                return;
             }
 
+            if (dev->state == STATE_IDLE) {
+                if (ccb->cmd == CMD_RECALIBRATE)
+                    val = 0;
+                else if (ccb->ec_p)
+                    val = drive->tracks - 1; /* Park the heads. */
+                else
+                    val = ccb->cyl_low | (ccb->cyl_high << 8);
+                if (do_seek(dev, drive, val)) {
+                    do_finish(dev);
+                    return;
+                }
+                dev->lba = track_lba(drive, 0);
+                if (wait_for_media(dev, drive, HDD_OP_SEEK, 1))
+                    return;
+            }
+            dev->ssb.seek_end = 1;
             do_finish(dev);
             break;
 
@@ -1114,12 +1162,18 @@ do_recv:
                                dev->buf_len);
 
                     /* Get address of sector to write. */
-                    if (get_sector(dev, drive, &addr)) {
+                    if (get_sector(dev, drive)) {
                         /* De-activate the status icon. */
                         ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
                         do_finish(dev);
                         return;
                     }
+                    if (wait_for_media(dev, drive, HDD_OP_WRITE, 1))
+                        return;
+                    fallthrough;
+
+                case STATE_MEDIA:
+                    addr = dev->lba;
 
                     /* Write the block to the image. */
                     hdd_image_write(drive->hdd_num, addr, 1,
@@ -1153,26 +1207,6 @@ do_recv:
         case CMD_FORMAT_DRIVE:
         case CMD_FORMAT_TRACK:
             do_format(dev, drive, ccb);
-            break;
-
-        case CMD_SEEK:
-            if (!drive->present) {
-                dev->ssb.not_ready = 1;
-                do_finish(dev);
-                return;
-            }
-
-            if (ccb->ec_p == 1) {
-                /* Park the heads. */
-                val = do_seek(dev, drive, drive->tracks - 1);
-            } else {
-                /* Seek to cylinder. */
-                val = do_seek(dev, drive,
-                              (ccb->cyl_low | (ccb->cyl_high << 8)));
-            }
-            if (!val)
-                dev->ssb.seek_end = 1;
-            do_finish(dev);
             break;
 
         default:
@@ -1218,6 +1252,19 @@ st506_send_ssb(mfm_t *dev)
     dev->attn &= ~ATT_SSB;
 }
 
+static void
+pio_read_done(mfm_t *dev)
+{
+    dev->status &= ~(ASR_TX_EN | ASR_DATA_REQ | ASR_DIR);
+    if (dev->attn & ATT_CCB) {
+        if (read_done(dev, &dev->drives[dev->drive]))
+            return;
+        timer_set_delay_u64(&dev->timer, MFM_TIME);
+    } else
+        dev->state = STATE_IDLE;
+    set_intr(dev, 1);
+}
+
 /* Read one of the controller registers. */
 static uint8_t
 mfm_read(uint16_t port, void *priv)
@@ -1239,12 +1286,8 @@ mfm_read(uint16_t port, void *priv)
 
                 /* Read the data from the buffer. */
                 ret = dev->buf_ptr[dev->buf_idx];
-                if (++dev->buf_idx == dev->buf_len) {
-                    /* Data block sent OK. */
-                    dev->status &= ~(ASR_TX_EN | ASR_DATA_REQ | ASR_DIR);
-                    dev->state = STATE_IDLE;
-                    set_intr(dev, 1);
-                }
+                if (++dev->buf_idx == dev->buf_len)
+                    pio_read_done(dev);
             }
             break;
 
@@ -1432,12 +1475,8 @@ mfm_readw(uint16_t port, void *priv)
                 ret = dev->buf_ptr[dev->buf_idx];
                 dev->buf_idx += 2;
 
-                if (dev->buf_idx >= dev->buf_len) {
-                    /* Data block sent OK. */
-                    dev->status &= ~(ASR_TX_EN | ASR_DATA_REQ | ASR_DIR);
-                    dev->state = STATE_IDLE;
-                    set_intr(dev, 1);
-                }
+                if (dev->buf_idx >= dev->buf_len)
+                    pio_read_done(dev);
             }
             break;
 
@@ -1605,7 +1644,7 @@ mfm_init(UNUSED(const device_t *info))
         if (hdd[i].bus_type == HDD_BUS_MFM) {
             drive = &dev->drives[hdd[i].mfm_channel];
 
-            if (!hdd_image_load(i)) {
+            if (!hdd_image_load_with_preset(i)) {
                 drive->present = 0;
                 continue;
             }
@@ -1645,9 +1684,11 @@ mfm_init(UNUSED(const device_t *info))
     /* Sectors are 1-based. */
     dev->sector = 1;
 
-    /* Enable the I/O block. */
-    int slotno = device_get_config_int("in_mfm_slot");
-    if (slotno)
+    /* Enable the I/O block. The slot is fixed by the planar (in local,
+    see MFM_SLOT_MASK); 0 means the first free slot. */
+    const int slotno = info->local & MFM_SLOT_MASK;
+
+    if (slotno != 0)
         mca_add_to_slot(mfm_mca_read, mfm_mca_write, mfm_mca_feedb, NULL, dev, slotno - 1);
     else
         mca_add(mfm_mca_read, mfm_mca_write, mfm_mca_feedb, NULL, dev);
@@ -1680,27 +1721,6 @@ mfm_close(void *priv)
     free(dev);
 }
 
-static device_config_t mfm_ps2_config[] = {
-    {
-        .name        = "in_mfm_slot",
-        .description = "Slot #",
-        .type        = CONFIG_SELECTION,
-        .selection   = {
-            { .description = "Auto", .value = 0 },
-            { .description = "1",    .value = 1 },
-            { .description = "2",    .value = 2 },
-            { .description = "3",    .value = 3 },
-            { .description = "4",    .value = 4 },
-            { .description = "5",    .value = 5 },
-            { .description = "6",    .value = 6 },
-            { .description = "7",    .value = 7 },
-            { .description = "8",    .value = 8 }
-        },
-        .default_int = 0
-    },
-    { .type = -1 }
-};
-
 const device_t st506_ps2_device = {
     .name          = "IBM ST506 Fixed Disk Adapter",
     .internal_name = "st506_mca",
@@ -1712,5 +1732,6 @@ const device_t st506_ps2_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = mfm_ps2_config
+    .config        = NULL,
+    .short_name    = "IBM ST506"
 };

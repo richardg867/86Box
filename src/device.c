@@ -55,6 +55,7 @@
 #include <86box/rom.h>
 #include <86box/sound.h>
 #include <86box/ui.h>
+#include <86box/usb.h>
 
 #define DEVICE_MAX 512 /* max # of devices */
 
@@ -233,42 +234,88 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         { .old = "Aztech Sound Galaxy Pro 16 (AZTPR16)", .new = "Aztech Sound Galaxy Pro 16" },
         { .old = "HP Multimedia Pro 16V-A (AZT2320)", .new = "HP Multimedia Pro 16V-A" },
         { .old = "IBM PS/2 ESDI Fixed Disk Adapter (MCA)", .new = "IBM ESDI Fixed Disk Adapter" },
-        { .old = "IBM Integrated Fixed Disk and Controller (MCA)", .new = "IBM Integrated Fixed Disk" },
         { .old = "IBM PS/2 ST506 Fixed Disk Adapter (MCA)", .new = "IBM ST506 Fixed Disk Adapter" },
         { .old = "Cirrus Logic GD5401 (ISA) (ACUMOS AVGA1)", .new = "Cirrus Logic GD5401 (ISA)" },
         { .old = "Cirrus Logic GD5401 (ISA) (ACUMOS AVGA1) (On-Board)", .new = "Cirrus Logic GD5401 (ISA) (On-Board)" },
         { .old = "Cirrus Logic GD5402 (ISA) (ACUMOS AVGA2)", .new = "Cirrus Logic GD5402 (ISA)" },
         { .old = "Cirrus Logic GD5402 (ISA) (ACUMOS AVGA2) (On-Board)", .new = "Cirrus Logic GD5402 (ISA) (On-Board)" },
         { .old = "Cirrus Logic GD5402 (ISA) (ACUMOS AVGA2) (On-Board) (Commodore)", .new = "Cirrus Logic GD5402 (ISA) (On-Board) (Commodore)" },
-        { .old = "Cirrus Logic GD5428 (MCA) (IBM SVGA Adapter/A)", .new = "Cirrus Logic GD5428 (MCA)" },
+        { .old = "Cirrus Logic GD5428 (MCA) (IBM SVGA Adapter/A)", .new = "Cirrus Logic GD5428 (MCA) (US/EMEA)" },
         { .old = "Cirrus Logic GD5426 (MCA) (Reply Video Adapter)", .new = "Cirrus Logic GD5426 (MCA)" },
         { .old = "3dfx Voodoo3 2000 (On-Board 8MB SGRAM)", .new = "3dfx Voodoo3 2000 (On-Board)" },
+        { .old = "SiS 6306 (5598/530/620) On-Board AGP", .new = "SiS 6306 (530/620) On-Board AGP" },
         { .old = "Gravis/Synergy Vipermax", .new = "Synergy ViperMAX" },
         { .old = "Colorplus", .new = "Plantronics Colorplus" },
-        { .old = "Sound Blaster PCI 128 (ES1373)", .new = "Creative Sound Blaster PCI 128 (ES1373)" },
-        { .old = "Sound Blaster PCI 128 (ES1373) (On-Board)", .new = "Creative Sound Blaster PCI 128 (ES1373) (On-Board)" },
-        { .old = "Sound Blaster PCI 4.1 (CT5880)", .new = "Creative Sound Blaster PCI 4.1 (CT5880)" },
-        { .old = "Sound Blaster PCI 4.1 (CT5880) (On-Board)", .new = "Creative Sound Blaster PCI 4.1 (CT5880) (On-Board)" },
+        { .old = "Creative Sound Blaster PCI 128 (ES1373)", .new = "Sound Blaster PCI 128 (ES1373)" },
+        { .old = "Creative Sound Blaster PCI 128 (ES1373) (On-Board)", .new = "Sound Blaster PCI 128 (ES1373) (On-Board)" },
+        { .old = "Creative Sound Blaster PCI 4.1 (CT5880)", .new = "Sound Blaster PCI 4.1 (CT5880)" },
+        { .old = "Creative Sound Blaster PCI 4.1 (CT5880) (On-Board)", .new = "Sound Blaster PCI 4.1 (CT5880) (On-Board)" },
         { .old = "Gravis UltraSound PnP (Old PnP ROM)", .new = "Gravis UltraSound PnP (Old)" },
         { .old = "Gravis UltraSound PnP (New PnP ROM)", .new = "Gravis UltraSound PnP (New)" },
         { .old = "Gravis UltraSound PnP (No CD-ROM)", .new = "Gravis UltraSound PnP (No CD)" },
         { .old = "Compaq/STB UltraSound 32", .new = "Compaq UltraSound 32" },
+        { .old = "IBM PS/2 Adapter/A for Ethernet Networks (WD8013WP/A, AUI/RJ-45, EFD4/92F0046)", .new = "IBM PS/2 Adapter/A (WD8013WP/A)" },
+        { .old = "IBM PS/2 Adapter/A for Ethernet Networks (WD8013EP/A, AUI/BNC, EFD5)", .new = "IBM PS/2 Adapter/A (WD8013EP/A)" },
+        { .old = "IBM PS/2 Adapter/A for Ethernet Networks (WD8003E/A, AUI/BNC, EFE5)", .new = "IBM PS/2 Adapter/A (WD8003E/A)" },
+        { .old = "Adaptec AHA-2940", .new = "Adaptec AHA-2940 (AIC-7870)" },
+        { .old = "Adaptec AHA-2940U", .new = "Adaptec AHA-2940 Ultra (AIC-7880)" },
+        { .old = "Adaptec AHA-2940 Ultra", .new = "Adaptec AHA-2940 Ultra (AIC-7880)" },
+        { .old = "Adaptec AHA-2944 Ultra Wide (differential)", .new = "Adaptec AHA-2944UW" },
+        { .old = "Cirrus Logic GD5428 (MCA)", .new = "Cirrus Logic GD5428 (MCA) (US/EMEA)" },
+        { .old = "ATI Mach64GX ISA", .new = "ATI Mach64GX (Graphics Pro Turbo) ISA" },
+        { .old = "ATI Mach64GX VLB", .new = "ATI Mach64GX (Graphics Pro Turbo) VLB" },
+        { .old = "ATI Graphics Pro Turbo (Mach64GX) ISA", .new = "ATI Mach64GX (Graphics Pro Turbo) ISA" }, // pre-7.0
+        { .old = "ATI Graphics Pro Turbo (Mach64GX) VLB", .new = "ATI Mach64GX (Graphics Pro Turbo) VLB" }, // pre-7.0
+        { .old = "ATI Rage Fury Pro AGP", .new = "ATI Rage 128 Pro (Fury Pro)" },
+        { .old = "ATI Xpert 128 PCI", .new = "ATI Rage 128 (Xpert 128)" }, // pre-7.0
+        { .old = "ATI Rage 128 (Xpert 128)", .new = "ATI Rage 128 GL PCI (Xpert 128)" },
+        { .old = "ATI 3D Rage IIC", .new = "ATI Rage IIc PCI" },
+        { .old = "ATI 3D Rage IIC AGP", .new = "ATI Rage IIc AGP" },
+        { .old = "ATI 3D Rage Pro Turbo AGP (On-Board)", .new = "ATI Rage Pro Turbo AGP (On-Board)" },
+        { .old = "Novell NE2100/NE1500T", .new = "Novell NE2100" },
+        { .old = "Rendition Verite V2200 (experimental)", .new = "Rendition Verite V2200" },
+        { .old = "Tertiary IDE Controller", .new = "Tertiary IDE controller" },
+        { .old = "Quaternary IDE Controller", .new = "Quaternary IDE controller" },
+        { .old = "PC/AT XTIDE (Primary Only)", .new = "PC/AT XTIDE (primary only)" },
+        { .old = "CMD PCI-0648 (Tertiary and Quaternary)", .new = "CMD PCI-0648 (tertiary and quaternary)" },
+        { .old = "CMD PCI-0649 (Tertiary and Quaternary)", .new = "CMD PCI-0649 (tertiary and quaternary)" },
+        { .old = "NEC PC-9801-92 SCSI (WD33C93)", .new = "NEC PC-9801-92 SCSI (WD33C93B)" },
+        { .old = "Pro Audio Spectrum", .new = "Media Vision Pro Audio Spectrum" },
+        { .old = "Pro Audio Spectrum Plus", .new = "Media Vision Pro Audio Spectrum Plus" },
+        { .old = "Pro Audio Spectrum 16", .new = "Media Vision Pro Audio Spectrum 16" },
+        { .old = "Pro Audio Spectrum 16D", .new = "Media Vision Pro Audio Spectrum 16D" },
+        { .old = "MediaVision ThunderBoard", .new = "Media Vision Thunder Board" },
+        { .old = "PC/XT XTIDE", .new = "PC/XT XTIDE Rev 1" },
+        { .old = "ATI-18800", .new = "ATI VGA Wonder 16" },
+        { .old = "ATI-28800 (VGA Wonder XL24)", .new = "ATI 28800-6 (VGA Wonder XL24)" },
+        { .old = "ATI Mach8 (ATI Graphics Ultra) (ISA)", .new = "ATI Mach8 (ISA)" },
+        { .old = "Tseng Labs ET4000AX (ISA)", .new = "Tseng Labs ET4000AX" },
+        { .old = "Tseng Labs ET4000AX (MCA)", .new = "Tseng Labs ET4000AX" },
+        { .old = "Video 7 VGA 1024i (HT208)", .new = "Headland HT208 (Video 7 VGA 1024i)" },
         { 0 }
     };
+
+    /* The INI reader encodes section names in the current locale. Use
+       ASCII keys for these UTF-8 labels and keep the V2200's existing key. */
+    const char *name = dev->name;
+    if (!strcmp(name, "Rendition Vérité V1000"))
+        name = "Rendition Verite V1000";
+    else if (!strcmp(name, "Rendition Vérité V2200"))
+        name = "Rendition Verite V2200";
 
     ctx->dev      = dev;
     ctx->instance = inst;
     if (inst)
-        sprintf(ctx->name, "%s #%i", dev->name, inst);
+        sprintf(ctx->name, "%s #%i", name, inst);
     else
-        strncpy(ctx->name, dev->name, sizeof(ctx->name) - 1);
+        strncpy(ctx->name, name, sizeof(ctx->name) - 1);
 
     if (!config_find_section(ctx->name)) {
         /* Find and migrate old config sections. */
         void *old_sec;
         char  old_name[2048];
         for (int i = 0; section_migrations[i].new; i++) {
-            if (!strcmp(dev->name, section_migrations[i].new)) {
+            if (!strcmp(name, section_migrations[i].new)) {
                 if (inst) {
                     sprintf(old_name, "%s #%i", section_migrations[i].old, inst);
                     old_sec = config_find_section(old_name);
@@ -288,7 +335,7 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         if (inst) {
             /* If a numbered section is not present, but a non-numbered of
                the same name is, rename the non-numbered section to numbered. */
-            old_sec = config_find_section((char *) dev->name);
+            old_sec = config_find_section((char *) name);
             if (old_sec)
                 config_rename_section(old_sec, ctx->name);
         }
@@ -372,6 +419,19 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
     for (c = 0; c < DEVICE_MAX; c++) {
         if ((devices[c] == dev) && (device_state[c].local == init_dev->local) &&
             (device_state[c].inst == inst)) {
+            /*
+               A sub-device (RAMDAC, clock generator...) added with a plain
+               device_add() from the init of a second instance of a card
+               collides with the one the first card added. Give it the
+               instance of the device being initialized and look again.
+             */
+            if ((inst == 0) && (device_current.dev != NULL) && (device_current.instance > 0)) {
+                device_log("DEVICE: \"%s\" already exists, using parent instance %i\n",
+                           init_dev->name, device_current.instance);
+                inst = device_current.instance;
+                c    = -1;
+                continue;
+            }
             warning("DEVICE: Device \"%s\", local 0x%016" PRIX64 ", inst %i already exists!\n",
                        init_dev->name, (uint64_t) init_dev->local,
                        inst);
@@ -598,11 +658,13 @@ device_close_all(void)
     }
 }
 
+/* Close the devices that have all of match_flags and were added as instance inst, or as any instance if inst is -1. */
 void
-device_close_by_flags(uint32_t match_flags)
+device_close_by_flags_inst(uint32_t match_flags, int inst)
 {
     for (int16_t c = (DEVICE_MAX - 1); c >= 0; c--) {
-        if ((devices[c] != NULL) && ((devices[c]->flags & match_flags) == match_flags)) {
+        if ((devices[c] != NULL) && ((devices[c]->flags & match_flags) == match_flags) &&
+            ((inst == -1) || (device_state[c].inst == inst))) {
 #ifdef ENABLE_DEVICE_LOG
             if (devices[c]->name)
                 device_log("Closing device: \"%s\"...\n", devices[c]->name);
@@ -617,11 +679,18 @@ device_close_by_flags(uint32_t match_flags)
 }
 
 void
+device_close_by_flags(uint32_t match_flags)
+{
+    device_close_by_flags_inst(match_flags, -1);
+}
+
+void
 device_reset_all(uint32_t match_flags)
 {
     for (uint16_t c = 0; c < DEVICE_MAX; c++) {
         if (devices[c] != NULL) {
-            if ((devices[c]->reset != NULL) && (devices[c]->flags & match_flags))
+            if ((devices[c]->reset != NULL) &&
+                ((match_flags == DEVICE_ALL) || (devices[c]->flags & match_flags)))
                 devices[c]->reset(device_priv[c]);
         }
     }
@@ -644,6 +713,19 @@ device_find_first_priv(uint32_t match_flags)
     return ret;
 }
 
+/* The name of the device instance that owns this private data, if any: the
+   callers that bind a device to a bus only carry its private pointer. */
+const char *
+device_get_name_from_priv(void *priv)
+{
+    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
+        if ((device_priv[c] == priv) && (devices[c] != NULL) && (devices[c]->name != NULL))
+            return devices[c]->name;
+    }
+
+    return NULL;
+}
+
 void *
 device_get_priv(const device_t *dev)
 {
@@ -655,6 +737,16 @@ device_get_priv(const device_t *dev)
     }
 
     return (NULL);
+}
+
+void *
+device_get_priv_inst(const device_t *dev, int inst)
+{
+    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
+        if (devices[c] == dev && device_state[c].inst == inst)
+            return device_priv[c];
+    }
+    return NULL;
 }
 
 int
@@ -791,6 +883,8 @@ device_get_bus_name(const device_t *dev)
         sbus = "Sidecar";
     else if (dev->flags & DEVICE_XT_KBC)
         sbus = "XT KBC";
+    else if ((dev->flags & (DEVICE_ISA | DEVICE_ISA16)) == (DEVICE_ISA | DEVICE_ISA16))
+        sbus = "ISA/ISA16";
     else if (dev->flags & DEVICE_ISA16)
         sbus = "ISA16";
     else if (dev->flags & DEVICE_AT_KBC)
@@ -936,26 +1030,10 @@ device_force_redraw(void)
     }
 }
 
-int
-device_has_power_button(void)
+const device_t *
+device_get_current(void)
 {
-    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
-        if ((devices[c] != NULL) && (devices[c]->power_button != NULL))
-            return 1;
-    }
-
-    return 0;
-}
-
-void
-device_power_button(void)
-{
-    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
-        if (devices[c] != NULL) {
-            if (devices[c]->power_button != NULL)
-                devices[c]->power_button(device_priv[c]);
-        }
-    }
+    return device_current.dev;
 }
 
 int
@@ -1240,6 +1318,10 @@ device_is_valid(const device_t *device, int mch)
             ret = 0;
         else
             ret = machine_has_bus(mch, device->flags & DEVICE_BUS);
+
+        /* A PCI USB card brings a USB bus to a board without one. */
+        if (!ret && (device->flags & DEVICE_USB))
+            ret = usb_card_has_bus(mch);
     }
 
     return ret;
@@ -1342,6 +1424,20 @@ const device_t device_none = {
 const device_t device_internal = {
     .name          = "Internal",
     .internal_name = "internal",
+    .flags         = 0,
+    .local         = 0,
+    .init          = NULL,
+    .close         = NULL,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+const device_t device_external = {
+    .name          = "External",
+    .internal_name = "external",
     .flags         = 0,
     .local         = 0,
     .init          = NULL,

@@ -42,6 +42,10 @@ enum {
 };
 
 typedef struct ad1848_t {
+    /* Optional board-level IRQ routing, for codecs sharing a line with
+       another sound engine. NULL retains the direct PIC connection. */
+    void (*irq_update)(void *priv, int level);
+    void *irq_priv;
     uint8_t type;
     uint8_t index;
     uint8_t xindex;
@@ -81,7 +85,9 @@ typedef struct ad1848_t {
     int     adpcm_pos;
 
     uint8_t  dma_ff;
+    uint8_t  rec_dma_ff;
     uint32_t dma_data;
+    uint16_t rec_dma_data;
 
     pc_timer_t timer_count;
     pc_timer_t rec_timer_count;
@@ -89,14 +95,44 @@ typedef struct ad1848_t {
     uint64_t   rec_timer_latch;
 
     pc_timer_t cs4231a_irq_timer;
+    int        irq_timer_count;
 
     /* Playback FIFO */
     void      *play_fifo;
     pc_timer_t fifo_play_timer;
 
 
+    int     record_pos_read;
+    int     record_pos_write_mic;
+    int     record_phase_mic;
+    int     record_denom_mic;
+    int     record_rate_mic;
+    int32_t record_prev_l_mic;
+    int32_t record_prev_r_mic;
+    int     record_prev_valid_mic;
+    int     record_aa_active_mic;
+    double  record_aa_b0_mic;
+    double  record_aa_b1_mic;
+    double  record_aa_b2_mic;
+    double  record_aa_a1_mic;
+    double  record_aa_a2_mic;
+    double  record_aa_z1_mic[2];
+    double  record_aa_z2_mic[2];
+    int16_t record_buffer[0x10000];
     int16_t buffer[SOUNDBUFLEN * 2];
     int     pos;
+
+    const int *clock; /* NULL: the shared stream clock */
+
+    /* The sound source only this codec plays into (NULL: none, or one shared
+       with other parts of the board). Its rate follows the codec's playback
+       rate. Set with ad1848_set_source; not touched by ad1848_init. */
+    void *src;
+
+    /* The mixer input the board wires its Line In jack to (AD1848_AUX1,
+       AD1848_AUX2 or AD1848_LINE_IN; 0: none), for ad1848_line_gain. Not
+       touched by ad1848_init. */
+    uint8_t line_reg;
 
     void   *cram_priv;
     void   (*cram_write)(uint16_t addr, uint8_t val, void *priv);
@@ -112,10 +148,18 @@ extern uint8_t ad1848_read(uint16_t addr, void *priv);
 extern void    ad1848_write(uint16_t addr, uint8_t val, void *priv);
 
 extern void ad1848_update(ad1848_t *ad1848);
+/* Feed interleaved host microphone and cabled Line In to the ADC ring. */
+extern void ad1848_capture_split(ad1848_t *ad1848, const int16_t *host,
+                                 const int16_t *line, int frames, int input_rate);
 extern void ad1848_speed_changed(ad1848_t *ad1848);
 extern void ad1848_set_cd_audio_channel(void *priv, int channel);
 extern void ad1848_filter_cd_audio(int channel, double *buffer, void *priv);
 extern void ad1848_filter_channel(void* priv, int channel, double* out_l, double* out_r);
+extern void ad1848_update_cd_vol(ad1848_t *ad1848);
+extern void ad1848_get_input_gain(const ad1848_t *ad1848, int channel, double *l, double *r);
+extern void ad1848_set_fm_volume(ad1848_t *ad1848, int channel, uint8_t val, int internal);
+extern void ad1848_line_gain(void *priv, double *l, double *r);
+extern void ad1848_set_source(ad1848_t *ad1848, void *src);
 
 extern void ad1848_init(ad1848_t *ad1848, uint8_t type);
 

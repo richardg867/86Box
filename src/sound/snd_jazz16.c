@@ -24,9 +24,10 @@
 #include <86box/device.h>
 #include <86box/gameport.h>
 #include <86box/io.h>
-#include <86box/sound.h>
 #include <86box/timer.h>
+#include <86box/sound.h>
 #include <86box/snd_sb.h>
+#include <86box/cdrom_mke.h>
 #include <86box/plat_unused.h>
 
 #define JAZZ16_CFG_PORT       0x0201
@@ -141,7 +142,7 @@ jazz16_config_read(UNUSED(uint16_t addr), UNUSED(void *priv))
 }
 
 static void *
-jazz16_init(UNUSED(const device_t *info))
+jazz16_init(const device_t *info)
 {
     jazz16_t *jazz = calloc(1, sizeof(jazz16_t));
     sb_t *sb = &jazz->sb;
@@ -174,9 +175,16 @@ jazz16_init(UNUSED(const device_t *info))
                   sb->opl.read, NULL, NULL,
                   sb->opl.write, NULL, NULL, sb->opl.priv);
 
-    sound_add_handler(sb_get_buffer_sbpro, sb);
-    music_add_handler(sb_get_music_buffer_sbpro, sb);
+    sb->src_snd   = sound_source_add_stream(I_NORMAL, sb_get_buffer_sbpro, sb);
+    sb->dsp.clock = sound_source_get_pos_ptr(sb->src_snd);
+    sb->dsp.sbleftrighti = 0;
+    sound_in_add_split_handler(sb_put_buffer_sbpro, sb);
+    sound_in_start_input();
+    sb->src_music = sound_source_add_stream(I_MUSIC, sb_get_music_buffer_sbpro, sb);
+    if (sb->opl.set_clock != NULL)
+        sb->opl.set_clock(sb->opl.priv, sound_source_get_pos_ptr(sb->src_music));
     sound_set_cd_audio_filter(sbpro_filter_cd_audio, sb);
+    sb->line_mon = sound_line_monitor_add(sb_line_gain_sbpro, sb); /* SB Pro mixer line 2Eh */
 
     if (device_get_config_int("mpu401")) {
         sb->mpu = calloc(1, sizeof(mpu_t));
@@ -185,6 +193,7 @@ jazz16_init(UNUSED(const device_t *info))
            201h configuration sequence assigns 300h/310h/320h/330h.  FBh then
            supplies its IRQ. */
         mpu401_init(sb->mpu, 0, 0, M_UART, 1);
+        sb->mpu->tx_limit = 8; /* 8-byte transmit FIFO */
     }
     sb_dsp_set_mpu(&sb->dsp, sb->mpu);
 
@@ -192,6 +201,13 @@ jazz16_init(UNUSED(const device_t *info))
         sb->gameport      = gameport_add(&gameport_200_device);
         sb->gameport_addr = 0x200;
     }
+
+    /* Optional Panasonic/MKE CD-ROM interface.  On Jazz16 boards this is a
+       separate jumper-selected port (300h-340h), not derived from the SB
+       base.  The IBM Jazz-16 documentation gives 340h as the default. */
+    if (device_get_config_int("cdrom_if") == 1)
+        sb->mke = mke_init_embedded(0, device_get_config_hex16("cdrom_base"),
+                                    info, device_get_instance());
 
     /* MVD1216B software configuration port. */
     io_sethandler(JAZZ16_CFG_PORT, 1,
@@ -210,13 +226,40 @@ static const device_config_t jazz16_config[] = {
         .name = "gameport", .description = "Enable Game port",
         .type = CONFIG_BINARY, .default_int = 1
     },
+    {
+        .name           = "cdrom_if",
+        .description    = "CD-ROM interface",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 1,
+        .selection      = {
+            { .description = "Disabled",         .value = 0 },
+            { .description = "Panasonic/MKE",    .value = 1 },
+            { .description = "",                 .value = 0 }
+        }
+    },
+    {
+        .name           = "cdrom_base",
+        .description    = "CD-ROM interface address",
+        .type           = CONFIG_HEX16,
+        .default_string = NULL,
+        .default_int    = 0x340,
+        .selection      = {
+            { .description = "300H", .value = 0x300 },
+            { .description = "310H", .value = 0x310 },
+            { .description = "320H", .value = 0x320 },
+            { .description = "330H", .value = 0x330 },
+            { .description = "340H", .value = 0x340 },
+            { .description = "",     .value = 0     }
+        }
+    },
     { .name = "", .description = "", .type = CONFIG_END }
 };
 
 const device_t jazz16_device = {
     .name          = "Media Vision Pro Sonic 16",
     .internal_name = "jazz16",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = 0,
     .init          = jazz16_init,
     .close         = sb_close,

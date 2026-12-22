@@ -51,6 +51,10 @@
 #include <86box/video.h>
 #include <86box/snd_opl.h>
 #include <86box/snd_cqm_nuked.h>
+#include <86box/snd_worker.h>
+
+/* How often the emulation thread lets the worker render up to now. */
+#define CQM_ADVANCE_US 1000.0
 
 #define RSM_FRAC    10
 
@@ -193,6 +197,67 @@ static inline int doshifter(int x, int shift)
 #   define doshifter(x, shift) (shift > 12 ? (x << (shift - 12)) : (x >> (12 - shift)))
 #endif
 
+/* Per slot: channel, operator, the mode bit that makes the channel 4-op (-1: none), key bit. */
+typedef struct {
+    int8_t ch;
+    int8_t op;
+    int8_t mode_bit;
+    int8_t key_bit;
+} cqm_slot_info_t;
+
+static const cqm_slot_info_t slot_info[48] = {
+    {  0, 0,  0,  0 }, {  0, 1,  0,  0 }, {  0, 2,  0,  0 }, {  0, 3,  0,  0 },
+    {  1, 0,  1,  1 }, {  1, 1,  1,  1 }, {  1, 2,  1,  1 }, {  1, 3,  1,  1 },
+    {  2, 0,  2,  2 }, {  2, 1,  2,  2 }, {  2, 2,  2,  2 }, {  2, 3,  2,  2 },
+    {  3, 0,  0,  3 }, {  3, 1,  0,  3 }, {  4, 0,  1,  4 }, {  4, 1,  1,  4 },
+    {  5, 0,  2,  5 }, {  5, 1,  2,  5 }, {  6, 0, -1,  6 }, {  6, 1, -1,  6 },
+    {  7, 0, -1,  7 }, {  7, 1, -1,  8 }, {  8, 0, -1,  9 }, {  8, 1, -1, 10 },
+    {  9, 0,  3, 11 }, {  9, 1,  3, 11 }, {  9, 2,  3, 11 }, {  9, 3,  3, 11 },
+    { 10, 0,  4, 12 }, { 10, 1,  4, 12 }, { 10, 2,  4, 12 }, { 10, 3,  4, 12 },
+    { 11, 0,  5, 13 }, { 11, 1,  5, 13 }, { 11, 2,  5, 13 }, { 11, 3,  5, 13 },
+    { 12, 0,  3, 14 }, { 12, 1,  3, 14 }, { 13, 0,  4, 15 }, { 13, 1,  4, 15 },
+    { 14, 0,  5, 16 }, { 14, 1,  5, 16 }, { 15, 0, -1, 17 }, { 15, 1, -1, 17 },
+    { 16, 0, -1, 18 }, { 16, 1, -1, 18 }, { 17, 0, -1, 19 }, { 17, 1, -1, 19 }
+};
+
+/* Envelope step gate for rates below 32: bit ((ratesum >> 2) & 7) of the entry for (counter & 63). */
+static const uint8_t eg_step_mask[64] = {
+    0xff, 0x80, 0xc0, 0x80, 0xe0, 0x80, 0xc0, 0x80, 0xf0, 0x80, 0xc0, 0x80, 0xe0, 0x80, 0xc0, 0x80,
+    0xf8, 0x80, 0xc0, 0x80, 0xe0, 0x80, 0xc0, 0x80, 0xf0, 0x80, 0xc0, 0x80, 0xe0, 0x80, 0xc0, 0x80,
+    0xfc, 0x80, 0xc0, 0x80, 0xe0, 0x80, 0xc0, 0x80, 0xf0, 0x80, 0xc0, 0x80, 0xe0, 0x80, 0xc0, 0x80,
+    0xf8, 0x80, 0xc0, 0x80, 0xe0, 0x80, 0xc0, 0x80, 0xf0, 0x80, 0xc0, 0x80, 0xe0, 0x80, 0xc0, 0x80
+};
+
+/* Every slot released at zero level with no modulation pending: a sample then only
+   advances the phases, the rhythm bits and the noise. */
+static int
+cqm_is_silent(const cqm_t *chip)
+{
+    if (chip->wave_prev | chip->wavesample)
+        return 0;
+
+    for (int i = 0; i < 48; i++)
+        if (chip->slotz[i].env | chip->slotz[i].mod[0] | chip->slotz[i].mod[1])
+            return 0;
+
+    return 1;
+}
+
+static uint32_t
+cqm_noise_steps(uint32_t noise, int n)
+{
+    /* Up to 11 steps at once: each new bit (bit 10 ^ bit 17) only reads old bits. */
+    while (n > 0) {
+        int      k    = (n > 11) ? 11 : n;
+        uint32_t bits = ((noise ^ (noise >> 7)) >> (11 - k)) & ((1u << k) - 1);
+
+        noise = (noise << k) | bits;
+        n -= k;
+    }
+
+    return noise;
+}
+
 void CQM_Generate(cqm_t* chip, int32_t* sample)
 {
     int idx;
@@ -201,6 +266,22 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
     int con_prev = 0;
     int isrhy = (chip->rhy & 0x20) != 0;
     int accum[2] = { 0, 0 };
+    const int mode = chip->mode;
+    const int oddeven = chip->oddeven;
+    uint32_t keyl, okeyl;
+    int trem_sub, vib_shift_add, vibneg, step_mask;
+
+    /* State carried from slot to slot, kept out of *chip until the loop ends. */
+    uint32_t noise = chip->noise;
+    int hh_bit1 = chip->hh_bit1;
+    int hh_bit2 = chip->hh_bit2;
+    int rhy_bit = chip->rhy_bit;
+    int32_t dooutput = chip->dooutput;
+    int32_t wave_prev = chip->wave_prev;
+    int32_t wavesample = chip->wavesample;
+    int32_t waveshift = chip->waveshift;
+    int wavepan = chip->wavepan;
+    int is4op2 = chip->is4op2;
 
     chip->okeyl = chip->keyl;
     chip->keyl = (chip->key[0] << 0);
@@ -238,16 +319,125 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
             chip->keyl |= 1 << 6;
     }
 
-    for (idx = 0; idx < 48; idx++)
+    keyl = chip->keyl;
+    okeyl = chip->okeyl;
+
     {
-        int wave, key, kon;
+        int trem = (chip->trem_cnt >> 1) & 15;
+        if (chip->trem_cnt & 32)
+            trem ^= 15;
+        if (chip->rhy & 0x80)
+            trem_sub = trem << 9;
+        else
+            trem_sub = (trem >> 1) << 8;
+    }
+
+    vib_shift_add = 0;
+    if ((chip->counter & 0x600) == 0x400)
+        vib_shift_add++;
+    if (chip->rhy & 0x40)
+        vib_shift_add++;
+    vibneg = (chip->counter >> 11) & 1;
+
+    step_mask = oddeven ? eg_step_mask[chip->counter & 63] : 0;
+
+    if (!(keyl & ~okeyl) && cqm_is_silent(chip))
+    {
+        static const int multi_shift_add1[] = {
+            0, 1, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5, 5
+        };
+
+        static const int multi_shift_add2[] = {
+            0, 0, 0, 1, 0, 1, 2, -1, 0, 1, 2, 2, 3, 3, -1, -1
+        };
+
+        /* hh and tc read their own phases before this sample advances them. */
+        if (isrhy)
+        {
+            uint32_t p20 = chip->slotz[20].phase;
+            uint32_t p23 = chip->slotz[23].phase;
+            int b1 = (p23 >> 12) & 1;
+            int b2 = (p23 >> 14) & 1;
+
+            hh_bit1 = (p20 >> 12) & 1;
+            hh_bit2 = (~(p20 >> 16) ^ (p20 >> 11)) & 1;
+            rhy_bit = !(
+                (!(b1 && b2 && hh_bit1) && (b1 || b2 || hh_bit1))
+                || hh_bit2
+                );
+        }
+
+        for (idx = 0; idx < 48; idx++)
+        {
+            const uint8_t* access = regaccess[idx];
+            cqmslot_t* slot = &chip->slotz[idx];
+            int pmulti = chip->regs[access[4]];
+            int fnum_hi = chip->regs[access[3]];
+            int fnum = chip->regs[access[2]] | ((fnum_hi & 3) << 8);
+            int block = (fnum_hi >> 2) & 7;
+            int multi = (isrhy && idx == 21) ? multi_l : pmulti & 15;
+            int mshift = multi_shift_add2[multi];
+            int phase = slot->phase;
+            int fnum_ps = fnum << 8;
+
+            multi_l = pmulti & 15;
+
+            if (block == 0)
+                fnum_ps &= ~256; /* mask fnum0 */
+
+            phase += doshifter(fnum_ps, block + 2 + multi_shift_add1[multi]);
+            if (mshift < 0)
+                phase -= doshifter(fnum_ps, block + 2 - mshift);
+            else if (mshift > 0)
+                phase += doshifter(fnum_ps, block + 2 + mshift);
+
+            /* vibrato */
+            if (pmulti & 0x40)
+            {
+                int fnum_h = (fnum & 0x380) << 1;
+                int shift_l = block + vib_shift_add + multi_shift_add1[multi];
+
+                if (vibneg)
+                    phase -= doshifter(fnum_h, shift_l);
+                else
+                    phase += doshifter(fnum_h, shift_l);
+
+                if (mshift != 0)
+                {
+                    int neg = mshift < 0;
+                    int shift_h = block + vib_shift_add + (neg ? -mshift : mshift);
+
+                    if (neg ^ vibneg)
+                        phase -= doshifter(fnum_h, shift_h);
+                    else
+                        phase += doshifter(fnum_h, shift_h);
+                }
+            }
+
+            slot->phase = phase;
+        }
+
+        noise = cqm_noise_steps(noise, 48);
+
+        /* What the last slot (channel 17, operator 1, never 4-op) leaves. */
+        dooutput = 1;
+        waveshift = 7;
+        wave_prev = 0;
+        wavesample = 0;
+        wavepan = (chip->regs[regaccess[47][1]] >> 4) & 3;
+        is4op2 = 0;
+    }
+    else for (idx = 0; idx < 48; idx++)
+    {
+        int wave = 0, key, kon;
         int pmulti, fnum_lo, fnum_hi, fnum, block, multi;
         int fb_con, phase, modsub, modadd, fb, modshift, fnum_ps;
         int shift_l;
+        int quiet;
 
-        int ch = 0;
-        int op = 0;
-        int is4op = 0;
+        const int ch = slot_info[idx].ch;
+        const int op = slot_info[idx].op;
+        const int is4op = (slot_info[idx].mode_bit >= 0) ? ((mode >> slot_info[idx].mode_bit) & 1) : 0;
 
         static const int multi_shift_add1[] = {
             0, 1, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5, 5
@@ -262,52 +452,18 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
 
         int32_t *modptr;
 
-        int keybit = 0;
-
-        {
-            int idx2 = idx;
-            if (idx2 >= 24)
-            {
-                idx2 -= 24;
-                ch += 9;
-            }
-
-            if (idx2 < 12)
-            {
-                ch += idx2 >> 2;
-                op = idx2 & 3;
-
-                if (ch < 9)
-                    is4op = (chip->mode >> ch) & 1;
-                else
-                    is4op = (chip->mode >> (ch - 6)) & 1;
-            }
-            else
-            {
-                ch += (idx2 >> 1) - 3;
-                op = idx2 & 1;
-
-                if (ch >= 3 && ch < 6)
-                    is4op = (chip->mode >> (ch - 3)) & 1;
-                else if (ch >= 12 && ch < 15)
-                    is4op = (chip->mode >> (ch - 9)) & 1;
-            }
-        }
+        const int keybit = slot_info[idx].key_bit;
 
         if (op == 0)
             modptr = chip->slotz[idx + 1].mod;
         else
             modptr = chip->slotz[idx].mod;
 
-        if (ch < 7)
-            keybit = ch;
-        else if (ch < 9)
-            keybit = ch * 2 + op - 7;
-        else
-            keybit = ch + 2;
+        key = (keyl >> keybit) & 1;
+        kon = key && !(okeyl & (1 << keybit));
 
-        key = (chip->keyl >> keybit) & 1;
-        kon = key && !(chip->okeyl & (1 << keybit));
+        /* A released slot at zero level stays there until key-on and makes no sound. */
+        quiet = (slot->env == 0) && !kon;
 
         if (kon)
         {
@@ -315,8 +471,10 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
             modptr[1] = 0;
         }
         else if (op != 0)
-            modptr[chip->oddeven ^ 1] = chip->wave_prev << 2;
+            modptr[oddeven ^ 1] = wave_prev << 2;
 
+        /* A quiet slot's wave is zero; the rhythm bits below still have to advance. */
+        if (!quiet || isrhy)
         {
             int wf;
             int phase_in;
@@ -329,15 +487,15 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
 
             if (isrhy)
             {
-                int nbit = chip->noise & 1;
+                int nbit = noise & 1;
                 switch (idx)
                 {
                     /* hh */
                     case 20:
-                        phase_in = 0x1000 | (nbit << 13) | (chip->rhy_bit << 15);
+                        phase_in = 0x1000 | (nbit << 13) | (rhy_bit << 15);
 
-                        chip->hh_bit1 = (slot->phase >> 12) & 1;
-                        chip->hh_bit2 = (~(slot->phase >> 16) ^ (slot->phase >> 11)) & 1;
+                        hh_bit1 = (slot->phase >> 12) & 1;
+                        hh_bit2 = (~(slot->phase >> 16) ^ (slot->phase >> 11)) & 1;
                         break;
                     /* sd */
                     case 21:
@@ -349,11 +507,11 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
                         int b1 = (slot->phase >> 12) & 1;
                         int b2 = (slot->phase >> 14) & 1;
 
-                        phase_in = (chip->rhy_bit << 15) | 0x2000;
+                        phase_in = (rhy_bit << 15) | 0x2000;
 
-                        chip->rhy_bit = !(
-                            (!(b1 && b2 && chip->hh_bit1) && (b1 || b2 || chip->hh_bit1))
-                            || chip->hh_bit2
+                        rhy_bit = !(
+                            (!(b1 && b2 && hh_bit1) && (b1 || b2 || hh_bit1))
+                            || hh_bit2
                             );
                         break;
                     }
@@ -475,6 +633,9 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
         fnum = fnum_lo | ((fnum_hi & 3) << 8);
         block = (fnum_hi >> 2) & 7;
 
+        if (quiet)
+            wave = 0;
+        else
         {
             int gain, shift;
             int env = slot->env & 0x1ffff;
@@ -484,15 +645,7 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
 
             /* tremolo */
             if (pmulti & 0x80)
-            {
-                int trem = (chip->trem_cnt >> 1) & 15;
-                if (chip->trem_cnt & 32)
-                    trem ^= 15;
-                if (chip->rhy & 0x80)
-                    env -= trem << 9;
-                else
-                    env -= (trem >> 1) << 8;
-            }
+                env -= trem_sub;
 
             if (ksltl & 0xc0)
             {
@@ -549,8 +702,8 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
 
         phase = slot->phase;
 
-        modsub = modptr[chip->oddeven ^ 1];
-        modadd = modptr[chip->oddeven];
+        modsub = modptr[oddeven ^ 1];
+        modadd = modptr[oddeven];
 
         fb = (fb_con >> 1) & 7;
         if ((op == 0 && fb == 0)
@@ -629,17 +782,11 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
         if (pmulti & 0x40)
         {
             int shift_l;
-            int vibneg;
             int fnum_h = (fnum & 0x380) << 1;
 
-            int shift_add = 0;
-            if ((chip->counter & 0x600) == 0x400)
-                shift_add++;
-            if (chip->rhy & 0x40)
-                shift_add++;
+            int shift_add = vib_shift_add;
 
             shift_l = block + shift_add + multi_shift_add1[multi];
-            vibneg = (chip->counter >> 11) & 1;
 
             if (vibneg)
                 phase -= doshifter(fnum_h, shift_l);
@@ -677,6 +824,7 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
             slot->phase = phase;
         }
 
+        if (!quiet)
         {
             int rate, ratesum, ratemax, ratezero, dostep, inc, of, slsub, slreach, nextstate;
             int ad = chip->regs[access[7]];
@@ -728,14 +876,7 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
             if (ratesum & 32)
                 dostep = 1;
             else
-            {
-                dostep = chip->oddeven && ((chip->counter & 1) == 0 || (ratesum & 28) == 28)
-                    && ((chip->counter & 2) == 0 || (ratesum & 24) == 24)
-                    && ((chip->counter & 4) == 0 || ((ratesum & 16) != 0 && (ratesum & 12) != 0))
-                    && ((chip->counter & 8) == 0 || (ratesum & 16) != 0)
-                    && ((chip->counter & 16) == 0 || (ratesum & 16) != 0 || (ratesum & 12) == 12)
-                    && ((chip->counter & 32) == 0 || (ratesum & 24) != 0);
-            }
+                dostep = (step_mask >> ((ratesum >> 2) & 7)) & 1;
 
             inc = 0;
             if (dostep)
@@ -836,23 +977,23 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
             /* w1338 && (!(is4op&& op == 1) || con); // is4op && op==1 && con ->mute */
             int is4opch = (ch % 9) < 3;
 
-            if (chip->dooutput && !(chip->is4op2 && !con))
+            if (dooutput && !(is4op2 && !con))
             {
-                int sumwave = doshifter(chip->wavesample << 5, chip->waveshift);
+                int sumwave = doshifter(wavesample << 5, waveshift);
 
-                if (chip->wavepan & 1)
+                if (wavepan & 1)
                     accum[0] += sumwave;
-                if (chip->wavepan & 2)
+                if (wavepan & 2)
                     accum[1] += sumwave;
             }
 
-            chip->waveshift = 7;
+            waveshift = 7;
             if (isrhy && ch >= 6 && ch < 9)
-                chip->waveshift++;
-            chip->wave_prev = wave;
-            chip->wavesample = wave >> 3;
-            chip->wavepan = (fb_con >> 4) & 3;
-            chip->is4op2 = is4opch && is4op && op == 1;
+                waveshift++;
+            wave_prev = wave;
+            wavesample = wave >> 3;
+            wavepan = (fb_con >> 4) & 3;
+            is4op2 = is4opch && is4op && op == 1;
 
             doout = 0;
 
@@ -877,15 +1018,26 @@ void CQM_Generate(cqm_t* chip, int32_t* sample)
                 break;
             }
 
-            chip->dooutput = doout;
+            dooutput = doout;
         }
 
         {
             /* FIXME: runs 13 times per slot on real chip */
-            uint32_t bit = ((chip->noise >> 10) ^ (chip->noise >> 17)) & 1;
-            chip->noise = (chip->noise << 1) | bit;
+            uint32_t bit = ((noise >> 10) ^ (noise >> 17)) & 1;
+            noise = (noise << 1) | bit;
         }
     }
+
+    chip->noise = noise;
+    chip->hh_bit1 = hh_bit1;
+    chip->hh_bit2 = hh_bit2;
+    chip->rhy_bit = rhy_bit;
+    chip->dooutput = dooutput;
+    chip->wave_prev = wave_prev;
+    chip->wavesample = wavesample;
+    chip->waveshift = waveshift;
+    chip->wavepan = wavepan;
+    chip->is4op2 = is4op2;
 
     chip->oddeven ^= 1;
     if (chip->oddeven == 0)
@@ -1001,6 +1153,10 @@ void CQM_WriteReg(cqm_t* chip, uint16_t reg, uint8_t data)
             if ((reg & 0xe0) == 0xe0)
                 data &= 0xfb;
         }
+
+        /* Only the low three bits select the waveform; anything above is ignored. */
+        if ((reg & 0xe0) == 0xe0)
+            data &= 0x07;
 
         if ((reg & 0xf0) == 0xb0)
             chip->key[regh * 9 + (reg & 0xf)] = (data >> 5) & 1;
@@ -1168,6 +1324,14 @@ nuked_cqm_timer_2(void *priv)
 }
 
 static void
+nuked_cqm_drv_set_clock(void *priv, const int *clock)
+{
+    nuked_cqm_drv_t *dev = (nuked_cqm_drv_t *) priv;
+
+    dev->clock = clock;
+}
+
+static void
 nuked_cqm_drv_set_do_cycles(void *priv, int8_t do_cycles)
 {
     nuked_cqm_drv_t *dev = (nuked_cqm_drv_t *) priv;
@@ -1178,44 +1342,79 @@ nuked_cqm_drv_set_do_cycles(void *priv, int8_t do_cycles)
         dev->flags &= ~FLAG_CYCLES;
 }
 
+static int
+nuked_cqm_drv_clock(const nuked_cqm_drv_t *dev)
+{
+    if (dev->clock != NULL)
+        return *dev->clock;
+
+    return dev->is_48k ? sound_pos_global : music_pos_global;
+}
+
+/* Renders samples [from, to) of the block. */
+static void
+nuked_cqm_drv_render(void *priv, const int from, const int to)
+{
+    nuked_cqm_drv_t *dev = (nuked_cqm_drv_t *) priv;
+
+    if (dev->is_48k)
+        CQM_GenerateStreamResampled(&dev->cqm, &dev->buffer[from * 2], to - from);
+    else
+        CQM_GenerateStream(&dev->cqm, &dev->buffer[from * 2], to - from);
+
+    for (int c = from; c < to; c++) {
+        dev->buffer[c * 2] /= 2;
+        dev->buffer[(c * 2) + 1] /= 2;
+    }
+}
+
+/* The register address an address port write selects, as
+   nuked_cqm_write_addr() decodes it, with a given NEW bit. */
+static uint16_t
+nuked_cqm_drv_decode(const uint16_t port, const uint8_t val, const uint8_t newm)
+{
+    uint16_t addr = val;
+
+    if ((port & 0x0002) && ((addr == 0x0005) || newm))
+        addr |= 0x0100;
+
+    return addr & 0x01ff;
+}
+
+/* Worker accesses: an address port write (the port), or a data write (the
+   value only, with this bit). */
+#define CQM_APPLY_DATA 0x10000
+
+/* An access to the core, on the worker. */
+static void
+nuked_cqm_drv_apply(void *priv, const uint32_t addr, const uint8_t val)
+{
+    nuked_cqm_drv_t *dev = (nuked_cqm_drv_t *) priv;
+
+    if (addr & CQM_APPLY_DATA)
+        CQM_WriteRegBuffered(&dev->cqm, dev->worker_port, val);
+    else
+        dev->worker_port = nuked_cqm_write_addr(&dev->cqm, (uint16_t) addr, val) & 0x01ff;
+}
+
 static int32_t *
 nuked_cqm_drv_update(void *priv)
 {
     nuked_cqm_drv_t *dev = (nuked_cqm_drv_t *) priv;
 
-    if (dev->pos >= music_pos_global)
-        return dev->buffer;
-
-    CQM_GenerateStream(&dev->cqm,
-                       &dev->buffer[dev->pos * 2],
-             music_pos_global - dev->pos);
-
-    for (; dev->pos < music_pos_global; dev->pos++) {
-        dev->buffer[dev->pos * 2] /= 2;
-        dev->buffer[(dev->pos * 2) + 1] /= 2;
-    }
+    snd_worker_sync(dev->worker, nuked_cqm_drv_clock(dev));
 
     return dev->buffer;
 }
 
-static int32_t *
-nuked_cqm_drv_update_48k(void *priv)
+/* Lets the worker render up to now while the guest doesn't touch the chip. */
+static void
+nuked_cqm_drv_advance(void *priv)
 {
     nuked_cqm_drv_t *dev = (nuked_cqm_drv_t *) priv;
 
-    if (dev->pos >= sound_pos_global)
-        return dev->buffer;
-
-    CQM_GenerateStreamResampled(&dev->cqm,
-                                &dev->buffer[dev->pos * 2],
-                      sound_pos_global - dev->pos);
-
-    for (; dev->pos < sound_pos_global; dev->pos++) {
-        dev->buffer[dev->pos * 2] /= 2;
-        dev->buffer[(dev->pos * 2) + 1] /= 2;
-    }
-
-    return dev->buffer;
+    snd_worker_advance(dev->worker, nuked_cqm_drv_clock(dev));
+    timer_on_auto(&dev->advance_timer, CQM_ADVANCE_US);
 }
 
 static uint8_t
@@ -1225,8 +1424,6 @@ nuked_cqm_drv_read(uint16_t port, void *priv)
 
     if (dev->flags & FLAG_CYCLES)
         cycles -= ((int) (isa_timing * 8));
-
-    dev->update(dev);
 
     uint8_t ret = 0xff;
 
@@ -1246,10 +1443,10 @@ nuked_cqm_drv_write(uint16_t port, uint8_t val, void *priv)
 {
     nuked_cqm_drv_t *dev = (nuked_cqm_drv_t *) priv;
 
-    dev->update(dev);
-
     if ((port & 0x0001) == 0x0001) {
-        CQM_WriteRegBuffered(&dev->cqm, dev->port, val);
+        snd_worker_write(dev->worker, nuked_cqm_drv_clock(dev), CQM_APPLY_DATA, val);
+        if (dev->port == 0x105)
+            dev->newm = val & 0x01;
 
         switch (dev->port) {
             case 0x002: // Timer 1
@@ -1277,8 +1474,12 @@ nuked_cqm_drv_write(uint16_t port, uint8_t val, void *priv)
             default:
                 break;
         }
-    } else
-        dev->port = nuked_cqm_write_addr(&dev->cqm, port, val) & 0x01ff;
+    } else {
+        /* The emulation thread's decoding is for the timers; the worker
+           decodes for the core, with the core's NEW bit at that sample. */
+        dev->port = nuked_cqm_drv_decode(port, val, dev->newm);
+        snd_worker_write(dev->worker, nuked_cqm_drv_clock(dev), port, val);
+    }
 }
 
 static void
@@ -1286,7 +1487,7 @@ nuked_cqm_drv_reset_buffer(void *priv)
 {
     nuked_cqm_drv_t *dev = (nuked_cqm_drv_t *) priv;
 
-    dev->pos = 0;
+    snd_worker_reset(dev->worker);
 }
 
 static void
@@ -1294,6 +1495,7 @@ nuked_cqm_drv_close(void *priv)
 {
     nuked_cqm_drv_t *dev = (nuked_cqm_drv_t *) priv;
 
+    snd_worker_close(dev->worker);
     free(dev);
 }
 
@@ -1307,16 +1509,17 @@ nuked_cqm_drv_init(const device_t *info)
     dev->is_cs       = !!(info->local & FM_CRYSTAL);
 
     // Initialize the NukedCQM object.
-    if (dev->is_48k) {
-        dev->update      = nuked_cqm_drv_update_48k;
+    if (dev->is_48k)
         CQM_Reset(&dev->cqm, FREQ_48000, FREQ_49716);
-    } else {
-        dev->update      = nuked_cqm_drv_update;
+    else
         CQM_Reset(&dev->cqm, FREQ_49716, FREQ_49716);
-    }
 
     timer_add(&dev->timers[0], nuked_cqm_timer_1, dev, 0);
     timer_add(&dev->timers[1], nuked_cqm_timer_2, dev, 0);
+
+    dev->worker = snd_worker_create(dev, nuked_cqm_drv_render, nuked_cqm_drv_apply);
+    timer_add(&dev->advance_timer, nuked_cqm_drv_advance, dev, 0);
+    timer_on_auto(&dev->advance_timer, CQM_ADVANCE_US);
 
     return dev;
 }
@@ -1341,6 +1544,7 @@ const fm_drv_t nuked_cqm_drv = {
     .update        = &nuked_cqm_drv_update,
     .reset_buffer  = &nuked_cqm_drv_reset_buffer,
     .set_do_cycles = &nuked_cqm_drv_set_do_cycles,
+    .set_clock     = &nuked_cqm_drv_set_clock,
     .priv          = NULL,
     .generate      = NULL,
 };
@@ -1348,9 +1552,10 @@ const fm_drv_t nuked_cqm_drv = {
 const fm_drv_t nuked_cqm_drv_48k = {
     .read          = &nuked_cqm_drv_read,
     .write         = &nuked_cqm_drv_write,
-    .update        = &nuked_cqm_drv_update_48k,
+    .update        = &nuked_cqm_drv_update,
     .reset_buffer  = &nuked_cqm_drv_reset_buffer,
     .set_do_cycles = &nuked_cqm_drv_set_do_cycles,
+    .set_clock     = &nuked_cqm_drv_set_clock,
     .priv          = NULL,
     .generate      = NULL,
 };

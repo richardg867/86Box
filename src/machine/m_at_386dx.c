@@ -47,21 +47,23 @@
 #include <86box/scsi_ncr53c8xx.h>
 #include <86box/hwm.h>
 #include <86box/machine.h>
+#include <86box/weitek.h>
 #include <86box/plat_unused.h>
 #include <86box/sound.h>
 
 /* ISA */
+/* Bit 3 clear means a Weitek coprocessor is installed, bit 2 clear an 80387. */
 uint8_t
 machine_compaq_p1_handler(void)
 {
-    return machine_generic_p1_handler() | (hasfpu ? 0x00 : 0x04);
+    return machine_generic_p1_handler() | (weitek_fitted() ? 0x00 : 0x08) | (hasfpu ? 0x00 : 0x04);
 }
 
 static const device_config_t deskpro386_config[] = {
     // clang-format off
     {
         .name           = "bios",
-        .description    = "BIOS Revision",
+        .description    = "BIOS Version",
         .type           = CONFIG_BIOS,
         .default_string = "deskpro386",
         .default_int    = 0,
@@ -70,7 +72,7 @@ static const device_config_t deskpro386_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "September 4, 1986",
+                .name          = "Compaq BIOS - Revision 09/04/86",
                 .internal_name = "deskpro386_09_1986",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
@@ -79,7 +81,7 @@ static const device_config_t deskpro386_config[] = {
                 .files         = { "roms/machines/deskpro386/1986-09-04-HI.json.bin", "" }
             },
             {
-                .name          = "May 10, 1988",
+                .name          = "Compaq BIOS - Revision 05/10/88",
                 .internal_name = "deskpro386",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
@@ -141,14 +143,15 @@ machine_at_portableiii386_init(const machine_t *model)
 {
     int ret;
 
-    ret = bios_load_linearr("roms/machines/portableiii/P.2 Combined.bin",
-                            0x000f0000, 131072, 0);
+    ret = bios_load_interleavedr("roms/machines/portableiii/copq_porti_386_typ1_even_210mb_6abc.bin",
+                                 "roms/machines/portableiii/copq_porti_386_typ1_odd_210mb_aa94.bin",
+                                 0x000f0000, 131072, 0);
 
     if (bios_only || !ret)
         return ret;
 
     if (fdc_current[0] == FDC_INTERNAL)
-        device_add(&fdc_at_device);
+        device_add(&fdc_at_compaq_device);
 
     video_reset(gfxcard[0]);
 

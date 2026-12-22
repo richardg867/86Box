@@ -22,13 +22,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
-
-#include "i8080.h"
-
 #define HAVE_STDARG_H
 #include <86box/86box.h>
+#include <86box/device.h>
 #include "cpu.h"
 #include "x86.h"
+#include "i8080.h"
+#include <86box/i8018x.h>
 #include <86box/machine.h>
 #include <86box/io.h>
 #include <86box/mem.h>
@@ -38,16 +38,25 @@
 #include <86box/ppi.h>
 #include <86box/timer.h>
 #include <86box/gdbstub.h>
+#include <86box/debugger.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
+#include "x86_interrupt.h"
 #include "vx0_biu.h"
-#include "808x_marty_86box.h"
+#include "xtce_86box.h"
 
 /* Is the CPU 8088 or 8086. */
 int is8086 = 0;
 
 uint8_t  use_custom_nmi_vector = 0;
 uint32_t custom_nmi_vector     = 0x00000000;
+
+/* The 80186's integrated controller halts DMA when it takes an NMI and lets it
+   run again when an IRET executes (270788-001 section 9.5.2.10). This core is
+   where both events happen; the peripheral control block reads them when it
+   next looks at its status register or moves a byte. */
+uint32_t cpu_dhlt_events     = 0;
+uint8_t  cpu_dhlt_last_event = 0;
 
 /* The prefetch queue (4 bytes for 8088, 6 bytes for 8086). */
 static uint8_t pfq[6];
@@ -98,6 +107,9 @@ static bool cpu_md_write_disable = 1;
 #define SEG_CHECK_READ(seg)
 #define SEG_CHECK_WRITE(seg)
 #define CHECK_READ(a, b, c)
+#define CHECK_READ_EA(n)
+#define PROBE_READ_EA(n)
+#define CHECK_WRITE_EA(n)
 #define CHECK_WRITE(a, b, c)
 #define UN_USED(x) (void) (x)
 #define fetch_ea_16(val)
@@ -114,7 +126,6 @@ static bool cpu_md_write_disable = 1;
         wait_cycs(val, 0);       \
     }
 
-#if 0
 #    define CLOCK_CYCLES_FPU(val) \
         {                         \
             wait_cycs(val, 0);    \
@@ -133,19 +144,6 @@ static bool cpu_md_write_disable = 1;
         }
 
 #    define CONCURRENCY_CYCLES(c) fpu_cycles = (c)
-#else
-#    define CLOCK_CYCLES(val)  \
-        {                      \
-            wait_cycs(val, 0); \
-        }
-
-#    define CLOCK_CYCLES_FPU(val) \
-        {                         \
-            wait_cycs(val, 0);    \
-        }
-
-#    define CONCURRENCY_CYCLES(c)
-#endif
 
 typedef int (*OpFn)(uint32_t fetchdat);
 
@@ -273,8 +271,8 @@ i808x_wait(int c, int bus)
 void
 sub_cycles(int c)
 {
-    if (m808x_86box_active()) {
-        m808x_86box_external_sub_cycles(c);
+    if (xtce_active()) {
+        xtce_sub_cycles(c);
         return;
     }
 
@@ -730,11 +728,6 @@ reset_808x(int hard)
                               pfq_get_pos, pfq_get_ip, pfq_get_prefetching,
                               pfq_get_size, i808x_wait);
 
-    if (m808x_86box_should_use()) {
-        m808x_86box_reset(hard);
-        return;
-    }
-
     is_new_biu = 0;
     biu_cycles = 0;
     in_rep     = 0;
@@ -791,12 +784,78 @@ set_ip(uint16_t new_ip)
     }
 }
 
+/* The IP of the next instruction. Between instructions the new BIU already
+   holds that instruction's opcode (finalize()), and IP has moved past it. */
+uint16_t
+ip_808x(void)
+{
+    if (xtce_active())
+        return xtce_ip();
+
+    return (cpu_state.pc - (is_new_biu && biu_queue_preload)) & 0xffff;
+}
+
+/* Refill the prefetch queue from CS:IP, as a jump does, after something
+   outside the instruction stream (a debugger) changed either of them or
+   the memory there. */
+void
+flush_prefetch_808x(void)
+{
+    if (xtce_active()) {
+        xtce_flush_prefetch();
+        return;
+    }
+
+    if (is_new_biu) {
+        cpu_state.pc = ip_808x();
+        biu_suspend_fetch();
+        biu_queue_flush();
+    } else {
+        pfq_clear();
+        set_ip(cpu_state.pc);
+    }
+}
+
+/* The bytes the prefetch queue holds for the next instruction, oldest
+   first, without changing anything. The processor runs these rather than
+   what is in memory now. */
+int
+queue_peek_808x(uint8_t *buf, int max)
+{
+    int n = 0;
+
+    if (xtce_active())
+        return xtce_queue_peek(buf, max);
+
+    if (is_new_biu)
+        return biu_pfq_peek(buf, max);
+
+    for (int i = 0; (i < pfq_pos) && (n < max); i++)
+        buf[n++] = pfq[i];
+
+    return n;
+}
+
+/* Move to new_ip from outside the instruction stream (a debugger). */
+void
+set_ip_808x(uint16_t new_ip)
+{
+    if (xtce_active()) {
+        xtce_set_ip(new_ip);
+        return;
+    }
+
+    biu_queue_preload = 0;
+    cpu_state.pc      = new_ip;
+    flush_prefetch_808x();
+}
+
 /* Memory refresh read - called by reads and writes on DMA channel 0. */
 void
 refreshread(void)
 {
-    if (m808x_86box_active()) {
-        m808x_86box_refresh();
+    if (xtce_active()) {
+        xtce_refresh();
         return;
     }
 
@@ -1001,6 +1060,108 @@ seteaq(uint64_t val)
 #include "x87_ops.h"
 #undef tempc
 #undef FPU_8087
+
+/* For the debugger: whether the 8087 tables hold nothing for ESC op (D8-DF)
+   with ModR/M byte modrm. vx0.c dispatches through
+   its own copy of the same tables. */
+int
+fpu_8087_op_illegal(uint8_t op, uint8_t modrm)
+{
+    static const OpFn *const tables[2][8] = {
+        { ops_fpu_8087_d8, ops_fpu_8087_d9, ops_fpu_8087_da, ops_fpu_8087_db,
+          ops_fpu_8087_dc, ops_fpu_8087_dd, ops_fpu_8087_de, ops_fpu_8087_df },
+        { ops_sf_fpu_8087_d8, ops_sf_fpu_8087_d9, ops_sf_fpu_8087_da, ops_sf_fpu_8087_db,
+          ops_sf_fpu_8087_dc, ops_sf_fpu_8087_dd, ops_sf_fpu_8087_de, ops_sf_fpu_8087_df }
+    };
+    const OpFn *t;
+
+    if ((op < 0xd8) || (op > 0xdf))
+        return 0;
+
+    t = tables[!!fpu_softfloat][op - 0xd8];
+    /* Indexed as the cores do: D8 and DC by reg and mod only. */
+    if ((op == 0xd8) || (op == 0xdc))
+        return t[(modrm >> 3) & 0x1f] == FPU_ILLEGAL_a16;
+    return t[modrm] == FPU_ILLEGAL_a16;
+}
+
+/* The 8087's INT output: an unmasked exception is pending and the interrupt
+   enable mask is clear. */
+static int
+fpu_8087_int(void)
+{
+    return fpu_softfloat && (fpu_state.swd & FPU_SW_Summary) && !(fpu_state.cwd & FPU_SW_Summary);
+}
+
+/* Runs an 8087 ESC instruction for the XTCE cores, which have done the bus cycles. seg_base is the segment base of the operand. */
+void
+fpu_8087_exec(uint8_t op, uint8_t modrm, uint16_t ea, uint32_t seg_base)
+{
+    const uint8_t  saved_opcode  = opcode;
+    const uint32_t saved_rmdat   = rmdat;
+    const uint32_t saved_easeg   = easeg;
+    const int32_t  saved_rm_data = cpu_state.rm_data.rm_mod_reg_data;
+    const uint16_t saved_pc      = cpu_state.pc;
+    const int      saved_int     = hasfpu && fpu_8087_int();
+
+    opcode           = op;
+    rmdat            = modrm;
+    cpu_mod          = (modrm >> 6) & 3;
+    cpu_reg          = (modrm >> 3) & 7;
+    cpu_rm           = modrm & 7;
+    cpu_state.eaaddr = ea;
+    easeg            = seg_base;
+
+    x87_op = ((op & 0x07) << 8) | (modrm & 0xff);
+
+    if (!hasfpu) {
+        if (cpu_mod != 3)
+            (void) readmemw(easeg, ea);
+    } else if (fpu_softfloat) {
+        switch (op) {
+            case 0xd8: ops_sf_fpu_8087_d8[(modrm >> 3) & 0x1f](modrm); break;
+            case 0xd9: ops_sf_fpu_8087_d9[modrm](modrm); break;
+            case 0xda: ops_sf_fpu_8087_da[modrm](modrm); break;
+            case 0xdb: ops_sf_fpu_8087_db[modrm](modrm); break;
+            case 0xdc: ops_sf_fpu_8087_dc[(modrm >> 3) & 0x1f](modrm); break;
+            case 0xdd: ops_sf_fpu_8087_dd[modrm](modrm); break;
+            case 0xde: ops_sf_fpu_8087_de[modrm](modrm); break;
+            case 0xdf: ops_sf_fpu_8087_df[modrm](modrm); break;
+            default: break;
+        }
+    } else {
+        switch (op) {
+            case 0xd8: ops_fpu_8087_d8[(modrm >> 3) & 0x1f](modrm); break;
+            case 0xd9: ops_fpu_8087_d9[modrm](modrm); break;
+            case 0xda: ops_fpu_8087_da[modrm](modrm); break;
+            case 0xdb: ops_fpu_8087_db[modrm](modrm); break;
+            case 0xdc: ops_fpu_8087_dc[(modrm >> 3) & 0x1f](modrm); break;
+            case 0xdd: ops_fpu_8087_dd[modrm](modrm); break;
+            case 0xde: ops_fpu_8087_de[modrm](modrm); break;
+            case 0xdf: ops_fpu_8087_df[modrm](modrm); break;
+            default: break;
+        }
+    }
+
+    /* INT rises with the exception; it does not wait for the next numeric
+       instruction. */
+    if (hasfpu && !saved_int && fpu_8087_int())
+        fpu_int_set(1);
+
+    cpu_state.fpu_op = x87_op;
+    cpu_state.fpu_CS = cpu_state.temp_CS;
+    cpu_state.fpu_cs = cpu_state.temp_cs;
+    cpu_state.fpu_pc = cpu_state.temp_pc;
+    cpu_state.fpu_DS = seg_base >> 4;
+    cpu_state.fpu_ds = seg_base;
+    cpu_state.fpu_ea = cpu_state.eaaddr;
+
+    cpu_state.pc                      = saved_pc;
+    cpu_state.rm_data.rm_mod_reg_data = saved_rm_data;
+    easeg                             = saved_easeg;
+    rmdat                             = saved_rmdat;
+    opcode                            = saved_opcode;
+}
 
 /* Pushes a word to the stack. */
 static void
@@ -1240,8 +1401,11 @@ irq_pending(int nec_hlt)
     int     i_flag = (cpu_state.flags & I_FLAG) || nec_hlt;
 
     /* Isolate Convertible IRET compatibility; this is not a proven CMOS-only
-     * instruction difference. Other CPU models retain the upstream predicates. */
-    temp = (nmi && nmi_enable && nmi_mask) || ((cpu_state.flags & T_FLAG) && !noint) || (i_flag && pic.int_pending && (is80c88 ? !(noint & 1) : !noint));
+     * instruction difference. Other CPU models retain the upstream predicates.
+     * And 8018x's on-chip controller asks for service through the same maskable
+     * path the 8259 does. */
+    temp = (nmi && nmi_enable && nmi_mask) || ((cpu_state.flags & T_FLAG) && !noint) ||
+           (i_flag && (x86_external_interrupt_pending() || (i8018x_pcb_current != NULL && i8018x_pcb_icu_pending())) && (is80c88 ? !(noint & 1) : !noint));
 
     return temp;
 }
@@ -1266,19 +1430,34 @@ check_interrupts(int nec_hlt)
 #ifndef OLD_NMI_BEHAVIOR
             nmi = 0;
 #endif
+            /* An 80186 stops DMA from here until the handler's IRET. */
+            cpu_dhlt_events++;
+            cpu_dhlt_last_event = 1;
             return;
         }
-        if (i_flag && pic.int_pending && (is80c88 ? !(noint & 1) : !noint)) {
+        if (i_flag && (x86_external_interrupt_pending() || (i8018x_pcb_current != NULL && i8018x_pcb_icu_pending())) && (is80c88 ? !(noint & 1) : !noint)) {
+            int icu = (i8018x_pcb_current != NULL) && i8018x_pcb_icu_pending();
+
             repeating = 0;
             completed = 1;
             ovr_seg   = NULL;
             wait_cycs(3, 0);
-            /* ACK to PIC */
-            temp = pic_irq_ack();
+            /* The on-chip controller vectors internally, so it hands over the
+               type itself and the 8259 runs no acknowledge cycle for it. */
+            if (icu) {
+                /* A pulse that ended before the acknowledge leaves nothing to
+                   hand over, and type 0 is not a source. */
+                if (!i8018x_pcb_icu_take(&temp))
+                    return;
+            } else if (!cascade)
+                temp = pic_irq_ack_instance(pic.int_pending ? &pic : &pic2);
+            else /* ACK to PIC */
+                temp = pic_irq_ack();
             wait_cycs(4, 1);
             wait_cycs(1, 0);
             /* ACK to PIC */
-            temp = pic_irq_ack();
+            if (!icu && cascade)
+                temp = pic_irq_ack();
             wait_cycs(4, 1);
             wait_cycs(1, 0);
             in_lock    = 0;
@@ -2631,7 +2810,7 @@ execx86_instruction(void)
 #else
                 wait_cycs(7, 0);
                 if (fpu_softfloat && (fpu_state.swd & FPU_SW_Summary) && !(fpu_state.cwd & FPU_SW_Summary))
-                    nmi = 1;
+                    fpu_int_set(1);
                 check_interrupts(0);
 #endif
                 break;
@@ -2866,6 +3045,14 @@ execx86_instruction(void)
                 break;
 
             case 0xcc:             /* INT 3 */
+#ifdef USE_GDBSTUB
+                /* A debugger breakpoint: stop on it, and fetch from it
+                   again once the original byte is back. */
+                if (gdbstub_int3()) {
+                    flush_prefetch_808x();
+                    break;
+                }
+#endif
                 interrupt(3);
                 break;
             case 0xcd:             /* INT */
@@ -2900,6 +3087,9 @@ execx86_instruction(void)
                  * legacy models keep their upstream interpretation of noint. */
                 noint      = 2;
                 nmi_enable = 1;
+                /* ... and an 80186 lets DMA run again from here. */
+                cpu_dhlt_events++;
+                cpu_dhlt_last_event = 2;
                 break;
 
             case 0xd0 ... 0xd3:    /* rot rm */
@@ -3410,11 +3600,6 @@ execx86_instruction(void)
 void
 execx86(int cycs)
 {
-    if (m808x_86box_should_use()) {
-        execx86_new(cycs);
-        return;
-    }
-
     cycles += cycs;
 
     while (cycles > 0) {
@@ -3468,5 +3653,7 @@ execx86(int cycs)
         if (gdbstub_instruction())
             return;
 #endif
+        if (DEBUGGER_INSTRUCTION_PASS(completed))
+            return;
     }
 }

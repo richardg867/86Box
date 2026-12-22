@@ -38,11 +38,23 @@
 #include <86box/vid_ps55da2.h>
 #include <86box/vid_svga.h>
 #include <86box/vid_svga_render.h>
+#include <86box/vid_vga.h>
 #include "cpu.h"
 
-#define DA2_FONTROM_PATH_JPAN    "roms/video/da2/94X1320.BIN"
-#define DA2_FONTROM_PATH_HANT    "roms/video/da2/23F2698.BIN"
-#define DA2_FONTROM_SIZE         (1536 * 1024)
+/* Display Adapter II New (DA-2): the Japanese card carries its own font in the ROS, while the
+   Traditional Chinese one is taken from the DA-3 font card. Both fills the same font space. */
+#define DA2_FONTROM_PATH_JPAN_A2 "roms/video/da2/94X1320.BIN"
+#define DA2_FONTROM_PATH_HANT_A2 "roms/video/da2/23F2698.BIN"
+#define DA2_FONTROM_SIZE_A2      (1536 * 1024)
+
+/* Display Adapter B-II (BVEC, New revision): fonts sit on U12 (first half) and U11
+   (second half) - Japanese U12 = 79F5421, Chinese U12 + U11 = 95F4223 + 95F4224. */
+#define DA2_FONTROM_PATH_JPAN_B2 "roms/video/db2/79F5421.BIN"
+#define DA2_FONTROM_PATH_U12T_B2 "roms/video/db2/95F4223_U12.BIN"
+#define DA2_FONTROM_PATH_U11T_B2 "roms/video/db2/95F4224_U11.BIN"
+#define DA2_FONTROM_SIZE_FULL_B2 (2048 * 1024)
+#define DA2_FONTROM_SIZE_ROM_B2  (1024 * 1024)
+
 #define DA2_FONTROM_BASESBCS     0x98000
 #define DA2_GAIJIRAM_SBCS        0x34000
 #define DA2_GAIJIRAM_SBEX        0x3c000
@@ -306,6 +318,8 @@ da2_log(const char *fmt, ...)
 #endif
 
 typedef struct da2_t {
+    struct monitor_t *monitor;
+    video_timing_t    timing;
     mem_mapping_t cmapping;
 
     uint8_t  ioctl[16];
@@ -391,6 +405,7 @@ typedef struct da2_t {
         uint8_t       ram[DA2_SIZE_GAIJIRAM];
         uint8_t      *font;
         int           charset;
+        int           font_size;
     } mmio;
 
     struct {
@@ -441,12 +456,14 @@ typedef struct da2_t {
     uint32_t mmrdbg_vidaddr;
 #endif
 
-    uint8_t    pos_regs[8];
-    svga_t    *mb_vga;
+    int        b2;
+    vga_t      *vga;
+    svga_t     *mb_vga;
     uint8_t    monitorid;
     pc_timer_t timer_vidupd;
 
-    int old_pos2;
+    uint8_t pos_regs[8];
+    int     old_pos2;
 } da2_t;
 
 static video_timings_t timing_da2_mca = 
@@ -1649,9 +1666,8 @@ da2_in(uint16_t addr, void *priv)
     uint16_t temp = 0xff;
 
     switch (addr) {
-        case 0x3c3:
-            temp = 0;
-            break;
+        /* 0x03c3 is left undecoded: the machine layer owns it and forwards it to the
+           VGA core (see da2_get_vga()). Returning 0 here would mask the machine layer. */
         case 0x3c6:
             temp = da2->dac_mask;
             break;
@@ -2045,7 +2061,7 @@ getfont_ps55dbcs(int32_t code, int32_t line, void *priv)
     int32_t  fline = line - 2; /* Start line of drawing character (line >= 1 AND line < 24 + 1 ) */
     if (code >= 0x8000 && code <= 0x8183)
         code -= 0x6000; /* shift for IBM extended characters (I don't know how the real card works.) */
-    if (code < DA2_FONTROM_SIZE / 72 && fline >= 0 && fline < 24) {
+    if (code < da2->mmio.font_size / 72 && fline >= 0 && fline < 24) {
         font = da2->mmio.font[code * 72 + fline * 3];             /* 0000 0000 0000 0000 0000 0000 1111 1111 */
         font <<= 8;                                               /* 0000 0000 0000 0000 1111 1111 0000 0000 */
         font |= da2->mmio.font[code * 72 + fline * 3 + 1] & 0xf0; /* 0000 0000 0000 0000 1111 1111 2222 0000 */
@@ -2067,7 +2083,7 @@ getfont_ps55dbcs(int32_t code, int32_t line, void *priv)
         font |= da2->mmio.ram[code + line * 4 + 2];
         font <<= 8;
         font |= da2->mmio.ram[code + line * 4 + 3];
-    } else if (code > DA2_FONTROM_SIZE)
+    } else if (code > da2->mmio.font_size)
         font = 0xffffffff;
     else
         font = 0;
@@ -2108,7 +2124,7 @@ da2_render_blank(da2_t *da2)
 
     for (x = 0; x < da2->hdisp; x++) {
         for (xx = 0; xx < cwidth; xx++)
-            ((uint32_t *) buffer32->line[da2->displine])[(x * cwidth) + xx + 32] = 0;
+            ((uint32_t *) da2->monitor->target_buffer->line[da2->displine])[(x * cwidth) + xx + 32] = 0;
     }
 }
 /* Display Adapter Mode 8, E Drawing */
@@ -2121,7 +2137,7 @@ da2_render_text(da2_t *da2)
 
     if (da2->fullchange) {
         int       offset = (8 - da2->scrollcache) + 24;
-        uint32_t *p      = &((uint32_t *) buffer32->line[da2->displine])[offset];
+        uint32_t *p      = &((uint32_t *) da2->monitor->target_buffer->line[da2->displine])[offset];
         int       x;
         int       drawcursor;
         uint8_t   chr, attr;
@@ -2258,7 +2274,7 @@ da2_render_textm3(da2_t *da2)
 
     if (da2->fullchange) {
         int       offset = (8 - da2->scrollcache) + 24;
-        uint32_t *p      = &((uint32_t *) buffer32->line[da2->displine])[offset];
+        uint32_t *p      = &((uint32_t *) da2->monitor->target_buffer->line[da2->displine])[offset];
         int       x;
         int       drawcursor;
         uint8_t   chr, attr, extattr;
@@ -2355,7 +2371,7 @@ da2_render_color_4bpp(da2_t *da2)
     if (da2->changedvram[changed_offset] || da2->changedvram[changed_offset + 1] || da2->fullchange) {
         int       x;
         int       offset = (8 - da2->scrollcache) + 24;
-        uint32_t *p      = &((uint32_t *) buffer32->line[da2->displine])[offset];
+        uint32_t *p      = &((uint32_t *) da2->monitor->target_buffer->line[da2->displine])[offset];
 
         if (da2->firstline_draw == 2000)
             da2->firstline_draw = da2->displine;
@@ -2403,7 +2419,7 @@ da2_render_color_8bpp(da2_t *da2)
     if (da2->changedvram[changed_offset] || da2->changedvram[changed_offset + 1] || da2->fullchange) {
         int       x;
         int       offset = (8 - da2->scrollcache) + 24;
-        uint32_t *p      = &((uint32_t *) buffer32->line[da2->displine])[offset];
+        uint32_t *p      = &((uint32_t *) da2->monitor->target_buffer->line[da2->displine])[offset];
 
         if (da2->firstline_draw == 2000)
             da2->firstline_draw = da2->displine;
@@ -2758,7 +2774,7 @@ da2_mmio_read(uint32_t addr, void *priv)
                         addr -= 0x40000; /* The bank 12 (180000h-19ffffh) is beyond the available ROM address range,
                                               but the Chinese font sub card actually has this alias, and is used by DOS T5.0. */
                 }
-                if (addr >= DA2_FONTROM_SIZE)
+                if (addr >= da2->mmio.font_size)
                     return DA2_INVALIDACCESS8;
                 // da2_log("PS55_MemHnd: Read from mem %x, bank %x, chr %x (%x), val %x\n", da2->fctl[LF_MMIO_MODE], da2->fctl[LF_MMIO_ADDR], addr / 72, addr, da2->mmio.font[addr]);
                 return da2->mmio.font[addr];
@@ -2774,7 +2790,7 @@ da2_mmio_read(uint32_t addr, void *priv)
                 break;
         }
     } else if (!(da2->ioctl[LS_MODE] & 1)) { /* 16 or 256 color mode */
-        cycles -= video_timing_read_b;
+        cycles -= video_timing_get(&da2->timing)->read_b;
         for (uint8_t i = 0; i < 8; i++)
             da2->gdcla[i] = da2->vram[(addr << 3) | i]; /* read in byte */
         if (da2->gdcreg[LG_MODE] & 0x08) { /* compare data across planes if the read mode bit (3EB 05, bit 3) is 1 */
@@ -2794,7 +2810,7 @@ da2_mmio_read(uint32_t addr, void *priv)
             return da2->gdcla[(da2->gdcreg[LG_READ_MAP_SELECT] & 7)];
         }
     } else { /* text mode 3 */
-        cycles -= video_timing_read_b;
+        cycles -= video_timing_get(&da2->timing)->read_b;
         return da2->vram[addr];
     }
 }
@@ -2808,7 +2824,7 @@ da2_mmio_readw(uint32_t addr, void *priv)
     if (da2->ioctl[LS_MMIO] & 0x10) {
         return (uint16_t) da2_mmio_read(addr, da2) | (uint16_t) (da2_mmio_read(addr + 1, da2) << 8);
     } else if (!(da2->ioctl[LS_MODE] & 1)) {/* 16 color or 256 color mode */
-        cycles -= video_timing_read_w;
+        cycles -= video_timing_get(&da2->timing)->read_w;
         addr &= DA2_MASK_MMIO;
         for (uint8_t i = 0; i < 8; i++)
             da2->gdcla[i] = (uint16_t) (da2->vram[(addr << 3) | i]) | ((uint16_t) (da2->vram[((addr << 3) + 8) | i]) << 8); /* read vram into latch */
@@ -2923,7 +2939,7 @@ da2_mmio_write(uint32_t addr, uint8_t val, void *priv)
         da2->mmdbg_vidaddr = addr;
         //}
 #endif
-        cycles -= video_timing_write_b;
+        cycles -= video_timing_get(&da2->timing)->write_b;
         da2->changedvram[addr >> 9] = 3;/* 0x1FFFF -> 0x1F */
         addr <<= 3;
 
@@ -2984,7 +3000,7 @@ da2_mmio_write(uint32_t addr, uint8_t val, void *priv)
                 break;
         }
     } else { /*  mode 3h text */
-        cycles -= video_timing_write_b;
+        cycles -= video_timing_get(&da2->timing)->write_b;
         da2_vram_w(addr, val, da2);
         da2->fullchange = 3;
     }
@@ -3019,7 +3035,7 @@ da2_mmio_gc_writeW(uint32_t addr, uint16_t val, da2_t *da2)
     }
     da2->mmdbg_vidaddr = addr;
 #endif
-    cycles -= video_timing_write_w;
+    cycles -= video_timing_get(&da2->timing)->write_w;
 
     // da2_log("da2_gcW m%d a%x d%x\n", da2->writemode, addr, val);
     // da2_log("da2_gcW %05X %02X %04X:%04X esdi %04X:%04X dssi %04X:%04X\n", addr, val, cs >> 4, cpu_state.pc, ES, DI, DS, SI);
@@ -3129,7 +3145,7 @@ da2_code_writeb(uint32_t addr, uint8_t val, void *priv)
 {
     da2_t *da2 = (da2_t *) priv;
     // da2_log("DA2_code_writeb: Write to %x, val %x\n", addr, val);
-    cycles -= video_timing_write_b;
+    cycles -= video_timing_get(&da2->timing)->write_b;
     da2_code_write(addr, val, da2);
 }
 static void
@@ -3137,7 +3153,7 @@ da2_code_writew(uint32_t addr, uint16_t val, void *priv)
 {
     // da2_log("DA2_code_writ   ew: Write to %x, val %x\n", addr, val);
     da2_t *da2 = (da2_t *) priv;
-    cycles -= video_timing_write_w;
+    cycles -= video_timing_get(&da2->timing)->write_w;
     da2_code_write(addr, val & 0xff, da2);
     da2_code_write(addr + 1, val >> 8, da2);
 }
@@ -3155,34 +3171,36 @@ static uint8_t
 da2_code_readb(uint32_t addr, void *priv)
 {
     da2_t *da2 = (da2_t *) priv;
-    cycles -= video_timing_read_b;
+    cycles -= video_timing_get(&da2->timing)->read_b;
     return da2_code_read(addr, da2);
 }
 static uint16_t
 da2_code_readw(uint32_t addr, void *priv)
 {
     da2_t *da2 = (da2_t *) priv;
-    cycles -= video_timing_read_w;
+    cycles -= video_timing_get(&da2->timing)->read_w;
     return da2_code_read(addr, da2) | (da2_code_read(addr + 1, da2) << 8);
 }
 
 static void
 da2_doblit(int wx, int wy, da2_t *da2)
 {
-    if (wx != xsize || wy != ysize) {
-        xsize = wx;
-        ysize = wy;
-        set_screen_size(xsize, ysize);
+    /* The OSD can reset the screen size behind the driver's back; honour
+       its resize request even when the mode itself has not changed. */
+    if ((wx != da2->monitor->mon_xsize) || (wy != da2->monitor->mon_ysize) || video_force_resize_get_monitor(da2->monitor)) {
+        da2->monitor->mon_xsize = wx;
+        da2->monitor->mon_ysize = wy;
+        set_screen_size_monitor(da2->monitor->mon_xsize, da2->monitor->mon_ysize, da2->monitor);
 
-        if (video_force_resize_get())
-            video_force_resize_set(0);
+        if (video_force_resize_get_monitor(da2->monitor))
+            video_force_resize_set_monitor(0, da2->monitor);
     }
-    video_blit_memtoscreen(32, 0, xsize, ysize);
+    video_blit_memtoscreen_monitor(32, 0, da2->monitor->mon_xsize, da2->monitor->mon_ysize, da2->monitor);
     frames++;
 
-    video_res_x = wx;
-    video_res_y = wy;
-    video_bpp   = 8;
+    da2->monitor->mon_res_x = wx;
+    da2->monitor->mon_res_y = wy;
+    da2->monitor->mon_bpp   = 8;
 }
 
 static void
@@ -3203,7 +3221,7 @@ da2_poll(void *priv)
             da2->memaddr &= da2->vram_display_mask;
             if (da2->firstline == 2000) {
                 da2->firstline = da2->displine;
-                video_wait_for_buffer();
+                video_wait_for_buffer_monitor(da2->monitor);
             }
 
             if (!da2->override && ((da2->displine ^ !da2->oddeven) & 1))
@@ -3342,10 +3360,9 @@ da2_poll(void *priv)
 }
 
 static void
-da2_video_load_font(char *fname, void *priv)
+da2_video_load_font(char *fname, void *priv, uint32_t offset, uint32_t maxsize)
 {
     da2_t  *da2 = (da2_t *) priv;
-    uint8_t buf;
     uint64_t fsize;
     if (!fname)
         return;
@@ -3359,18 +3376,12 @@ da2_video_load_font(char *fname, void *priv)
     fseek(mfile, 0, SEEK_END);
     fsize = ftell(mfile); /* get filesize */
     fseek(mfile, 0, SEEK_SET);
-    if (fsize > DA2_FONTROM_SIZE) {
-        fsize = DA2_FONTROM_SIZE; /* truncate read data */
-        // da2_log("MSG: The binary ROM font is truncated: %s\n", fname);
-        // fclose(mfile);
-        // return 1;
-    }
-    uint32_t j = 0;
-    while (ftell(mfile) < fsize) {
-        (void) !fread(&buf, sizeof(uint8_t), 1, mfile);
-        da2->mmio.font[j] = buf;
-        j++;
-    }
+    if (fsize > maxsize)
+        fsize = maxsize; /* truncate read data */
+    if ((fsize > da2->mmio.font_size) || (offset > (da2->mmio.font_size - fsize)))
+        fsize = (offset < da2->mmio.font_size) ? (da2->mmio.font_size - offset) : 0;
+    if (fsize != 0)
+        (void) !fread(da2->mmio.font + offset, 1, (size_t) fsize, mfile);
     fclose(mfile);
     return;
 }
@@ -3397,6 +3408,8 @@ da2_reset(void *priv)
     da2->pos_regs[2]       = 0x40;                           /* Bit 7-5: 010=Mono, 100=Color, Bit 0 : Card Enable (set by reference diskette) */
     da2->ioctl[LS_CONFIG1] = Page_Two;                       /* Configuration 1 : DA-III, 1024 KB */
     da2->ioctl[LS_CONFIG1] |= ((da2->monitorid & 0x8) << 1); /* Configuration 1 : Monitor ID 3 */
+    if (da2->b2)
+        da2->ioctl[LS_CONFIG1] |= 0x20; /* Configuration 1 : Bit 5 = Display Adapter B2 (BVEC) */
     da2->ioctl[LS_CONFIG2]         = (da2->monitorid & 0x7); /* Configuration 2: Monitor ID 0-2 */
     da2->fctl[0]                   = 0x2b;                   /* 3E3h:0 */
     da2->fctl[LF_MMIO_MODE]        = 0xb0;                   /* 3E3h:0bh */
@@ -3412,15 +3425,33 @@ da2_reset(void *priv)
 }
 
 static void *
-da2_init(UNUSED(const device_t *info))
+da2_init(const device_t *info)
 {
-    if (svga_get_pri() == NULL)
-        return NULL;
-    svga_t *mb_vga          = svga_get_pri();
-    mb_vga->cable_connected = 0;
+    vga_t  *vga = NULL;
+    svga_t *mb_vga;
+
+    if (info->local) {
+        /* Display Adapter B-II (BVEC) */
+        vga = calloc(1, sizeof(vga_t));
+        vga_init(info, vga, 1);
+        mb_vga = &vga->svga;
+        io_sethandler(0x03a0, 0x0040, vga_in, NULL, NULL, vga_out, NULL, NULL, vga);
+    } else {
+        /* Display Adapter II (AVEC) */
+        if (svga_get_pri() == NULL)
+            return NULL;
+        mb_vga = svga_get_pri();
+        /* The monitor hangs off the adapter, not off the planar VGA, so 3C2h has to
+           report "no cable". The B-II keeps it set: its VGA core drives the card's
+           own connector, the same one the adapter itself uses. */
+        mb_vga->cable_connected = 0;
+    }
 
     da2_t *da2  = calloc(1, sizeof(da2_t));
+    da2->monitor = video_monitor_pending;
     da2->mb_vga = mb_vga;
+    da2->vga    = vga;
+    da2->b2     = info->local;
 
     da2->dispontime        = 1000ull << 32;
     da2->dispofftime       = 1000ull << 32;
@@ -3430,14 +3461,26 @@ da2_init(UNUSED(const device_t *info))
     da2->monitorid         = device_get_config_int("montype");
     da2->changedvram       = calloc(1,  (DA2_MASK_VRAMPLANE + 1) >> 9); /* XX000h */
 
-    da2->mmio.charset = device_get_config_int("charset");
-    da2->mmio.font    = calloc(1, DA2_FONTROM_SIZE);
+    da2->mmio.charset   = device_get_config_int("charset");
+    da2->mmio.font_size = da2->b2 ? DA2_FONTROM_SIZE_FULL_B2 : DA2_FONTROM_SIZE_A2;
+    da2->mmio.font      = calloc(1, da2->mmio.font_size);
     switch (da2->mmio.charset) {
         case DA2_DCONFIG_CHARSET_HANT:
-            da2_video_load_font(DA2_FONTROM_PATH_HANT, da2);
+            if (da2->b2) {
+                /* The B2's Chinese font is a pair of 1 MB ROMs: U12 first, U11 second. */
+                da2_video_load_font(DA2_FONTROM_PATH_U12T_B2, da2, 0, DA2_FONTROM_SIZE_ROM_B2);
+                da2_video_load_font(DA2_FONTROM_PATH_U11T_B2, da2, DA2_FONTROM_SIZE_ROM_B2, DA2_FONTROM_SIZE_ROM_B2);
+            } else {
+                da2_video_load_font(DA2_FONTROM_PATH_HANT_A2, da2, 0, DA2_FONTROM_SIZE_A2);
+            }
             break;
         case DA2_DCONFIG_CHARSET_JPAN:
-            da2_video_load_font(DA2_FONTROM_PATH_JPAN, da2);
+            if (da2->b2) {
+                /* The B-II New has its own Japanese ROS (79F5421) on U12. */
+                da2_video_load_font(DA2_FONTROM_PATH_JPAN_B2, da2, 0, DA2_FONTROM_SIZE_ROM_B2);
+            } else {
+                da2_video_load_font(DA2_FONTROM_PATH_JPAN_A2, da2, 0, DA2_FONTROM_SIZE_A2);
+            }
             /* Add magic code for OS/2 J1.3. This disables BitBlt's text drawing function. */
             da2->mmio.font[0x1AFFE] = 0x80;
             da2->mmio.font[0x1AFFF] = 0x01;
@@ -3447,7 +3490,7 @@ da2_init(UNUSED(const device_t *info))
     mca_add(da2_mca_read, da2_mca_write, da2_mca_feedb, da2_mca_reset, da2);
     da2->pixelclock = DA2_CLOCK_58MHZ;
     da2->da2const = (uint64_t) ((cpuclock / DA2_CLOCK_58MHZ) * (double) (1ull << 32));
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_da2_mca);
+    video_inform_card(&da2->timing, &timing_da2_mca, VIDEO_FLAG_TYPE_SPECIAL, da2->monitor);
     memset(da2->bitblt.payload, 0x00, DA2_BLT_MEMSIZE);
     memset(da2->bitblt.reg, 0xfe, DA2_BLT_REGSIZE * sizeof(uint32_t)); /* clear memory */
 #ifdef ENABLE_DA2_DEBUGBLT
@@ -3483,10 +3526,26 @@ da2_init(UNUSED(const device_t *info))
 
     return da2;
 }
+
+void *
+da2_get_vga(void *priv)
+{
+    da2_t *da2 = (da2_t *) priv;
+
+    return da2->vga;
+}
+
 static int
 da2_available(void)
 {
-    return (rom_present(DA2_FONTROM_PATH_HANT) || rom_present(DA2_FONTROM_PATH_JPAN));
+    return (rom_present(DA2_FONTROM_PATH_JPAN_A2) || rom_present(DA2_FONTROM_PATH_HANT_A2));
+}
+
+static int
+da2_b2_available(void)
+{
+    return (rom_present(DA2_FONTROM_PATH_JPAN_B2) ||
+           (rom_present(DA2_FONTROM_PATH_U12T_B2) && rom_present(DA2_FONTROM_PATH_U11T_B2)));
 }
 
 static void
@@ -3591,6 +3650,10 @@ da2_close(void *priv)
     free(da2->cram);
     free(da2->vram);
     free(da2->changedvram);
+    if (da2->vga != NULL) {
+        svga_close(&da2->vga->svga);
+        free(da2->vga);
+    }
     free(da2->mmio.font);
     free(da2);
 }
@@ -3663,6 +3726,20 @@ const device_t ps55da2_device = {
     .close         = da2_close,
     .reset         = da2_reset,
     .available     = da2_available,
+    .speed_changed = da2_speed_changed,
+    .force_redraw  = da2_force_redraw,
+    .config        = da2_configuration
+};
+
+const device_t ps55db2_device = {
+    .name          = "IBM Display Adapter B-II (MCA)",
+    .internal_name = "ps55db2",
+    .flags         = DEVICE_MCA,
+    .local         = 1,
+    .init          = da2_init,
+    .close         = da2_close,
+    .reset         = da2_reset,
+    .available     = da2_b2_available,
     .speed_changed = da2_speed_changed,
     .force_redraw  = da2_force_redraw,
     .config        = da2_configuration

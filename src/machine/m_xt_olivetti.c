@@ -139,6 +139,7 @@ typedef struct m24_kbd_t {
 } m24_kbd_t;
 
 typedef struct m19_vid_t {
+    struct monitor_t *monitor;
     ogc_t       ogc;
     colorplus_t colorplus;
     int         mode;
@@ -244,6 +245,11 @@ mm58174_start(nvr_t *nvr)
     /* Initialize the internal and chip times. */
     if (time_sync & TIME_SYNC_ENABLED) {
         /* Use the internal clock's time. */
+        if (time_keep_date) {
+            /* Keep the chip's own date. */
+            mm58174_time_get(nvr->regs, &tm);
+            nvr_time_set_date(&tm);
+        }
         nvr_time_get(&tm);
         mm58174_time_set(nvr->regs, &tm);
     } else {
@@ -403,6 +409,11 @@ mm58274_start(nvr_t *nvr)
     /* Initialize the internal and chip times. */
     if (time_sync & TIME_SYNC_ENABLED) {
         /* Use the internal clock's time. */
+        if (time_keep_date) {
+            /* Keep the chip's own date. */
+            mm58274_time_get(nvr->regs, &tm);
+            nvr_time_set_date(&tm);
+        }
         nvr_time_get(&tm);
         mm58274_time_set(nvr->regs, &tm);
     } else {
@@ -626,11 +637,7 @@ m24_kbd_write(uint16_t port, uint8_t val, void *priv)
         case 0x61:
             ppi.pb = val;
 
-            speaker_update();
-            speaker_gated  = val & 1;
-            speaker_enable = val & 2;
-            if (speaker_enable)
-                was_speaker_enable = 1;
+            speaker_set_input(val & 1, val & 2);
             pit_devs[0].set_gate(pit_devs[0].data, 2, val & 1);
             break;
 
@@ -1907,6 +1914,7 @@ m24_kbd_init(m24_kbd_t *kbd)
     }
 
     keyboard_set_table((kbd->id == 0x01) ? scancode_olivetti_m24_deluxe : scancode_olivetti_m240);
+    keyboard_set_soft_layout(KBD_SOFT_OLIVETTI);
     keyboard_set_is_amstrad(0);
 }
 
@@ -2004,6 +2012,9 @@ m19_vid_speed_changed(void *priv)
 static void
 m19_vid_init(m19_vid_t *vid)
 {
+    vid->monitor = video_monitor_pending;
+    vid->ogc.cga.monitor = vid->monitor;
+    vid->colorplus.cga.monitor = vid->monitor;
     device_context(&m19_vid_device);
 
 #if 0
@@ -2011,7 +2022,7 @@ m19_vid_init(m19_vid_t *vid)
 #endif
     vid->mode = OLIVETTI_OGC_MODE;
 
-    video_inform(VIDEO_FLAG_TYPE_CGA, &timing_m19_vid);
+    video_inform_card(NULL, &timing_m19_vid, VIDEO_FLAG_TYPE_CGA, vid->monitor);
 
 #if 0
     display_type = device_get_config_int("display_type");
@@ -2031,9 +2042,9 @@ m19_vid_init(m19_vid_t *vid)
 #endif
 
     vid->ogc.cga.rgb_type = device_get_config_int("rgb_type");
-    if (&(cga_palette) != NULL)
-        cga_palette           = (vid->ogc.cga.rgb_type << 1);
-    cgapal_rebuild();
+    if (&(*vid->monitor->mon_cga_palette) != NULL)
+        *vid->monitor->mon_cga_palette           = (vid->ogc.cga.rgb_type << 1);
+    cgapal_rebuild_monitor(vid->monitor);
     ogc_mdaattr_rebuild();
 
     /* color display */
@@ -2207,7 +2218,7 @@ m24_read(uint16_t port, UNUSED(void *priv))
          */
         case 0x67:
             for (uint8_t i = 0; i < FDD_NUM; i++) {
-                if (fdd_get_flags(i))
+                if (fdd_get_flags(&drives[i]))
                     fdd_count++;
             }
 
@@ -2236,7 +2247,8 @@ m24_read(uint16_t port, UNUSED(void *priv))
             ret |= 0x2;
 
             /* 1 = 720 kB (3.5"), 0 = 360 kB (5.25") */
-            ret |= (fdd_doublestep_40(0) || fdd_doublestep_40(1)) ? 0x1 : 0x0;
+            ret |= (fdd_doublestep_40(&drives[0]) ||
+                    fdd_doublestep_40(&drives[1])) ? 0x1 : 0x0;
             break;
 
         default:
@@ -2259,7 +2271,7 @@ m240_read(uint16_t port, UNUSED(void *priv))
             if (ppi.pb & 0x8) {
                 /* Switches 4, 5 - floppy drives (number) */
                 for (uint8_t i = 0; i < FDD_NUM; i++) {
-                    if (fdd_get_flags(i))
+                    if (fdd_get_flags(&drives[i]))
                         fdd_count++;
                 }
                 if (!fdd_count)
@@ -2292,9 +2304,9 @@ m240_read(uint16_t port, UNUSED(void *priv))
                         0 = First drive is 5.25" (for low density drive, this means 40-track).
              */
 
-            ret = (fdd_is_hd(0) || fdd_is_hd(1)) ? 0x80 : 0x00;
-            ret |= fdd_doublestep_40(1) ? 0x40 : 0x00;
-            ret |= fdd_doublestep_40(0) ? 0x20 : 0x00;
+            ret = (fdd_is_hd(&drives[0]) || fdd_is_hd(&drives[1])) ? 0x80 : 0x00;
+            ret |= fdd_doublestep_40(&drives[1]) ? 0x40 : 0x00;
+            ret |= fdd_doublestep_40(&drives[0]) ? 0x20 : 0x00;
             break;
 
         default:

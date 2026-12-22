@@ -1,4 +1,5 @@
 if(BUILD_TESTING)
+    add_subdirectory(pc98)
     add_executable(cartridge_tests
         cartridge_test.cpp
         ../../src/device/cartridge.c
@@ -22,3 +23,124 @@ if(BUILD_TESTING)
     include(GoogleTest)
     gtest_discover_tests(cartridge_tests)
 endif()
+
+if(BUILD_TESTING)
+    add_executable(serial_backend_tests
+        serial_backend_test.cpp
+        ../../src/device/serial_backend.c
+    )
+    target_include_directories(serial_backend_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    target_link_libraries(serial_backend_tests PRIVATE GTest::gtest_main)
+    include(GoogleTest)
+    gtest_discover_tests(serial_backend_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(mouse_microtouch_tests
+        mouse_microtouch_test.cpp
+        ../../src/device/mouse_microtouch_touchscreen.c
+        ../../src/device/serial_backend.c
+        ../../src/device/serial_host.c
+        ../../src/utils/fifo8.c
+    )
+    target_compile_definitions(mouse_microtouch_tests PRIVATE IS_TEST)
+    target_include_directories(mouse_microtouch_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_SOURCE_DIR}/src/cpu
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    target_link_libraries(mouse_microtouch_tests PRIVATE GTest::gtest_main)
+
+    include(GoogleTest)
+    gtest_discover_tests(mouse_microtouch_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(kbc_vectra_tests kbc_vectra_test.cpp)
+    target_link_libraries(kbc_vectra_tests PRIVATE GTest::gtest_main)
+    include(GoogleTest)
+    gtest_discover_tests(kbc_vectra_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(isamem_everex_tests
+        isamem_everex_test.c
+        ../../src/mem/nmc93cxx.c
+    )
+    target_include_directories(isamem_everex_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_SOURCE_DIR}/src/cpu
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    add_test(NAME isamem_everex COMMAND isamem_everex_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(isamem_iab_tests isamem_iab_test.c)
+    add_test(NAME isamem_iab COMMAND isamem_iab_tests)
+    add_executable(isamem_iab_glue_tests isamem_iab_glue_test.c)
+    target_include_directories(isamem_iab_glue_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_SOURCE_DIR}/src/cpu
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    add_test(NAME isamem_iab_glue COMMAND isamem_iab_glue_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(isamem_ec1834_tests isamem_ec1834_test.c)
+    target_include_directories(isamem_ec1834_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_SOURCE_DIR}/src/cpu
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    add_test(NAME isamem_ec1834 COMMAND isamem_ec1834_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(kbc_ec1834_tests
+        kbc_ec1834_test.c
+        ../../src/ppi.c
+    )
+    target_include_directories(kbc_ec1834_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_SOURCE_DIR}/src/cpu
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    add_test(NAME kbc_ec1834 COMMAND kbc_ec1834_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(serial_board_ask_tests
+        serial_board_ask_test.c
+        ../../src/device/serial_z80sio.c
+        ../../src/ppi.c
+    )
+    target_include_directories(serial_board_ask_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_SOURCE_DIR}/src/cpu
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    add_test(NAME serial_board_ask COMMAND serial_board_ask_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(ibm_pc700_power_tests
+        ibm_pc700_power_test.cpp
+        ../../src/device/ibm_pc700_power.c
+    )
+
+    target_include_directories(ibm_pc700_power_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    target_link_libraries(ibm_pc700_power_tests PRIVATE GTest::gtest_main)
+
+    include(GoogleTest)
+    gtest_discover_tests(ibm_pc700_power_tests)
+endif()
+
+add_subdirectory(modem)

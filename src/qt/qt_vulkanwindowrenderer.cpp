@@ -45,6 +45,8 @@ extern "C"
 #    include "qt_osd.hpp"
 #    include "qt_slangp.hpp"
 
+using namespace vma86box;
+
 extern "C" {
 #    include <86box/86box.h>
 #    include <86box/path.h>
@@ -159,8 +161,9 @@ struct shared_vk_renderer_res vk_resources;
 
 static int vk_res_refcnt_dev = 0;
 
-VulkanWindowRenderer::VulkanWindowRenderer(QWidget *parent)
+VulkanWindowRenderer::VulkanWindowRenderer(QWidget *parent, monitor_t *monitor)
     : QWindow((QWindow *) NULL)
+    , RendererCommon(monitor)
     , renderTimer(new QTimer(this))
     , osdRenderTimer(new QTimer(this))
 {
@@ -183,6 +186,12 @@ VulkanWindowRenderer::VulkanWindowRenderer(QWidget *parent)
         if (vk_resources.vk_instance->supportedExtensions().contains("VK_KHR_get_physical_device_properties2")) {
             auto list = vk_resources.vk_instance->extensions();
             list.push_back("VK_KHR_get_physical_device_properties2");
+            vk_resources.vk_instance->setExtensions(list);
+        }
+        /* Needed for VK_COLOR_SPACE_PASS_THROUGH_EXT. */
+        if (vk_resources.vk_instance->supportedExtensions().contains("VK_EXT_swapchain_colorspace")) {
+            auto list = vk_resources.vk_instance->extensions();
+            list.push_back("VK_EXT_swapchain_colorspace");
             vk_resources.vk_instance->setExtensions(list);
         }
         if (!vk_resources.vk_instance->create()) {
@@ -253,12 +262,17 @@ VulkanWindowRenderer::recreateShaderSrcImages()
     shaderSrcImageAllocations.resize(swapchainImageViews.size());
     shaderFilterChains.resize(swapchainImageViews.size());
 
+    /* The shaders only get the part of the image that is inside the swapchain. */
+    QRect vis_source;
+    QRect vis_destination;
+    visibleRects(curExtent.width, curExtent.height, vis_source, vis_destination);
+
     for (unsigned int i = 0; i < swapchainImageViews.size(); i++) {
         VkImageCreateInfo img_info = { };
         img_info.sType             = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         img_info.imageType         = VK_IMAGE_TYPE_2D;
-        img_info.extent.width      = source.width();
-        img_info.extent.height     = source.height();
+        img_info.extent.width      = vis_source.width();
+        img_info.extent.height     = vis_source.height();
         img_info.extent.depth      = 1;
         img_info.mipLevels         = 1;
         img_info.arrayLayers       = 1;
@@ -266,7 +280,7 @@ VulkanWindowRenderer::recreateShaderSrcImages()
         img_info.tiling            = VK_IMAGE_TILING_OPTIMAL;
         img_info.usage             = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         img_info.samples           = VK_SAMPLE_COUNT_1_BIT;
-        img_info.initialLayout     = VK_IMAGE_LAYOUT_PREINITIALIZED;
+        img_info.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
         img_info.sharingMode       = VK_SHARING_MODE_EXCLUSIVE;
         img_info.flags             = 0;
 
@@ -322,6 +336,7 @@ VulkanWindowRenderer::cleanupSwapchain()
 {
     if (isFinalized || !isInitialized)
         return;
+    swapchainComplete = false;
     m_devFuncs->vkDeviceWaitIdle(logi_device);
 #ifdef LIBRA_RUNTIME_VULKAN
     cleanupShaderSrcImages();
@@ -373,9 +388,11 @@ VulkanWindowRenderer::recreateSwapchain()
     fn_vkGetPhysicalDeviceSurfaceFormatsKHR(phys_device, window_surface, &format_count, surface_formats.data());
 #if defined __unix__ && !defined __HAIKU__
     bool passthrough_found = false;
+    /* VK_COLOR_SPACE_PASS_THROUGH_EXT is only valid with this extension enabled. */
+    bool colorspace_ext = vk_resources.vk_instance->extensions().contains("VK_EXT_swapchain_colorspace");
 
     for (auto& surface_format : surface_formats) {
-        if (surface_format.format == VK_FORMAT_B8G8R8A8_UNORM && surface_format.colorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT) {
+        if (colorspace_ext && surface_format.format == VK_FORMAT_B8G8R8A8_UNORM && surface_format.colorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT) {
             passthrough_found = true;
         }
     }
@@ -419,7 +436,10 @@ VulkanWindowRenderer::recreateSwapchain()
     swapchain_creation.imageColorSpace          = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 #endif
     swapchain_creation.imageArrayLayers         = 1;
-    swapchain_creation.imageUsage               = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    /* No VK_IMAGE_USAGE_SAMPLED_BIT: nothing samples the swapchain images. Drivers that can't sample linear images
+       (V3D on the Raspberry Pi 5) can't create the swapchain with it when the compositor offers only linear buffers,
+       as sway does for a fullscreen window on the Pi's HDMI output. */
+    swapchain_creation.imageUsage               = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     swapchain_creation.minImageCount            = std::clamp(surfaceCaps.minImageCount + 1u, surfaceCaps.minImageCount, surfaceCaps.maxImageCount ? surfaceCaps.maxImageCount : std::numeric_limits<uint32_t>::max());
     swapchain_creation.imageExtent              = curExtent;
     swapchain_creation.preTransform             = surfaceCaps.currentTransform;
@@ -564,6 +584,20 @@ VulkanWindowRenderer::recreateSwapchain()
 #ifdef LIBRA_RUNTIME_VULKAN
     recreateShaderSrcImages();
 #endif
+    swapchainComplete = true;
+}
+
+/* Not a modal box: its event loop would run inside the event handler that failed and deliver events into a
+   renderer without a swapchain. */
+void
+VulkanWindowRenderer::showSwapchainError(const QString &message)
+{
+    if (!swapchainErrorBox) {
+        swapchainErrorBox = new QMessageBox(QMessageBox::Critical, tr("Error"), message, QMessageBox::Ok, main_window);
+        swapchainErrorBox->setAttribute(Qt::WA_DeleteOnClose);
+        swapchainErrorBox->show();
+    }
+    main_window->reloadAllRenderers();
 }
 
 VulkanWindowRenderer::~VulkanWindowRenderer()
@@ -587,7 +621,7 @@ VulkanWindowRenderer::finalize()
     if (!ensure_librashader_instance())
         goto clean_up_rest;
 #endif
-    for (unsigned int i = 0; i < shaderFilterChains.size(); i++)
+    for (unsigned int i = 0; i < shaderLibraFilterChains.size(); i++)
 #ifndef LIBRASHADER_STATIC
         librashader_inst.vk_filter_chain_free(&shaderLibraFilterChains[i]);
 #else
@@ -595,13 +629,17 @@ VulkanWindowRenderer::finalize()
 #endif
 
     shaderLibraFilterChains.clear();
-#endif
 
 #ifndef LIBRASHADER_STATIC
 clean_up_rest:
 #endif
-    m_devFuncs->vkDestroyImageView(logi_device, src_image_view, nullptr);
+#endif
     vmaDestroyImage(allocator, src_image, img_allocation);
+    if (blit_src_image) {
+        vmaDestroyImage(allocator, blit_src_image, blit_src_allocation);
+        blit_src_image      = nullptr;
+        blit_src_allocation = nullptr;
+    }
     vmaDestroyAllocator(allocator);
     vk_res_refcnt_dev--;
     if (vk_res_refcnt_dev <= 0) {
@@ -626,7 +664,8 @@ VulkanWindowRenderer::updateOptions()
 void
 VulkanWindowRenderer::render()
 {
-    if (!isInitialized || isFinalized)
+    /* After a failed recreateSwapchain(), wait for the next resize to retry. */
+    if (!isInitialized || isFinalized || !swapchainComplete)
         return;
     auto fence_res = m_devFuncs->vkWaitForFences(logi_device, 1, &presentFences[current_frame], VK_TRUE, UINT64_MAX);
     if (fence_res == VK_ERROR_DEVICE_LOST) {
@@ -634,10 +673,14 @@ VulkanWindowRenderer::render()
         finalize();
         return;
     }
-    m_devFuncs->vkResetFences(logi_device, 1, &presentFences[current_frame]);
     auto         cmdBufs = this->cmdBuffers[current_frame];
 
-    if (prev_source != source) {
+    /* Only the part of the image that lands inside the swapchain can be blitted, copied or used as a viewport. */
+    QRect vis_source;
+    QRect vis_destination;
+    visibleRects(curExtent.width, curExtent.height, vis_source, vis_destination);
+
+    if (prev_source != vis_source) {
 #ifdef LIBRA_RUNTIME_VULKAN
         try {
             recreateShaderSrcImages();
@@ -647,7 +690,7 @@ VulkanWindowRenderer::render()
             return;
         }
 #endif
-        prev_source = source;
+        prev_source = vis_source;
     }
 
     VkCommandBufferBeginInfo beginInfo { };
@@ -676,8 +719,7 @@ VulkanWindowRenderer::render()
         try {
             recreateSwapchain();
         } catch (const vulkan_init_error &e) {
-            QMessageBox::critical(main_window, tr("Error"), e.what());
-            main_window->reloadAllRenderers();
+            showSwapchainError(e.what());
         }
         return;
     }
@@ -754,28 +796,6 @@ VulkanWindowRenderer::render()
     }
     vmaFlushAllocation(allocator, img_allocation, 0, VK_WHOLE_SIZE);
 
-#ifdef LIBRA_RUNTIME_VULKAN
-    if (shaderSrcImageTransitioned[swapchain_image_index] && !noshadersloaded) {
-        const VkImageMemoryBarrier image3_memory_barrier {
-            .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask    = VK_ACCESS_MEMORY_READ_BIT,
-            .dstAccessMask    = 0,
-            .oldLayout        = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .image            = swapchainImages[swapchain_image_index],
-            .subresourceRange = {
-                                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                                .baseMipLevel   = 0,
-                                .levelCount     = 1,
-                                .baseArrayLayer = 0,
-                                .layerCount     = 1,
-                                }
-        };
-
-        m_devFuncs->vkCmdPipelineBarrier(cmdBufs, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, 0, 1, &image3_memory_barrier);
-    }
-#endif
-
     VkClearColorValue clr_val = {};
     clr_val.float32[0] = 0;
     clr_val.float32[1] = 0;
@@ -791,17 +811,17 @@ VulkanWindowRenderer::render()
     bregion.dstSubresource.mipLevel = 0;
     bregion.dstSubresource.baseArrayLayer = 0;
     bregion.dstSubresource.layerCount = 1;
-    bregion.srcOffsets[0].x = source.x();
-    bregion.srcOffsets[0].y = source.y();
+    bregion.srcOffsets[0].x = vis_source.x();
+    bregion.srcOffsets[0].y = vis_source.y();
     bregion.srcOffsets[0].z = 0;
-    bregion.srcOffsets[1].x = source.x() + source.width();
-    bregion.srcOffsets[1].y = source.y() + source.height();
+    bregion.srcOffsets[1].x = vis_source.x() + vis_source.width();
+    bregion.srcOffsets[1].y = vis_source.y() + vis_source.height();
     bregion.srcOffsets[1].z = 1;
-    bregion.dstOffsets[0].x = std::clamp((uint32_t)destination.x(), 0u, (uint32_t)curExtent.width);
-    bregion.dstOffsets[0].y = std::clamp((uint32_t)destination.y(), 0u, (uint32_t)curExtent.height);
+    bregion.dstOffsets[0].x = vis_destination.x();
+    bregion.dstOffsets[0].y = vis_destination.y();
     bregion.dstOffsets[0].z = 0;
-    bregion.dstOffsets[1].x = std::clamp((uint32_t)destination.x() + (uint32_t)destination.width(), 0u, (uint32_t)curExtent.width);
-    bregion.dstOffsets[1].y = std::clamp((uint32_t)destination.y() + (uint32_t)destination.height(), 0u, (uint32_t)curExtent.height);
+    bregion.dstOffsets[1].x = vis_destination.x() + vis_destination.width();
+    bregion.dstOffsets[1].y = vis_destination.y() + vis_destination.height();
     bregion.dstOffsets[1].z = 1;
 
     VkImageCopy cregion{};
@@ -813,14 +833,14 @@ VulkanWindowRenderer::render()
     cregion.dstSubresource.mipLevel = 0;
     cregion.dstSubresource.baseArrayLayer = 0;
     cregion.dstSubresource.layerCount = 1;
-    cregion.srcOffset.x = source.x();
-    cregion.srcOffset.y = source.y();
+    cregion.srcOffset.x = vis_source.x();
+    cregion.srcOffset.y = vis_source.y();
     cregion.srcOffset.z = 0;
     cregion.dstOffset.x = 0;
     cregion.dstOffset.y = 0;
     cregion.dstOffset.z = 0;
-    cregion.extent.width = source.width();
-    cregion.extent.height = source.height();
+    cregion.extent.width = vis_source.width();
+    cregion.extent.height = vis_source.height();
     cregion.extent.depth = 1;
 
     VkImageSubresourceRange clr_range;
@@ -858,7 +878,35 @@ VulkanWindowRenderer::render()
 
     m_devFuncs->vkCmdPipelineBarrier(cmdBufs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, 0, 1, &clear_memory_barrier);
 
-    if (noshadersloaded) {
+    if (noshadersloaded && blit_src_image) {
+        VkImageMemoryBarrier blit_src_barrier { };
+        blit_src_barrier.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        blit_src_barrier.image                           = blit_src_image;
+        blit_src_barrier.oldLayout                       = VK_IMAGE_LAYOUT_UNDEFINED;
+        blit_src_barrier.newLayout                       = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        blit_src_barrier.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        blit_src_barrier.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        blit_src_barrier.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit_src_barrier.subresourceRange.baseMipLevel   = 0;
+        blit_src_barrier.subresourceRange.levelCount     = 1;
+        blit_src_barrier.subresourceRange.baseArrayLayer = 0;
+        blit_src_barrier.subresourceRange.layerCount     = 1;
+        blit_src_barrier.srcAccessMask                   = VK_ACCESS_TRANSFER_READ_BIT;
+        blit_src_barrier.dstAccessMask                   = VK_ACCESS_TRANSFER_WRITE_BIT;
+        m_devFuncs->vkCmdPipelineBarrier(cmdBufs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &blit_src_barrier);
+
+        VkImageCopy blit_src_region = cregion;
+        blit_src_region.dstOffset   = cregion.srcOffset;
+        m_devFuncs->vkCmdCopyImage(cmdBufs, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, blit_src_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit_src_region);
+
+        blit_src_barrier.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        blit_src_barrier.newLayout     = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        blit_src_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        blit_src_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        m_devFuncs->vkCmdPipelineBarrier(cmdBufs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &blit_src_barrier);
+
+        m_devFuncs->vkCmdBlitImage(cmdBufs, blit_src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImages[swapchain_image_index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bregion, cur_video_filter_method ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    } else if (noshadersloaded) {
         m_devFuncs->vkCmdBlitImage(cmdBufs, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImages[swapchain_image_index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bregion, cur_video_filter_method ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     } else {
 #ifdef LIBRA_RUNTIME_VULKAN
@@ -902,6 +950,8 @@ VulkanWindowRenderer::render()
     m_devFuncs->vkCmdPipelineBarrier(cmdBufs, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | (noshadersloaded ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : 0) | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, 0, 1, &image2_memory_barrier);
     if (!shaderSrcImageTransitioned[swapchain_image_index] && !noshadersloaded) {
         for (unsigned int i = 0; i < shaderFilterChains[swapchain_image_index].size(); i++) {
+            if (shaderFilterChains[swapchain_image_index][i].next_image_chain == swapchainImages[swapchain_image_index])
+                continue;
             const VkImageMemoryBarrier image_shader_memory_barrier {
                 .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .srcAccessMask    = 0,
@@ -923,11 +973,14 @@ VulkanWindowRenderer::render()
     }
 
     for (unsigned int i = 0; i < shaderFilterChains[swapchain_image_index].size(); i++) {
+        /* The last chain draws into the swapchain image. Nothing samples that image, and the chain clears it, so it
+           goes straight to COLOR_ATTACHMENT_OPTIMAL and doesn't need VK_IMAGE_USAGE_SAMPLED_BIT. */
+        const bool                 to_swapchain = shaderFilterChains[swapchain_image_index][i].next_image_chain == swapchainImages[swapchain_image_index];
         const VkImageMemoryBarrier image_shader_memory_barrier {
             .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask    = VK_ACCESS_SHADER_READ_BIT,
+            .srcAccessMask    = to_swapchain ? (VkAccessFlags) 0 : (VkAccessFlags) VK_ACCESS_SHADER_READ_BIT,
             .dstAccessMask    = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .oldLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .oldLayout        = to_swapchain ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .image            = shaderFilterChains.at(swapchain_image_index).at(i).next_image_chain,
             .subresourceRange = {
@@ -949,14 +1002,14 @@ VulkanWindowRenderer::render()
         libra_error_t error = nullptr;
 
         if (i == 0) {
-            vport.x = destination.x();
-            vport.y = destination.y();
-            vport.width = destination.width();
-            vport.height= destination.height();
+            vport.x = vis_destination.x();
+            vport.y = vis_destination.y();
+            vport.width = vis_destination.width();
+            vport.height= vis_destination.height();
 #ifndef LIBRASHADER_STATIC
-            error = librashader_inst.vk_filter_chain_frame(&shaderFilterChains[swapchain_image_index][i].chain, cmdBufs, current_frame_shader, { shader_img_src, VK_FORMAT_B8G8R8A8_UNORM, (unsigned int)source.width(), (unsigned int)source.height()}, { shader_img_dst, VK_FORMAT_B8G8R8A8_UNORM, (unsigned int)curExtent.width, (unsigned int)curExtent.height }, &vport, nullptr, nullptr);
+            error = librashader_inst.vk_filter_chain_frame(&shaderFilterChains[swapchain_image_index][i].chain, cmdBufs, current_frame_shader, { shader_img_src, VK_FORMAT_B8G8R8A8_UNORM, (unsigned int)vis_source.width(), (unsigned int)vis_source.height()}, { shader_img_dst, VK_FORMAT_B8G8R8A8_UNORM, (unsigned int)curExtent.width, (unsigned int)curExtent.height }, &vport, nullptr, nullptr);
 #else
-            error = libra_vk_filter_chain_frame(&shaderFilterChains[swapchain_image_index][i].chain, cmdBufs, current_frame_shader, { shader_img_src, VK_FORMAT_B8G8R8A8_UNORM, (unsigned int)source.width(), (unsigned int)source.height()}, { shader_img_dst, VK_FORMAT_B8G8R8A8_UNORM, (unsigned int)curExtent.width, (unsigned int)curExtent.height }, &vport, nullptr, nullptr);
+            error = libra_vk_filter_chain_frame(&shaderFilterChains[swapchain_image_index][i].chain, cmdBufs, current_frame_shader, { shader_img_src, VK_FORMAT_B8G8R8A8_UNORM, (unsigned int)vis_source.width(), (unsigned int)vis_source.height()}, { shader_img_dst, VK_FORMAT_B8G8R8A8_UNORM, (unsigned int)curExtent.width, (unsigned int)curExtent.height }, &vport, nullptr, nullptr);
 #endif
         } else {
             vport.x = 0;
@@ -1016,16 +1069,16 @@ VulkanWindowRenderer::render()
     info.renderArea = { { 0, 0 }, curExtent };
     info.viewMask = 0;
     info.layerCount = 1;
-    fn_vkCmdBeginRendering(cmdBufs, &info);
 
+    /* Even an empty pass loads and stores the whole swapchain image on tiling GPUs. */
     if (qt_osd_needs_render()) {
+        fn_vkCmdBeginRendering(cmdBufs, &info);
         qt_osd_set_layout_scale_hint(osdLayoutScaleHint());
         qt_osd_render(width(), height(), devicePixelRatio(), (void*)cmdBufs);
+        fn_vkCmdEndRendering(cmdBufs);
     }
 
-    fn_vkCmdEndRendering(cmdBufs);
-
-    if (monitors[r_monitor_index].mon_screenshots || monitors[r_monitor_index].mon_screenshots_clipboard) {
+    if (r_monitor->mon_screenshots || r_monitor->mon_screenshots_clipboard) {
         const VkImageMemoryBarrier image3_memory_barrier {
             .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask    = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -1154,6 +1207,7 @@ VulkanWindowRenderer::render()
     submitInfo.signalSemaphoreCount = 1;
 
     // Submit to the graphics queue passing a wait fence
+    m_devFuncs->vkResetFences(logi_device, 1, &presentFences[current_frame]);
     auto submit_res = m_devFuncs->vkQueueSubmit(gfx_queue_o, 1, &submitInfo, presentFences[current_frame]);
     if (submit_res != VK_SUCCESS) {
         QMessageBox::critical(main_window, tr("Error"), Vulkan_GetResultString(submit_res));
@@ -1161,14 +1215,14 @@ VulkanWindowRenderer::render()
         return;
     }
 
-    if (monitors[r_monitor_index].mon_screenshots || monitors[r_monitor_index].mon_screenshots_clipboard) {
+    if (r_monitor->mon_screenshots || r_monitor->mon_screenshots_clipboard) {
         // Wait for fence to be signalled.
         m_devFuncs->vkWaitForFences(logi_device, 1, &presentFences[current_frame], VK_FALSE, (uint64_t)-1);
 
         auto scrShotImagePitch = swapchainImageScreenshotMappedPtrs[swapchain_image_index].second;
         uint8_t* scrShotImageMapPtr = (uint8_t*)swapchainImageScreenshotMappedPtrs[swapchain_image_index].first;
 
-        if (monitors[r_monitor_index].mon_screenshots) {
+        if (r_monitor->mon_screenshots) {
             int  width = curExtent.width, height = curExtent.height;
             char path[1024];
             char fn[256];
@@ -1183,35 +1237,41 @@ VulkanWindowRenderer::render()
 
             path_slash(path);
             strcat(path, "Monitor_");
-            snprintf(&path[strlen(path)], 42, "%d_", r_monitor_index + 1);
+            snprintf(&path[strlen(path)], 42, "%d_", video_monitor_id(r_monitor) + 1);
 
             plat_tempfile(fn, NULL, (char *) ".png");
             strcat(path, fn);
 
-            unsigned char *rgb = (unsigned char *) calloc(1, (size_t) width * height * 4);
-            for (int i = 0; i < (width * height * 4); i += 4) {
-                uint32_t pixel = *reinterpret_cast<uint32_t *>(&(scrShotImageMapPtr[i]));
-                memcpy(&(rgb[(i / 4) * 3]), &pixel, 3);
+            /* The mapped image's row pitch can be larger than its width, so copy it row by row. */
+            unsigned char *rgb = (unsigned char *) calloc(1, (size_t) width * height * 3);
+            for (int y = 0; y < height; y++) {
+                const uint8_t *src = scrShotImageMapPtr + ((size_t) y * scrShotImagePitch);
+                unsigned char *dst = rgb + ((size_t) y * width * 3);
+                for (int x = 0; x < width; x++)
+                    memcpy(&dst[x * 3], &src[x * 4], 3);
             }
 
-            QImage image((uchar*)rgb, width, height, (scrShotImagePitch / 4) * 3, QImage::Format_RGB888);
+            QImage image((uchar*)rgb, width, height, width * 3, QImage::Format_RGB888);
             image.rgbSwapped().save(path, "png");
             free(rgb);
-            monitors[r_monitor_index].mon_screenshots--;
+            r_monitor->mon_screenshots--;
         }
-        if (monitors[r_monitor_index].mon_screenshots_clipboard) {
+        if (r_monitor->mon_screenshots_clipboard) {
             int  width = curExtent.width, height = curExtent.height;
 
-            unsigned char *rgb = (unsigned char *) calloc(1, (size_t) width * height * 4);
-            for (int i = 0; i < (width * height * 4); i += 4) {
-                uint32_t pixel = *reinterpret_cast<uint32_t *>(&(scrShotImageMapPtr[i]));
-                memcpy(&(rgb[(i / 4) * 3]), &pixel, 3);
+            /* The mapped image's row pitch can be larger than its width, so copy it row by row. */
+            unsigned char *rgb = (unsigned char *) calloc(1, (size_t) width * height * 3);
+            for (int y = 0; y < height; y++) {
+                const uint8_t *src = scrShotImageMapPtr + ((size_t) y * scrShotImagePitch);
+                unsigned char *dst = rgb + ((size_t) y * width * 3);
+                for (int x = 0; x < width; x++)
+                    memcpy(&dst[x * 3], &src[x * 4], 3);
             }
 
-            QImage image((uchar*)rgb, width, height, (scrShotImagePitch / 4) * 3, QImage::Format_RGB888);
+            QImage image((uchar*)rgb, width, height, width * 3, QImage::Format_RGB888);
             util::copyImageToClipboard(image.rgbSwapped());
             free(rgb);
-            monitors[r_monitor_index].mon_screenshots_clipboard--;
+            r_monitor->mon_screenshots_clipboard--;
         }
     }
 
@@ -1242,8 +1302,7 @@ VulkanWindowRenderer::render()
         try {
             recreateSwapchain();
         } catch (const vulkan_init_error &e) {
-            QMessageBox::critical(main_window, tr("Error"), e.what());
-            main_window->reloadAllRenderers();
+            showSwapchainError(e.what());
         }
     } else if (result != VK_SUCCESS) {
         QMessageBox::critical(main_window, tr("Error"), Vulkan_GetResultString(res));
@@ -1272,7 +1331,10 @@ VulkanWindowRenderer::isPhysicalDeviceUsable(VkPhysicalDevice &phys_dev)
     if (!(format_prop.optimalTilingFeatures & VkFormatFeatureFlagBits::VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
         return false;
     }
-    if (!(format_prop.linearTilingFeatures & VkFormatFeatureFlagBits::VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
+    /* Without blits from linear images, the source image is copied into an optimal image and blitted from there. */
+    if (!(format_prop.linearTilingFeatures & VkFormatFeatureFlagBits::VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+        && !((format_prop.linearTilingFeatures & VkFormatFeatureFlagBits::VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)
+             && (format_prop.optimalTilingFeatures & VkFormatFeatureFlagBits::VK_FORMAT_FEATURE_BLIT_SRC_BIT))) {
         return false;
     }
 
@@ -1394,13 +1456,15 @@ VulkanWindowRenderer::initialize()
                 phys_device       = phys_devices[std::clamp((uint32_t)video_vk_device, 0u, physicalDevices - 1u)];
 
                 if (!isPhysicalDeviceUsable(phys_device)) {
+                    phys_device = nullptr;
                     for (uint32_t i = 0; i < phys_devices.size(); i++) {
                         if (isPhysicalDeviceUsable(phys_devices[i])) {
                             phys_device = phys_devices[i];
                             break;
                         }
                     }
-                    throw vulkan_init_error(tr("No usable Vulkan physical devices found."));
+                    if (!phys_device)
+                        throw vulkan_init_error(tr("No usable Vulkan physical devices found."));
                 }
 
                 if (vk_res_refcnt_dev)
@@ -1499,7 +1563,7 @@ VulkanWindowRenderer::initialize()
                 img_info.arrayLayers   = 1;
                 img_info.format        = VK_FORMAT_B8G8R8A8_UNORM;
                 img_info.tiling        = VK_IMAGE_TILING_LINEAR;
-                img_info.usage         = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                img_info.usage         = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
                 img_info.samples       = VK_SAMPLE_COUNT_1_BIT;
                 img_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
                 img_info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
@@ -1509,30 +1573,26 @@ VulkanWindowRenderer::initialize()
                 VmaAllocationCreateInfo allocInfo { };
                 allocInfo.pUserData = allocInfo.pool = nullptr;
                 allocInfo.requiredFlags = allocInfo.preferredFlags = 0;
-                allocInfo.usage                                    = VmaMemoryUsage::VMA_MEMORY_USAGE_AUTO;
+                allocInfo.usage                                    = VmaMemoryUsage::VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
                 allocInfo.flags                                    = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
                 if (vmaCreateImage(allocator, &img_info, &allocInfo, &src_image, &img_allocation, &allocatedInfo) != VK_SUCCESS) {
                     throw vulkan_init_error("Failed to create source image");
                 }
 
-                VkImageViewCreateInfo imageViewInfo { };
-                imageViewInfo.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
-                imageViewInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-                imageViewInfo.format                          = VK_FORMAT_B8G8R8A8_UNORM;
-                imageViewInfo.image                           = src_image;
-                imageViewInfo.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-                imageViewInfo.subresourceRange.baseMipLevel   = 0;
-                imageViewInfo.subresourceRange.levelCount     = 1;
-                imageViewInfo.subresourceRange.baseArrayLayer = 0;
-                imageViewInfo.subresourceRange.layerCount     = 1;
-                imageViewInfo.components.r                    = VK_COMPONENT_SWIZZLE_R;
-                imageViewInfo.components.g                    = VK_COMPONENT_SWIZZLE_G;
-                imageViewInfo.components.b                    = VK_COMPONENT_SWIZZLE_B;
-                imageViewInfo.components.a                    = VK_COMPONENT_SWIZZLE_A;
+                VkFormatProperties format_prop { };
+                vk_resources.vk_instance->functions()->vkGetPhysicalDeviceFormatProperties(phys_device, VK_FORMAT_B8G8R8A8_UNORM, &format_prop);
+                if (!(format_prop.linearTilingFeatures & VkFormatFeatureFlagBits::VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
+                    img_info.tiling        = VK_IMAGE_TILING_OPTIMAL;
+                    img_info.usage         = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                    img_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-                if (m_devFuncs->vkCreateImageView(logi_device, &imageViewInfo, nullptr, &src_image_view) != VK_SUCCESS) {
-                    throw vulkan_init_error("Failed to create source image view");
+                    allocInfo       = { };
+                    allocInfo.usage = VmaMemoryUsage::VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+
+                    if (vmaCreateImage(allocator, &img_info, &allocInfo, &blit_src_image, &blit_src_allocation, nullptr) != VK_SUCCESS) {
+                        throw vulkan_init_error("Failed to create blit source image");
+                    }
                 }
 
                 updateOptions();
@@ -1610,7 +1670,13 @@ VulkanWindowRenderer::initialize()
 #endif
                             shader->param_list.parameters = 0;
                             filter_chain_vk_opt_t vk{};
-                            vk.use_dynamic_rendering = 1;
+                            /* Render pass objects tell the driver the size of the output image. With dynamic rendering, Mesa's V3D
+                               driver (Raspberry Pi 5) can't tell whether a pass covers the whole image when its size isn't a
+                               multiple of the tile size, so it loads the image and clears it with a draw on every frame. */
+                            vk.use_dynamic_rendering = 0;
+                            /* render() keeps one frame in flight per swapchain image. librashader frees a frame's
+                               resources that many frames later (3 if not set). */
+                            vk.frames_in_flight = swapchainImages.size();
 #ifndef LIBRASHADER_STATIC
                             auto err = librashader_inst.vk_filter_chain_create(&shader->shader_preset, vk_dev, &vk, &filter_chain);
 #else
@@ -1648,9 +1714,9 @@ VulkanWindowRenderer::initialize()
                         }
                     }
                 }
-#endif
 #ifndef LIBRASHADER_STATIC
 skip_shaders:
+#endif
 #endif
                 if (video_framerate != -1) {
                     renderTimer->setTimerType(Qt::PreciseTimer);
@@ -1698,8 +1764,7 @@ VulkanWindowRenderer::exposeEvent(QExposeEvent *event)
         try {
             recreateSwapchain();
         } catch (const vulkan_init_error &e) {
-            QMessageBox::critical(main_window, tr("Error"), e.what());
-            main_window->reloadAllRenderers();
+            showSwapchainError(e.what());
         }
     }
 }
@@ -1717,8 +1782,7 @@ VulkanWindowRenderer::resizeEvent(QResizeEvent *event)
             if (video_framerate == -1)
                 render();
         } catch (const vulkan_init_error &e) {
-            QMessageBox::critical(main_window, tr("Error"), e.what());
-            main_window->reloadAllRenderers();
+            showSwapchainError(e.what());
         }
     }
 }
@@ -1765,7 +1829,6 @@ VulkanWindowRenderer::event(QEvent *event)
     return res;
 }
 
-extern void take_screenshot_clipboard_monitor(int sx, int sy, int sw, int sh, int i);
 
 void
 VulkanWindowRenderer::onBlit(int buf_idx, int x, int y, int w, int h)
@@ -1790,8 +1853,7 @@ VulkanWindowRenderer::onBlit(int buf_idx, int x, int y, int w, int h)
             if (isInitialized && isExposed())
                 recreateSwapchain();
         } catch (const vulkan_init_error &e) {
-            QMessageBox::critical(main_window, tr("Error"), e.what());
-            main_window->reloadAllRenderers();
+            showSwapchainError(e.what());
         }
     }
     if (isExposed() && video_framerate == -1 && !isFinalized) {
@@ -1799,9 +1861,6 @@ VulkanWindowRenderer::onBlit(int buf_idx, int x, int y, int w, int h)
         render();
     }
     buf_usage[0].clear();
-    if (monitors[r_monitor_index].mon_screenshots_raw_clipboard) {
-        take_screenshot_clipboard_monitor(x, y, w, h, r_monitor_index);
-    }
 }
 
 uint32_t

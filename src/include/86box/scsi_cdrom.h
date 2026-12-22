@@ -70,6 +70,12 @@ typedef struct scsi_cdrom_t {
     int                media_access;
     int                sectors_num;
 
+    int                philips_in_seq;
+    int                philips_audio;
+    int                philips_inc;
+    int                philips_internal;
+    uint32_t           philips_packet;
+
     uint8_t            vendor_type;
     uint8_t            ven_cmd_is_data[256];
 
@@ -79,6 +85,15 @@ typedef struct scsi_cdrom_t {
 
     mode_sense_pages_t ms_pages_default;
     mode_sense_pages_t ms_pages_changeable;
+
+    /* Not in the common block: a disc swapped for another, see scsi_cdrom_swap_in_progress(). */
+    uint64_t           transition_start;
+    int                swap_hold;
+
+    /* Phase-change Dual (PD) LUN state (kept after scsi_common_t prefix). */
+    void *             pd;
+    uint8_t            active_lun;
+    uint8_t            cd_prevent;
 } scsi_cdrom_t;
 #endif
 

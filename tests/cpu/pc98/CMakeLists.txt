@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.16)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(pc98_cpu_bus_tests C)
+    enable_testing()
+endif()
+include(../../test_ipo.cmake)
+add_executable(pc98_cpu_bus_tests ../pc98_bus_test.c
+    ../../../src/timer.c ../../../src/cpu/pc98_wait.c)
+target_include_directories(pc98_cpu_bus_tests PRIVATE ../../../src/include ../../../src/cpu)
+target_compile_features(pc98_cpu_bus_tests PRIVATE c_std_11)
+enable_test_ipo(pc98_cpu_bus_tests)
+add_test(NAME pc98_cpu_bus COMMAND pc98_cpu_bus_tests)

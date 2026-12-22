@@ -25,6 +25,8 @@
 #include <86box/fdc.h>
 #include <86box/keyboard.h>
 #include <86box/nvr.h>
+#include <86box/acpi.h>
+#include <86box/machine.h>
 #include <86box/plat_unused.h>
 #include <86box/sio.h>
 
@@ -63,6 +65,13 @@ typedef struct w83977_t {
     void         *kbc;
     serial_t     *uart[2];
     lpt_t        *lpt;
+    uint32_t      panswout; /* W83977_PANSWOUT_*: what the board wires PANSWOUT# to. */
+    uint8_t       kbwk_key[15];
+    uint8_t       kbwk_shift[15];
+    uint8_t       mswk_byte;
+    uint64_t      mswk_tsc;
+    uint8_t       mswk_button;
+    uint8_t       mswk_clicks;
 } w83977_t;
 
 static int next_id = 0;
@@ -350,19 +359,16 @@ w83977_fdc_handler(w83977_t *dev)
 {
     const uint8_t  global_enable = !!(dev->regs[0x22] & (1 << 0));
     const uint8_t  local_enable  = !!dev->ld_regs[0][0x30];
-    const uint16_t old_base      = dev->fdc_base;
 
     dev->fdc_base = 0x0000;
 
     if (global_enable && local_enable)
         dev->fdc_base = make_port(dev, 0) & 0xfff8;
 
-    if ((dev->id != 1) && ((dev->fdc_base != old_base) ||
-                           (dev->fdc_base == 0x0000)))
+    if (dev->id != 1)
         fdc_remove(dev->fdc);
 
-    if ((dev->id != 1) && (dev->fdc_base != old_base) &&
-        (dev->fdc_base >= 0x0100) && (dev->fdc_base <= 0x0ff8))
+    if ((dev->id != 1) && (dev->fdc_base >= 0x0100) && (dev->fdc_base <= 0x0ff8))
         fdc_set_base(dev->fdc, dev->fdc_base);
 }
 
@@ -475,20 +481,17 @@ w83977_serial_handler(w83977_t *dev, const int uart)
 static void
 w83977_nvr_handler(w83977_t *dev)
 {
-    uint8_t        local_enable = !!dev->ld_regs[6][0x30];
+    const uint8_t  local_enable = !!dev->ld_regs[4][0x30];
     const uint16_t old_base     = dev->nvr_base;
-
-    local_enable &= (((dev->ld_regs[6][0xf0] & 0xe0) == 0x80) ||
-                     ((dev->ld_regs[6][0xf0] & 0xe0) == 0xe0));
 
     dev->nvr_base = 0x0000;
 
     if (local_enable)
-        dev->nvr_base = make_port(dev, 6) & 0xfffe;
+        dev->nvr_base = make_port(dev, 4) & 0xfffe;
 
     if (dev->nvr_base != old_base) {
         if ((dev->id != 1) && dev->has_nvr && (old_base > 0x0000) && (old_base <= 0x0ffe))
-            nvr_at_handler(0, dev->nvr_base, dev->nvr);
+            nvr_at_handler(0, old_base, dev->nvr);
 
         if ((dev->id != 1) && dev->has_nvr && (dev->nvr_base > 0x0000) && (dev->nvr_base <= 0x0ffe))
             nvr_at_handler(1, dev->nvr_base, dev->nvr);
@@ -543,15 +546,15 @@ w83977_gpio_handler(w83977_t *dev, const int gpio)
     dev->gpio[gpio].base = 0x0000;
 
     if (local_enable)
-        dev->gpio[gpio].base = make_port(dev, gpio_no) & 0xfff8;
+        dev->gpio[gpio].base = make_port(dev, gpio_no);
 
     if (dev->gpio[gpio].base != old_base) {
-        if ((old_base >= 0x0100) && (old_base <= 0x0ff8))
-            io_removehandler(old_base, 0x0002,
+        if ((old_base >= 0x0100) && (old_base <= 0x0fff))
+            io_removehandler(old_base, 0x0001,
                              w83977_gpio_read, NULL, NULL, w83977_gpio_write, NULL, NULL, &(dev->gpio[gpio]));
 
-        if ((dev->gpio[gpio].base >= 0x0100) && (dev->gpio[gpio].base <= 0x0ff8))
-            io_sethandler(dev->gpio[gpio].base, 0x0002,
+        if ((dev->gpio[gpio].base >= 0x0100) && (dev->gpio[gpio].base <= 0x0fff))
+            io_sethandler(dev->gpio[gpio].base, 0x0001,
                           w83977_gpio_read, NULL, NULL, w83977_gpio_write, NULL, NULL, &(dev->gpio[gpio]));
     }
 }
@@ -563,6 +566,143 @@ w83977_state_change(w83977_t *dev, const uint8_t locked)
 
     if (dev->id != 1)
         fdc_3f1_enable(dev->fdc, !locked);
+}
+
+/* While CR E4 bit 2 arms the S1/S2 wake-up, the wake-up logic takes over
+   the clock and data lines of each device whose wake-up is enabled in CR E0,
+   as it does in soft-off with the keyboard controller unpowered: a byte the
+   keyboard controller holds the device off from sending (output buffer full
+   or interface disabled) reaches the wake-up logic instead. Otherwise a
+   sleeping system that has not read the first byte of a key or a mouse
+   packet would leave the rest of it, and the wake-up, stuck behind the
+   keyboard controller's inhibit, and the BIOS key and double click settings
+   could never wake it. Nothing documents this, but the ASUS P3V4X arms the
+   bit in _PTS with only those settings available. */
+static void
+w83977_wake_takeover(w83977_t *dev)
+{
+    const uint8_t *ld       = dev->ld_regs[0x0a];
+    uint8_t        channels = 0x00;
+
+    if ((dev->kbc == NULL) || (dev->type != W83977EF))
+        return;
+
+    if (ld[0xe4] & 0x04) {
+        if (ld[0xe0] & 0x40)
+            channels |= 0x01;
+        if (ld[0xe0] & 0x20)
+            channels |= 0x02;
+    }
+
+    kbc_at_set_wire_takeover(dev->kbc, channels);
+}
+
+/* The keyboard and mouse wake-up logic pulses PANSWOUT# (W83977EF-AW 8.6,
+   p. 74). How a board wires that pin is up to the board.
+
+   The pulse is for waking the system with VCC off, from soft-off or suspend
+   to RAM, where the logic runs on standby power. With VCC up, it only comes
+   when CR E4 bit 2 lets the CR E0 events wake the system from S1/S2, and
+   the event clears that bit. The W83977EF-AW datasheet marks the bit
+   reserved, but the later W83627HF documents it (CRE4, p. 164), and the
+   ASUS CUBX sets it in _PTS for S1 and clears it in _WAK. The CUBX BIOS
+   turns S1 into suspend to RAM if Setup asks for it, and does not set the
+   bit then. */
+static void
+w83977_panswout(w83977_t *dev, uint8_t sts)
+{
+    if (!(dev->ld_regs[0x0a][0xe4] & 0x04) && !(acpi_sleeping & SUS_NVR))
+        return;
+
+    dev->ld_regs[0x0a][0xe4] &= ~0x04;
+    dev->ld_regs[0x0a][0xe3] |= sts;
+    w83977_wake_takeover(dev);
+
+    /* The pulse lasts 0.5 to 1 second (tWKUPW, p. 127), a power button
+       press well short of the four second override. */
+    if (dev->panswout & W83977_PANSWOUT_LID)
+        acpi_gpe_event(ACPI_GPE_LID);
+    else if (dev->panswout & W83977_PANSWOUT_PWRBTN)
+        acpi_pwrbut_press();
+}
+
+#define W83977_MSWK_GAP_US 2000ULL
+
+/* The wake-up logic watches the keyboard and mouse lines (W83977EF-AW 8.6,
+   p. 74, and LD A CR E0-E3, p. 109-110):
+   - The keyboard wakes the system on any byte with KBXKEY (CR E0 bit 0) set,
+     otherwise when the bytes it has sent match the predetermined ones in the
+     Keyboard Wake-Up Data registers; a zero there is not compared. Index 0
+     is the newest byte: for its Space Bar setting the ASUS CUBX BIOS writes
+     29h to index 0 and F0h to index 1, the key's set 2 break code.
+   - The mouse wakes the system on any byte with MSXKEY (CR E0 bit 1) set,
+     otherwise on two clicks of the button that MSRKEY (CR E0 bit 4)
+     selects, without the mouse moving in between.
+
+   The datasheet does not say how the mouse logic finds the packets in what
+   the mouse sends, which includes its replies to commands (FAh, AAh 00h,
+   the ID) as well. The bytes of a packet follow each other at once, about
+   1 ms apart at 10 to 16.7 kHz, while packets and replies come at least a
+   sample interval (5 ms at the fastest rate) apart, so a byte after a gap
+   starts a new packet. */
+static void
+w83977_wire(void *priv, int channel, uint8_t val)
+{
+    w83977_t      *dev = (w83977_t *) priv;
+    const uint8_t *ld  = dev->ld_regs[0x0a];
+    uint8_t        button;
+    int            keys = 0;
+
+    if (channel == 1) {
+        memmove(&dev->kbwk_shift[1], &dev->kbwk_shift[0], sizeof(dev->kbwk_shift) - 1);
+        dev->kbwk_shift[0] = val;
+
+        if (!(ld[0xe0] & 0x40))
+            return;
+
+        if (!(ld[0xe0] & 0x01)) {
+            for (uint8_t i = 0; i < sizeof(dev->kbwk_key); i++) {
+                if (dev->kbwk_key[i] == 0x00)
+                    continue;
+                if (dev->kbwk_key[i] != dev->kbwk_shift[i])
+                    return;
+                keys++;
+            }
+            if (keys == 0)
+                return;
+        }
+
+        w83977_panswout(dev, 0x01);
+    } else {
+        if ((tsc - dev->mswk_tsc) > ((W83977_MSWK_GAP_US * TIMER_USEC) >> 32))
+            dev->mswk_byte = 0;
+        dev->mswk_tsc = tsc;
+
+        /* Follow the standard three-byte packets: the first byte has bit 3
+           set. */
+        if ((dev->mswk_byte == 0) && !(val & 0x08))
+            return;
+
+        if (dev->mswk_byte == 0) {
+            button = val & ((ld[0xe0] & 0x10) ? 0x02 : 0x01);
+            if (button && !dev->mswk_button)
+                dev->mswk_clicks++;
+            dev->mswk_button = button;
+        } else if (val != 0x00)
+            dev->mswk_clicks = 0;
+
+        dev->mswk_byte = (dev->mswk_byte + 1) % 3;
+
+        if (!(ld[0xe0] & 0x20))
+            return;
+
+        if (ld[0xe0] & 0x02) {
+            w83977_panswout(dev, 0x02);
+        } else if ((dev->mswk_byte == 0) && (dev->mswk_clicks >= 2)) {
+            dev->mswk_clicks = 0;
+            w83977_panswout(dev, 0x02);
+        }
+    }
 }
 
 static void
@@ -684,18 +824,20 @@ w83977_write(uint16_t port, uint8_t val, void *priv)
                         case 0xf0:
                             dev->ld_regs[dev->regs[7]][dev->cur_reg] = val;
 
-                            if ((valxor & 0x01) && (val & 0x01)) {
-                                const uint8_t reg_f2 = dev->ld_regs[dev->regs[7]][0xf2];
+                            if (valxor & 0x01) {
+                                if (val & 0x01) {
+                                    const uint8_t reg_f2 = dev->ld_regs[dev->regs[7]][0xf2];
 
-                                fdc_update_rwc(dev->fdc, 3, (reg_f2 & 0xc0) >> 6);
-                                fdc_update_rwc(dev->fdc, 2, (reg_f2 & 0x30) >> 4);
-                                fdc_update_rwc(dev->fdc, 1, (reg_f2 & 0x0c) >> 2);
-                                fdc_update_rwc(dev->fdc, 0, (reg_f2 & 0x03));
-                            } else {
-                                fdc_update_rwc(dev->fdc, 3, 0x00);
-                                fdc_update_rwc(dev->fdc, 2, 0x00);
-                                fdc_update_rwc(dev->fdc, 1, 0x00);
-                                fdc_update_rwc(dev->fdc, 0, 0x00);
+                                    fdc_update_rwc(dev->fdc, 3, (reg_f2 & 0xc0) >> 6);
+                                    fdc_update_rwc(dev->fdc, 2, (reg_f2 & 0x30) >> 4);
+                                    fdc_update_rwc(dev->fdc, 1, (reg_f2 & 0x0c) >> 2);
+                                    fdc_update_rwc(dev->fdc, 0, (reg_f2 & 0x03));
+                                } else {
+                                    fdc_update_rwc(dev->fdc, 3, 0x00);
+                                    fdc_update_rwc(dev->fdc, 2, 0x00);
+                                    fdc_update_rwc(dev->fdc, 1, 0x00);
+                                    fdc_update_rwc(dev->fdc, 0, 0x00);
+                                }
                             }
                             if (valxor & 0x0c) {
                                 fdc_clear_flags(dev->fdc, FDC_FLAG_PS2 | FDC_FLAG_PS2_MCA);
@@ -844,13 +986,17 @@ w83977_write(uint16_t port, uint8_t val, void *priv)
                                 w83977_nvr_handler(dev);
                             break;
                         case 0xf0:
-                            dev->ld_regs[dev->regs[7]][dev->cur_reg] = val;
+                            /* Bits 7-6 select bank 0, bank 1 (128 bytes of
+                               user RAM) or bank 2 (century, Alarm B and the
+                               "On-Now" registers at 40h-4Ch); a write cannot
+                               clear the lock bits 3-0. */
+                            dev->ld_regs[dev->regs[7]][dev->cur_reg] = (val & 0xcf) | (dev->ld_regs[4][0xf0] & 0x0f);
 
-                            if ((dev->id != 1) && dev->has_nvr && valxor) {
-                                nvr_lock_set(0x80, 0x20, !!(dev->ld_regs[6][dev->cur_reg] & 0x01), dev->nvr);
-                                nvr_lock_set(0xa0, 0x20, !!(dev->ld_regs[6][dev->cur_reg] & 0x02), dev->nvr);
-                                nvr_lock_set(0xc0, 0x20, !!(dev->ld_regs[6][dev->cur_reg] & 0x04), dev->nvr);
-                                nvr_lock_set(0xe0, 0x20, !!(dev->ld_regs[6][dev->cur_reg] & 0x08), dev->nvr);
+                            if ((dev->id != 1) && dev->has_nvr) {
+                                nvr_lock_set(0x80, 0x20, !!(dev->ld_regs[4][dev->cur_reg] & 0x01), dev->nvr);
+                                nvr_lock_set(0xa0, 0x20, !!(dev->ld_regs[4][dev->cur_reg] & 0x02), dev->nvr);
+                                nvr_lock_set(0xc0, 0x20, !!(dev->ld_regs[4][dev->cur_reg] & 0x04), dev->nvr);
+                                nvr_lock_set(0xe0, 0x20, !!(dev->ld_regs[4][dev->cur_reg] & 0x08), dev->nvr);
 
                                 nvr_bank_set(0, val >> 6, dev->nvr);
                             }
@@ -988,16 +1134,27 @@ w83977_write(uint16_t port, uint8_t val, void *priv)
                             break;
                         case 0xe0:
                             dev->ld_regs[dev->regs[7]][dev->cur_reg] = val & 0xf7;
+                            w83977_wake_takeover(dev);
                             break;
-                        case 0xe1: case 0xe2:
+                        case 0xe1:
                         case 0xfe: case 0xff:
                             dev->ld_regs[dev->regs[7]][dev->cur_reg] = val;
                             break;
+                        case 0xe2:
+                            /* Keyboard Wake-Up Data, at the index in CR E1. */
+                            if (dev->ld_regs[0x0a][0xe1] < sizeof(dev->kbwk_key))
+                                dev->kbwk_key[dev->ld_regs[0x0a][0xe1]] = val;
+                            break;
                         case 0xe4:
+                            /* Bit 2 is documented as reserved, but the ASUS CUBX SMM
+                               handler writes 04h and spins until it reads back as 04h
+                               before it will enter S1, so it must be read/write. It is
+                               the S1/S2 wake-up enable (see w83977_panswout()). */
                             if (dev->type == W83977EF)
-                                dev->ld_regs[dev->regs[7]][dev->cur_reg] = val & 0xf0;
+                                dev->ld_regs[dev->regs[7]][dev->cur_reg] = val & 0xf4;
                             else
                                 dev->ld_regs[dev->regs[7]][dev->cur_reg] = val;
+                            w83977_wake_takeover(dev);
                             break;
                         case 0xe5:
                             if (dev->type == W83977EF)
@@ -1080,6 +1237,11 @@ w83977_read(const uint16_t port, void *priv)
                     ret = (dev->type >> W83977_TYPE_SHIFT) & 0xff;
                 else
                     ret = dev->regs[dev->cur_reg];
+            } else if ((dev->regs[7] == 0x0a) && (dev->cur_reg == 0xe2)) {
+                if (dev->ld_regs[0x0a][0xe1] < sizeof(dev->kbwk_key))
+                    ret = dev->kbwk_key[dev->ld_regs[0x0a][0xe1]];
+                else
+                    ret = 0x00;
             } else if ((dev->regs[7] == 0x0a) && (dev->cur_reg == 0xe3)) {
                 ret = dev->ld_regs[dev->regs[7]][dev->cur_reg];
                 if (dev->type == W83977EF)
@@ -1226,6 +1388,13 @@ w83977_reset(void *priv)
     /* Logical device A: ACPI - not on W83977F */
     if (dev->type == W83977EF)
         dev->ld_regs[0x0a][0xe3] = 0x10;
+    memset(dev->kbwk_key, 0x00, sizeof(dev->kbwk_key));
+    memset(dev->kbwk_shift, 0x00, sizeof(dev->kbwk_shift));
+    dev->mswk_byte   = 0;
+    dev->mswk_button = 0;
+    dev->mswk_clicks = 0;
+    dev->mswk_tsc    = 0;
+    w83977_wake_takeover(dev);
 
     w83977_lpt_handler(dev);
     w83977_serial_handler(dev, 0);
@@ -1263,6 +1432,16 @@ w83977_reset(void *priv)
         w83977_gpio_handler(dev, i);
     }
 
+    if (machines[machine].init == machine_at_acerm21a_init)
+        /*
+           Acer M21A / AOpen DX2G+ GPIO2 jumpers (0x0702):
+           - Bit 1 (GP21): JP1 Acer/OEM (1 = Acer [default], 0 = OEM);
+           - Bit 4 (GP24): JP4 Password Security (0 = Bypass password [default],
+                           1 = Check password, which halts with "Password Violated"
+                           on fresh CMOS).
+         */
+        dev->gpio[1].pulldn = 0xef;
+
     dev->locked = 0;
 }
 
@@ -1283,25 +1462,26 @@ w83977_init(const device_t *info)
 
     dev->hefras    = info->local & W83977_370;
 
-    dev->id = next_id;
+    dev->id = (info->local & W83977_SECONDARY) ? 1 : next_id;
 
-    if (next_id == 1)
+    if (dev->id == 1)
         dev->hefras   ^= W83977_370;
     else
-        dev->fdc       = device_add(&fdc_at_smc_device);
+        dev->fdc       = device_add_params(&fdc_at_smc_device,
+                                           (void *) (FDC_FLAG_PNP | FDC_FLAG_W83977));
 
     if (info->local & W83977_UART_FORCE_SEC) {
         dev->uart[0]   = device_add_inst(&ns16550_device, 3);
         dev->uart[1]   = device_add_inst(&ns16550_device, 4);
     } else {
-        dev->uart[0]   = device_add_inst(&ns16550_device, (next_id << 1) + 1);
-        dev->uart[1]   = device_add_inst(&ns16550_device, (next_id << 1) + 2);
+        dev->uart[0]   = device_add_inst(&ns16550_device, (dev->id << 1) + 1);
+        dev->uart[1]   = device_add_inst(&ns16550_device, (dev->id << 1) + 2);
     }
 
     if (info->local & W83977_LPT_FORCE_SEC)
         dev->lpt       = device_add_inst(&lpt_port_device, 2);
     else
-        dev->lpt       = device_add_inst(&lpt_port_device, next_id + 1);
+        dev->lpt       = device_add_inst(&lpt_port_device, dev->id + 1);
 
     dev->type      = info->local & W83977_TYPE;
 
@@ -1311,6 +1491,8 @@ w83977_init(const device_t *info)
 
     if (dev->has_nvr && (dev->id != 1)) {
         dev->nvr = device_add_params(&nvr_at_device, (void *) (uintptr_t) NVR_AT_ZERO_DEFAULT);
+        /* The NVR installs itself at 70h. */
+        dev->nvr_base = 0x0070;
 
         nvr_bank_set(0, 0, dev->nvr);
     }
@@ -1324,6 +1506,11 @@ w83977_init(const device_t *info)
         case W83977_PHOENIX:
             dev->kbc = device_add_params(&kbc_at_device, (void *) (KBC_VEN_PHOENIX | 0x00041900));
             break;
+    }
+
+    if ((dev->kbc != NULL) && (dev->type == W83977EF)) {
+        dev->panswout = info->local & (W83977_PANSWOUT_LID | W83977_PANSWOUT_PWRBTN);
+        kbc_at_set_wire_hook(dev->kbc, w83977_wire, dev);
     }
 
     for (int i = 0; i < 3; i++) {

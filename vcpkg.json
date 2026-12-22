@@ -19,7 +19,9 @@
         "rtmidi",
         "libslirp",
         "fluidsynth",
-        "libsndfile"
+        "libsndfile",
+        "libarchive",
+        "libiconv"
     ],
     "features": {
         "qt-ui": {

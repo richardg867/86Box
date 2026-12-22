@@ -11,18 +11,14 @@
  * Authors: Sarah Walker, <https://pcem-emulator.co.uk/>
  *          Miran Grca, <mgrca8@gmail.com>
  *          win2kgamer
+ *          mr b0nk 500, <b0nk@b0nk.xyz>
  *
  *          Copyright 2010-2020 Sarah Walker.
  *          Copyright 2016-2025 Miran Grca.
  *          Copyright      2026 win2kgamer
+ *          Copyright      2026 mr b0nk 500
  */
 
-/*
- * TODO:
- * - Implement the 16-bit recording daughterboard for the GUS Classic: this has
- *   a CS4231 codec and can be jumpered for the following addresses: 530h, 604h,
- *   E80h or F40h. IRQ (3/4/5/6/7/9) and DMA (1/2/3) are also jumpered.
- */
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -41,9 +37,9 @@
 #include <86box/nmi.h>
 #include <86box/gameport.h>
 #include <86box/pic.h>
+#include <86box/timer.h>
 #include <86box/sound.h>
 #include "cpu.h"
-#include <86box/timer.h>
 #include <86box/snd_ad1848.h>
 #include <86box/snd_sb.h>
 #include <86box/snd_sb_dsp.h>
@@ -63,6 +59,9 @@
 #define GUS_PNP_NOCD  "roms/sound/gravis/GRAVNOCD.ROM" /* Gravis UltraSound PnP ROM, ATAPI CD-ROM disabled */
 #define GUS_COMPAQ_N  "roms/sound/gravis/COMPNEW.ROM" /* Compaq/STB UltraSound 32 ROM */
 #define IW_SAMPLE_ROM "roms/sound/gravis/IWROM.BIN" /* 1MB InterWave sample ROM */
+
+#define GUS_REC_SAFEFTY_MARGIN 4096
+#define GUS_REC_MAX_MARGIN (GUS_REC_SAFEFTY_MARGIN * 2)
 
 #ifdef ENABLE_GUS_LOG
 int gus_do_log = ENABLE_GUS_LOG;
@@ -144,6 +143,11 @@ typedef struct ics2101_t {
 typedef struct gus_t {
     int reset;
 
+    void       *src_snd;
+    void       *src_codec; /* the GUS MAX, InterWave and daughter card codec */
+    void       *line_mon; /* the mixer playing the line in */
+    const int  *clock;
+
     int      global;
     uint32_t addr;
     uint32_t dmaaddr;
@@ -187,6 +191,7 @@ typedef struct gus_t {
 
     pc_timer_t samp_timer;
     uint64_t   samp_latch;
+    uint64_t   samp_latch_cur; /* period the sample timer runs at */
 
     uint8_t *ram;
     uint8_t *rom;
@@ -228,6 +233,7 @@ typedef struct gus_t {
     uint8_t ad_data;
     uint8_t ad_timer_ctrl;
 
+    midi_tx_t midi_tx;
     uint8_t midi_ctrl;
     uint8_t midi_status;
     uint8_t midi_queue[64];
@@ -253,6 +259,7 @@ typedef struct gus_t {
     void   *gameport;
 
     uint8_t max_ctrl;
+    uint8_t daughter; /* 16-bit recording daughter card (CS4231) fitted */
 
     ad1848_t ad1848;
 
@@ -266,13 +273,32 @@ typedef struct gus_t {
     uint16_t cur_codec_addr;
     uint8_t  dmaover;
 
-    /* GUS ADC stub */
+    /* GUS ADC */
     uint8_t    adc_srate;
     uint8_t    adc_ctrl;
     uint16_t   adc_freq;
     uint8_t    adc_irq;
     double     inputlatch;
     pc_timer_t sample_timer;
+    uint8_t    rec_dma_ff;
+    uint16_t   rec_dma_data;
+    int     record_pos_read;
+    int     record_pos_write_mic;
+    int     record_phase_mic;
+    int     record_denom_mic;
+    int     record_rate_mic;
+    int32_t record_prev_l_mic;
+    int32_t record_prev_r_mic;
+    int     record_prev_valid_mic;
+    int     record_aa_active_mic;
+    double  record_aa_b0_mic;
+    double  record_aa_b1_mic;
+    double  record_aa_b2_mic;
+    double  record_aa_a1_mic;
+    double  record_aa_a2_mic;
+    double  record_aa_z1_mic[2];
+    double  record_aa_z2_mic[2];
+    int16_t record_buffer[0x10000];
 
     /* GUS PnP */
     void     *pnp_card;
@@ -353,6 +379,20 @@ int gusfreqs[] = {
     23746, 22866, 22050, 21289, 20580, 19916, 19293
 };
 
+/* The GF1 mixes at a rate that drops with the number of active voices (the
+   InterWave's enhanced mode stays at 44.1 kHz), and its source runs at it. */
+static void
+gus_update_samp_rate(gus_t *gus)
+{
+    double rate = 44100.0;
+
+    if ((gus->voices >= 14) && !((gus->type == GUS_INTERWAVE) && gus->iw_enhanced))
+        rate = (double) gusfreqs[gus->voices - 14];
+
+    gus->samp_latch = (uint64_t) (TIMER_USEC * (1000000.0 / rate));
+    sound_source_set_rate(gus->src_snd, rate);
+}
+
 double vol16bit[4096];
 
 double ics2101_att[128];
@@ -362,6 +402,7 @@ double ics2101_pan[] = { 0.35481, 0.35481, 0.35481, 0.37584, 0.47315, 0.53088, 0
                          0.74989, 0.79433, 0.84140, 0.89125, 0.94406, 1.00000, 1.00000, 1.00000 };
 
 static double iw_vols_5bits_master_gain[32];
+static double iw_input_gain_vols_4bits[16];
 
 void    gus_write(uint16_t addr, uint8_t val, void *priv);
 uint8_t gus_read(uint16_t addr, void *priv);
@@ -373,6 +414,7 @@ gus_update_int_status(gus_t *gus)
     int midi_irq_pending  = 0;
     int intr_pending      = 0;
     int midi_intr_pending = 0;
+    int codec_irq_active  = 0;
 
     gus->irqstatus &= ~0x60;
     gus->irqstatus2 = 0xE0;
@@ -420,10 +462,13 @@ gus_update_int_status(gus_t *gus)
             midi_intr_pending = 0;
     }
 
+    if (gus->type == GUS_MAX || gus->type == GUS_INTERWAVE)
+        codec_irq_active = (gus->ad1848.regs[24] & 0x70) ? 1 : 0;
+
     if (gus->irq != -1) {
         if (intr_pending)
             picint(1 << gus->irq);
-        else
+        else if (!codec_irq_active)
             picintc(1 << gus->irq);
     }
 
@@ -454,28 +499,64 @@ gus_midi_update_int_status(gus_t *gus)
     gus_update_int_status(gus);
 }
 
+static void
+gus_midi_tx_complete(void *priv)
+{
+    gus_t *gus = priv;
+
+    gus->midi_status |= MIDI_INT_TRANSMIT;
+    gus_midi_update_int_status(gus);
+}
+
+static void
+gus_record_resync(gus_t *gus)
+{
+    int pos = (gus->record_pos_write_mic - GUS_REC_SAFEFTY_MARGIN) & 0xFFFF;
+
+    gus->record_pos_read = pos;
+
+    for (int i = 0; i < GUS_REC_SAFEFTY_MARGIN; i++) {
+        gus->record_buffer[pos] = 0;
+        pos                     = (pos + 1) & 0xFFFF;
+    }
+}
+
 void
 gus_input_poll(void *priv)
 {
     gus_t   *gus = (gus_t *) priv;
-    int dma_result;
+    uint32_t dma_result;
 
     timer_advance_u64(&gus->sample_timer, (uint64_t) gus->inputlatch);
 
     if (gus->adc_ctrl & 0x01) {
+        dma_set_drq(gus->dma2, 1);
+        const int diff = (int) (int16_t) (gus->record_pos_write_mic - gus->record_pos_read);
+        if ((diff <= 0) || (diff > GUS_REC_MAX_MARGIN))
+            gus_record_resync(gus);
+
         if (gus->adc_ctrl & 0x02) {
             if (gus->adc_ctrl & 0x04)
-                dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? 0x0000 : 0x8080);
+                dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? (((gus->record_buffer[gus->record_pos_read] >> 8) & 0xff) | (gus->record_buffer[gus->record_pos_read + 1] & 0xff00)) ^ 0x8080 : ((gus->record_buffer[gus->record_pos_read] >> 8) & 0xff) | (gus->record_buffer[gus->record_pos_read + 1] & 0xff00));
             else {
-                dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? 0x00 : 0x80);
-                dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? 0x00 : 0x80);
+                dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? (gus->record_buffer[gus->record_pos_read] >> 8) ^ 0x80 : (gus->record_buffer[gus->record_pos_read] >> 8));
+                dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? (gus->record_buffer[gus->record_pos_read + 1] >> 8) ^ 0x80 : (gus->record_buffer[gus->record_pos_read + 1] >> 8));
             }
         } else {
-            if (gus->adc_ctrl & 0x04)
-                dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? 0x0000 : 0x0080);
-            else
-                dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? 0x00 : 0x80);
+            if (gus->adc_ctrl & 0x04) {
+                if (gus->rec_dma_ff) {
+                    gus->rec_dma_data |= (gus->record_buffer[gus->record_pos_read] & 0xff00);
+                    dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? gus->rec_dma_data ^ 0x8080 : gus->rec_dma_data);
+                } else {
+                    gus->rec_dma_data = (gus->record_buffer[gus->record_pos_read] >> 8) & 0xff;
+                    dma_result = 0;
+                }
+            } else
+                dma_result = dma_channel_write(gus->dma2, (gus->adc_ctrl & 0x80) ? (gus->record_buffer[gus->record_pos_read] >> 8) ^ 0x80 : (gus->record_buffer[gus->record_pos_read] >> 8));
+            gus->rec_dma_ff = !gus->rec_dma_ff;
         }
+        gus->record_pos_read += 2;
+        gus->record_pos_read &= 0xFFFF;
         if (dma_result & DMA_OVER) {
             gus->adc_ctrl &= 0xfe;
             gus->irqstatus |= 0x80;
@@ -483,6 +564,7 @@ gus_input_poll(void *priv)
             gus_log(gus->log, "ADC DMA complete, firing IRQ\n");
             timer_disable(&gus->sample_timer);
         }
+        dma_set_drq(gus->dma2, 0);
     } else {
         timer_disable(&gus->sample_timer);
     }
@@ -504,7 +586,7 @@ gus_gp_write(uint16_t addr, uint8_t val, void *priv)
                 if (gus->reg_ctrl & 0x08) {
                     if (gus->sb_nmi)
                         nmi_raise();
-                    else
+                    else if (gus->irq_midi != -1)
                         picint(1 << gus->irq_midi);
                 }
                 gus->usrr |= 0x08;
@@ -514,7 +596,7 @@ gus_gp_write(uint16_t addr, uint8_t val, void *priv)
                 if (gus->reg_ctrl & 0x10) {
                     if (gus->sb_nmi)
                         nmi_raise();
-                    else
+                    else if (gus->irq_midi != -1)
                         picint(1 << gus->irq_midi);
                 }
                 gus->usrr |= 0x20;
@@ -537,7 +619,7 @@ gus_gp_read(uint16_t addr, void *priv)
                 if (gus->reg_ctrl & 0x08) {
                     if (gus->sb_nmi)
                         nmi_raise();
-                    else
+                    else if (gus->irq_midi != -1)
                         picint(1 << gus->irq_midi);
                 }
                 ret = gus->gp1_out;
@@ -547,7 +629,7 @@ gus_gp_read(uint16_t addr, void *priv)
                 if (gus->reg_ctrl & 0x10) {
                     if (gus->sb_nmi)
                         nmi_raise();
-                    else
+                    else if (gus->irq_midi != -1)
                         picint(1 << gus->irq_midi);
                 }
                 ret = gus->gp2_out;
@@ -593,10 +675,11 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
         case 0x300: /*MIDI control*/
             old            = gus->midi_ctrl;
             gus->midi_ctrl = val;
-            gus->uart_out  = 1;
+            gus->uart_out  = ((val & 3) != 3);
 
             if ((val & 3) == 3) { /*Master reset*/
                 gus->uart_in     = 0;
+                midi_tx_reset(&gus->midi_tx);
                 gus->midi_status = 0;
                 gus->midi_r      = 0;
                 gus->midi_w      = 0;
@@ -609,14 +692,14 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
             gus_midi_update_int_status(gus);
             break;
         case 0x301: /*MIDI data*/
+            if (!gus->uart_out || !midi_tx_ready(&gus->midi_tx))
+                break;
             gus->midi_data = val;
-            if (gus->uart_out) {
-                midi_raw_out_byte(val);
-            }
-            if (gus->latch_enable & 0x20) {
+            midi_tx_write(&gus->midi_tx, val);
+            gus->midi_status &= ~MIDI_INT_TRANSMIT;
+            if (gus->latch_enable & 0x20)
                 gus->midi_status |= MIDI_INT_RECEIVE;
-            } else
-                gus->midi_status |= MIDI_INT_TRANSMIT;
+            gus_midi_update_int_status(gus);
             break;
         case 0x302: /*Voice select*/
             gus->voice = val & 31;
@@ -628,9 +711,6 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
             break;
         case 0x304: /*Global low*/
             switch (gus->global) {
-                case 0: /*Voice control*/
-                    gus->ctrl[gus->voice] = val;
-                    break;
                 case 1: /*Frequency control*/
                     gus->freq[gus->voice] = (gus->freq[gus->voice] & 0xFF00) | val;
                     break;
@@ -688,6 +768,7 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
                         gus->r_offset[gus->voice] = val | (gus->r_offset[gus->voice] & 0xFF00);
                         gus->pan_r[gus->voice] = 0xFFF - (gus->r_offset[gus->voice] >> 4);
                     }
+                    break;
 
                 case 0x11: /* Synthesizer Effects Address High */
                     if (gus->type == GUS_INTERWAVE)
@@ -732,7 +813,7 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
                     break;
 
                 case 0x43: /*Address low*/
-                    if (gus->type == GUS_INTERWAVE && gus->iw_enhanced)
+                    if (gus->type == GUS_INTERWAVE)
                         gus->addr = (gus->addr & 0xFFFF00) | val;
                     else
                         gus->addr = (gus->addr & 0xFFF00) | val;
@@ -877,20 +958,16 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
                         gus->voices = 14;
                     if (gus->type != GUS_INTERWAVE)
                         gus->global = val;
-                    if ((gus->voices < 14) || (gus->type == GUS_INTERWAVE && gus->iw_enhanced))
-                        gus->samp_latch = (uint64_t) (TIMER_USEC * (1000000.0 / 44100.0));
-                    else
-                        gus->samp_latch = (uint64_t) (TIMER_USEC *
-                                                      (1000000.0 / gusfreqs[gus->voices - 14]));
+                    gus_update_samp_rate(gus);
                     break;
 
                 case 0x10: /* Synthesizer Upper Address */
                     if (gus->type == GUS_INTERWAVE) {
                         gus->synth_upper[gus->voice] = val;
-                        gus->start[gus->voice]  = (gus->start[gus->voice] & 0x7FFFFFFF) | ((val & 0x03) << 31);
-                        gus->end[gus->voice]  = (gus->end[gus->voice] & 0x7FFFFFFF) | ((val & 0x03) << 31);
-                        gus->cur[gus->voice]  = (gus->cur[gus->voice] & 0x7FFFFFFF) | ((val & 0x03) << 31);
-                        gus->effects_addr[gus->voice] = (gus->effects_addr[gus->voice] & 0x7FFFFFFF) | ((val & 0x03) << 31);
+                        gus->start[gus->voice]  = (gus->start[gus->voice] & 0x7FFFFFFF) | ((uint64_t) (val & 0x03) << 31);
+                        gus->end[gus->voice]  = (gus->end[gus->voice] & 0x7FFFFFFF) | ((uint64_t) (val & 0x03) << 31);
+                        gus->cur[gus->voice]  = (gus->cur[gus->voice] & 0x7FFFFFFF) | ((uint64_t) (val & 0x03) << 31);
+                        gus->effects_addr[gus->voice] = (gus->effects_addr[gus->voice] & 0x7FFFFFFF) | ((uint64_t) (val & 0x03) << 31);
                     }
                     break;
                 case 0x11: /* Synthesizer Effects Address High */
@@ -942,7 +1019,7 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
                         }
                         gus_log(gus->log, "Synth mode changed, currently in %s mode\n", gus->iw_enhanced ? "Enhanced" : "Compatibility");
                         if (gus->iw_enhanced)
-                            gus->samp_latch = (uint64_t) (TIMER_USEC * (1000000.0 / 44100.0));
+                            gus_update_samp_rate(gus);
                     }
                     break;
                 case 0x1a: /* Synthesizer LFO Base Address */
@@ -1119,13 +1196,13 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
                     break;
 
                 case 0x43: /*Address low*/
-                    if (gus->type == GUS_INTERWAVE && gus->iw_enhanced)
+                    if (gus->type == GUS_INTERWAVE)
                         gus->addr = (gus->addr & 0xff00ff) | (val << 8);
                     else
                         gus->addr = (gus->addr & 0xf00ff) | (val << 8);
                     break;
                 case 0x44: /*Address high*/
-                    if (gus->type == GUS_INTERWAVE && gus->iw_enhanced)
+                    if (gus->type == GUS_INTERWAVE)
                         gus->addr = (gus->addr & 0x00ffff) | ((val << 16) & 0xff0000);
                     else
                         gus->addr = (gus->addr & 0x0ffff) | ((val << 16) & 0xf0000);
@@ -1166,6 +1243,7 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
                     /* This is the ADC equivalent of index 41h DMA Control and is relied on by MegaEM 3.x */
                     gus->adc_ctrl = val;
                     gus->adc_ctrl &= ~0x40;
+                    gus->rec_dma_ff = 0;
                     if (val & 1)
                         timer_set_delay_u64(&gus->sample_timer, (uint64_t) gus->inputlatch);
                     gus_log(gus->log, "GUS DMA Control write! new val = %02X\n", val);
@@ -1300,17 +1378,14 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
             break;
         case 0x307: /*DRAM access*/
             if (gus->addr < gus->gus_end_ram) {
+                uint32_t gus_addr_mask = (gus->type == GUS_INTERWAVE && gus->iw_enhanced) ? 0xffffff : 0xfffff;
                 if (gus->type == GUS_INTERWAVE && gus->lmc_ctrl & 0x08)
-                    gus->ram[gus->addr] = val ^ 0x80;
+                    gus->ram[gus->addr & gus_addr_mask] = val ^ 0x80;
                 else
-                    gus->ram[gus->addr] = val;
+                    gus->ram[gus->addr & gus_addr_mask] = val;
             }
             if (gus->lmc_ctrl & 1)
                 gus->addr++;
-            if (gus->type == GUS_INTERWAVE && gus->iw_enhanced)
-                gus->addr &= (gus->gus_end_ram - 1);
-            else
-                gus->addr &= 0xfffff;
             gus_log(gus->log, "GUS write: port = %04X, val = %02X, gus_addr = %08X\n", addr, val, gus->addr);
             break;
         case 0x208:
@@ -1350,6 +1425,14 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
 
         case 0x200:
             gus->latch_enable = val;
+            /* Line out disable bit also mutes CD audio */
+            if (gus->type == GUS_MAX || gus->type == GUS_INTERWAVE || gus->daughter) {
+                if (val & 0x02) {
+                    gus->ad1848.cd_vol_l = 0;
+                    gus->ad1848.cd_vol_r = 0;
+                } else
+                    ad1848_update_cd_vol(&gus->ad1848);
+            }
             break;
 
         case 0x20b:
@@ -1399,6 +1482,8 @@ gus_write(uint16_t addr, uint8_t val, void *priv)
                             ad1848_setdma(&gus->ad1848, gus->dma2);
                             if (gus->dma2 != gus->dma)
                                 ad1848_setdma2(&gus->ad1848, gus->dma);
+                            else
+                                ad1848_setdma2(&gus->ad1848, 4);
                         }
 
                         /* Bit 7 of this register fires/clears the secondary IRQ when in combine IRQs mode */
@@ -2053,38 +2138,40 @@ gus_read(uint16_t addr, void *priv)
             break;
 
         case 0x307: /*DRAM access*/
+        {
+            uint32_t addr8 = gus->addr;
             if (gus->type == GUS_INTERWAVE && gus->iw_enhanced && !(gus->lmc_ctrl & 0x02)) {
-                gus->addr &= (gus->gus_end_ram - 1);
-                switch (gus->addr & 0xc00000) {
+                addr8 &= (gus->gus_end_ram - 1);
+                switch (addr8 & 0xc00000) {
                     case 0:
-                        gus->addr &= gus->iw_bank_mask[0];
+                        addr8 &= gus->iw_bank_mask[0];
                         break;
                     case 0x400000:
                         if (!gus->iw_bank_mask[1])
-                            gus->addr = gus->gus_end_ram;
+                            addr8 = gus->gus_end_ram;
                         else
-                            gus->addr &= (0x400000 | gus->iw_bank_mask[1]);
+                            addr8 &= (0x400000 | gus->iw_bank_mask[1]);
                         break;
                     case 0x800000:
                         if (!gus->iw_bank_mask[2])
-                            gus->addr = gus->gus_end_ram;
+                            addr8 = gus->gus_end_ram;
                         else
-                            gus->addr &= (0x800000 | gus->iw_bank_mask[2]);
+                            addr8 &= (0x800000 | gus->iw_bank_mask[2]);
                         break;
                     case 0xc00000:
                         if (!gus->iw_bank_mask[3])
-                            gus->addr = gus->gus_end_ram;
+                            addr8 = gus->gus_end_ram;
                         else
-                            gus->addr &= (0xc00000 | gus->iw_bank_mask[3]);
+                            addr8 &= (0xc00000 | gus->iw_bank_mask[3]);
                         break;
                 }
             }
             else if (!(gus->lmc_ctrl & 0x02))
-                gus->addr &= 0xfffff;
-            if (gus->type == GUS_INTERWAVE && gus->lmc_ctrl & 0x02  && gus->addr <= gus->gus_end_rom)
-                val = gus->rom[gus->addr];
-            else if ((gus->iw_enhanced && gus->addr < gus->gus_end_ram) || (!gus->iw_mem_512 && gus->addr < gus->gus_end_ram) || (!gus->iw_enhanced && gus->iw_mem_512 && gus->addr < 0x80000))
-                val = gus->ram[gus->addr];
+                addr8 &= 0xfffff;
+            if (gus->type == GUS_INTERWAVE && gus->lmc_ctrl & 0x02  && addr8 <= gus->gus_end_rom)
+                val = gus->rom[addr8];
+            else if ((gus->iw_enhanced && addr8 < gus->gus_end_ram) || (!gus->iw_mem_512 && addr8 < gus->gus_end_ram) || (!gus->iw_enhanced && gus->iw_mem_512 && addr8 < 0x80000))
+                val = gus->ram[addr8];
             else
                 val = 0;
             if (gus->lmc_ctrl & 1)
@@ -2094,6 +2181,7 @@ gus_read(uint16_t addr, void *priv)
             else
                 gus_log(gus->log, "GUS read: port = %04X, val = %02X, gus_addr = %08X\n", addr, val, gus->addr);
             return val;
+        }
         case 0x309:
             gus_log(gus->log, "GUS read: port = %04X, val = %02X\n", addr, 0);
             return 0;
@@ -2235,22 +2323,27 @@ gus_poll_timer_2(void *priv)
     gus_update_int_status(gus);
 }
 
+/* The source runs at the GF1 rate (gus_update_samp_rate()): one GF1 sample
+   per output sample. */
 static void
 gus_update(gus_t *gus)
 {
-    for (; gus->pos < sound_pos_global; gus->pos++) {
-        if (gus->out_l < -32768)
+    for (; gus->pos < SOUND_CLOCK(gus->clock, sound_pos_global); gus->pos++) {
+        const double l = gus->out_l;
+        const double r = gus->out_r;
+
+        if (l < -32768.0)
             gus->buffer[0][gus->pos] = -32768;
-        else if (gus->out_l > 32767)
+        else if (l > 32767.0)
             gus->buffer[0][gus->pos] = 32767;
         else
-            gus->buffer[0][gus->pos] = gus->out_l;
-        if (gus->out_r < -32768)
+            gus->buffer[0][gus->pos] = (int16_t) l;
+        if (r < -32768.0)
             gus->buffer[1][gus->pos] = -32768;
-        else if (gus->out_r > 32767)
+        else if (r > 32767.0)
             gus->buffer[1][gus->pos] = 32767;
         else
-            gus->buffer[1][gus->pos] = gus->out_r;
+            gus->buffer[1][gus->pos] = (int16_t) r;
     }
 }
 
@@ -2280,7 +2373,15 @@ gus_poll_wave(void *priv)
 
     gus_update(gus);
 
-    timer_advance_u64(&gus->samp_timer, gus->samp_latch);
+    /* The guest changes the period by changing the voice count, and the source
+       follows it. Re-phase the timer then: on the source's period, at a phase
+       where both timers are due on the same integer timestamp, they swap order
+       on every tick, which makes gus_update() write two samples, then none. */
+    if (gus->samp_latch != gus->samp_latch_cur) {
+        gus->samp_latch_cur = gus->samp_latch;
+        timer_advance_u64(&gus->samp_timer, sound_source_phase_delay(gus->src_snd, &gus->samp_timer, gus->samp_latch));
+    } else
+        timer_advance_u64(&gus->samp_timer, gus->samp_latch);
 
     gus->out_l = gus->out_r = 0;
 
@@ -2408,7 +2509,7 @@ gus_poll_wave(void *priv)
     for (uint8_t d = 0; d < 32; d++) {
         uint8_t mulaw = (gus->type == GUS_INTERWAVE && gus->iw_enhanced && (gus->synth_mode[d] & 0x40)) ? 1 : 0;
         if (!(gus->ctrl[d] & 3) && (gus->type != GUS_INTERWAVE || !gus->iw_enhanced || !(gus->synth_mode[d] & 0x02))) {
-            uint16_t tempfreq = gus->freq[d];
+            int16_t tempfreq = gus->freq[d];
             if (gus->ctrl[d] & 4) {
                 addr = gus->cur[d] >> 9;
                 if (gus->type == GUS_INTERWAVE && gus->iw_enhanced)
@@ -2416,9 +2517,12 @@ gus_poll_wave(void *priv)
                 else
                     addr = (addr & 0xC0000) | ((addr << 1) & 0x3FFFE);
                 if (gus->type == GUS_INTERWAVE && gus->iw_enhanced && (gus->synth_global & 0x02)) {
-                    if (gus->lfo_freq[d] & 0x80)
-                        tempfreq -= (gus->lfo_freq[d] & 0x7f);
-                    else
+                    if (gus->lfo_freq[d] & 0x80) {
+                        if ((tempfreq - (gus->lfo_freq[d] & 0x7f)) < 1)
+                            tempfreq = 1;
+                        else
+                            tempfreq -= (gus->lfo_freq[d] & 0x7f);
+                    } else
                         tempfreq += (gus->lfo_freq[d] & 0x7f);
                 }
                 if (!(tempfreq >> 10)) {
@@ -2458,9 +2562,12 @@ gus_poll_wave(void *priv)
                     v = 0x0000;
             } else {
                 if (gus->type == GUS_INTERWAVE && gus->iw_enhanced && (gus->synth_global & 0x02)) {
-                    if (gus->lfo_freq[d] & 0x80)
-                        tempfreq -= (gus->lfo_freq[d] & 0x7f);
-                    else
+                    if (gus->lfo_freq[d] & 0x80) {
+                        if ((tempfreq - (gus->lfo_freq[d] & 0x7f)) < 1)
+                            tempfreq = 1;
+                        else
+                            tempfreq -= (gus->lfo_freq[d] & 0x7f);
+                    } else
                         tempfreq += (gus->lfo_freq[d] & 0x7f);
                 }
                 if (!(tempfreq >> 10)) {
@@ -2521,7 +2628,7 @@ gus_poll_wave(void *priv)
             else
                 v = (int16_t) (float) (v) *24.0 * vol16bit[(temp_rcur >> 10) & 4095];
 
-            if (gus->type == GUS_INTERWAVE && (gus->synth_mode[gus->voice] & 0x20)) {
+            if (gus->type == GUS_INTERWAVE && (gus->synth_mode[d] & 0x20)) {
                 gus->out_l += (v * vol16bit[gus->pan_l[d]]);
                 gus->out_r += (v * vol16bit[gus->pan_r[d]]);
 
@@ -2683,81 +2790,440 @@ gus_ics2101_filter(void *priv, int channel, double *out_l, double *out_r)
     *out_r = master_r;
 }
 
+#define GUS_RECORD_CLAMP(x) (((x) < -32768) ? -32768 : (((x) > 32767) ? 32767 : (x)))
+
+/* filter when freq < capture rate */
+#define GUS_RECORD_ANTIALIAS 1
+
+/* nyquist anti alias */
+#define GUS_RECORD_AA_NYQ 0.9
+
+/* audio filter called on filter rate change */
+static void
+gus_record_aa_design(gus_t *gus, int out_rate, int in_rate)
+{
+    const double fc    = (GUS_RECORD_AA_NYQ * 0.5) * ((double) out_rate);
+    const double w0    = (2.0 * M_PI * fc) / ((double) in_rate);
+    const double cw    = cos(w0);
+    const double sw    = sin(w0);
+    const double alpha = sw / (2.0 * 0.70710678118654752);
+    const double a0    = 1.0 + alpha;
+
+    gus->record_aa_b0_mic = ((1.0 - cw) / 2.0) / a0;
+    gus->record_aa_b1_mic = (1.0 - cw) / a0;
+    gus->record_aa_b2_mic = gus->record_aa_b0_mic;
+    gus->record_aa_a1_mic = (-2.0 * cw) / a0;
+    gus->record_aa_a2_mic = (1.0 - alpha) / a0;
+}
+
+static double
+gus_record_aa_step(gus_t *gus, int ch, double x)
+{
+    const double y = (gus->record_aa_b0_mic * x) + gus->record_aa_z1_mic[ch];
+
+    gus->record_aa_z1_mic[ch] = (gus->record_aa_b1_mic * x) - (gus->record_aa_a1_mic * y)
+                                + gus->record_aa_z2_mic[ch];
+    gus->record_aa_z2_mic[ch] = (gus->record_aa_b2_mic * x) - (gus->record_aa_a2_mic * y);
+
+    return y;
+}
+
+static void
+gus_put_buffer(int16_t *host, int16_t *line, int len, void *priv)
+{
+    gus_t                *gus = (gus_t *) priv;
+
+    /* divisor is rate capture device opened at*/
+    const int cap_rate = sound_backend_input_get_rate();
+    const int denom    = (cap_rate > 0) ? cap_rate : SOUND_FREQ;
+    const int rate = gus->adc_freq;
+
+    int c;
+    int gain_l;
+    int gain_r;
+    int sel_l_mic, sel_l_linel;
+    int sel_r_mic, sel_r_liner;
+    int interp;
+    int filt;
+
+    /* freq is 0 until the guest programs a rate  */
+    if (rate <= 0)
+        return;
+
+    if ((denom != gus->record_denom_mic) || (rate != gus->record_rate_mic)) {
+        gus->record_denom_mic      = denom;
+        gus->record_rate_mic       = rate;
+        gus->record_phase_mic      = 0;
+        gus->record_prev_l_mic     = 0;
+        gus->record_prev_r_mic     = 0;
+        gus->record_prev_valid_mic = 0;
+
+        gus->record_aa_z1_mic[0] = 0.0;
+        gus->record_aa_z1_mic[1] = 0.0;
+        gus->record_aa_z2_mic[0] = 0.0;
+        gus->record_aa_z2_mic[1] = 0.0;
+        gus->record_aa_active_mic = 0;
+
+#if GUS_RECORD_ANTIALIAS
+        /* only when decimating */
+        if (rate < denom) {
+            gus_record_aa_design(gus, rate, denom);
+            gus->record_aa_active_mic = 1;
+        }
+#endif
+    }
+
+    interp = (rate != denom);
+    filt   = gus->record_aa_active_mic;
+
+    gain_l = 8;
+    gain_r = 8;
+
+    sel_l_mic = sel_r_mic = 0;
+    sel_l_linel = sel_r_liner = 0;
+
+    sel_l_mic = sel_r_mic = (gus->latch_enable & 0x04) ? 1 : 0;
+    sel_l_linel = sel_r_liner = !(gus->latch_enable & 0x01) ? 1 : 0;
+
+    for (c = 0; c < len * 2; c += 2) {
+        const int32_t cap_l = (int32_t) line[c];
+        const int32_t cap_r = (int32_t) line[c + 1];
+
+        /* mic is the host's input, mixed to mono. truncating division for dc symmetry */
+        const int32_t mic = ((int32_t) host[c] + (int32_t) host[c + 1]) / 2;
+
+        int32_t mix_l = (mic * sel_l_mic) + (cap_l * sel_l_linel);
+        int32_t mix_r = (mic * sel_r_mic) + (cap_r * sel_r_liner);
+        int32_t in_l;
+        int32_t in_r;
+
+        /* run on every input frame*/
+        if (filt) {
+            mix_l = (int32_t) lrint(gus_record_aa_step(gus, 0, (double) mix_l));
+            mix_r = (int32_t) lrint(gus_record_aa_step(gus, 1, (double) mix_r));
+        }
+
+        in_l = GUS_RECORD_CLAMP(mix_l * iw_input_gain_vols_4bits[gain_l]);
+        in_r = GUS_RECORD_CLAMP(mix_r * iw_input_gain_vols_4bits[gain_r]);
+
+        /* start new device change with first frame in interpolartor queue */
+        if (!gus->record_prev_valid_mic) {
+            gus->record_prev_l_mic     = in_l;
+            gus->record_prev_r_mic     = in_r;
+            gus->record_prev_valid_mic = 1;
+        }
+
+        /* phase ticks this forward, while-loop for new samples so they arent dropped */
+        gus->record_phase_mic += rate;
+        while (gus->record_phase_mic >= denom) {
+            int32_t out_l;
+            int32_t out_r;
+
+            gus->record_phase_mic -= denom; /* denom tracks input frame vs emitted frame , (rate - phase) / rate */
+
+            if (interp) {
+
+                const int32_t num = rate - gus->record_phase_mic;
+
+                out_l = gus->record_prev_l_mic
+                        + (int32_t) ((((int64_t) (in_l - gus->record_prev_l_mic)) * num) / rate);
+                out_r = gus->record_prev_r_mic
+                        + (int32_t) ((((int64_t) (in_r - gus->record_prev_r_mic)) * num) / rate);
+            } else {
+                out_l = in_l;
+                out_r = in_r;
+            }
+
+            gus->record_buffer[gus->record_pos_write_mic]                = (int16_t) out_l;
+            gus->record_buffer[(gus->record_pos_write_mic + 1) & 0xffff] = (int16_t) out_r;
+
+            gus->record_pos_write_mic = (gus->record_pos_write_mic + 2) & 0xffff;
+        }
+
+        gus->record_prev_l_mic = in_l;
+        gus->record_prev_r_mic = in_r;
+    }
+}
+
+static void
+iw_record_aa_design(ad1848_t *ad1848, int out_rate, int in_rate)
+{
+    const double fc    = (GUS_RECORD_AA_NYQ * 0.5) * ((double) out_rate);
+    const double w0    = (2.0 * M_PI * fc) / ((double) in_rate);
+    const double cw    = cos(w0);
+    const double sw    = sin(w0);
+    const double alpha = sw / (2.0 * 0.70710678118654752);
+    const double a0    = 1.0 + alpha;
+
+    ad1848->record_aa_b0_mic = ((1.0 - cw) / 2.0) / a0;
+    ad1848->record_aa_b1_mic = (1.0 - cw) / a0;
+    ad1848->record_aa_b2_mic = ad1848->record_aa_b0_mic;
+    ad1848->record_aa_a1_mic = (-2.0 * cw) / a0;
+    ad1848->record_aa_a2_mic = (1.0 - alpha) / a0;
+}
+
+static double
+iw_record_aa_step(ad1848_t *ad1848, int ch, double x)
+{
+    const double y = (ad1848->record_aa_b0_mic * x) + ad1848->record_aa_z1_mic[ch];
+
+    ad1848->record_aa_z1_mic[ch] = (ad1848->record_aa_b1_mic * x) - (ad1848->record_aa_a1_mic * y)
+                                + ad1848->record_aa_z2_mic[ch];
+    ad1848->record_aa_z2_mic[ch] = (ad1848->record_aa_b2_mic * x) - (ad1848->record_aa_a2_mic * y);
+
+    return y;
+}
+
+static void
+iw_put_buffer(int16_t *host, int16_t *line, int len, void *priv)
+{
+    gus_t                *gus = (gus_t *) priv;
+
+    /* divisor is rate capture device opened at*/
+    const int cap_rate = sound_backend_input_get_rate();
+    const int denom    = (cap_rate > 0) ? cap_rate : SOUND_FREQ;
+    int rate = 0;
+    if (gus->ad1848.iw_mode3)
+        rate = gus->ad1848.rec_freq;
+    else
+        rate = gus->ad1848.freq;
+
+    int c;
+    int gain_l;
+    int gain_r;
+    int sel_l_mic, sel_l_linel;
+    int sel_r_mic, sel_r_liner;
+    int interp;
+    int filt;
+
+    /* freq is 0 until the guest programs a rate  */
+    if (rate <= 0)
+        return;
+
+    if ((denom != gus->ad1848.record_denom_mic) || (rate != gus->ad1848.record_rate_mic)) {
+        gus->ad1848.record_denom_mic      = denom;
+        gus->ad1848.record_rate_mic       = rate;
+        gus->ad1848.record_phase_mic      = 0;
+        gus->ad1848.record_prev_l_mic     = 0;
+        gus->ad1848.record_prev_r_mic     = 0;
+        gus->ad1848.record_prev_valid_mic = 0;
+
+        gus->ad1848.record_aa_z1_mic[0] = 0.0;
+        gus->ad1848.record_aa_z1_mic[1] = 0.0;
+        gus->ad1848.record_aa_z2_mic[0] = 0.0;
+        gus->ad1848.record_aa_z2_mic[1] = 0.0;
+        gus->ad1848.record_aa_active_mic = 0;
+
+#if GUS_RECORD_ANTIALIAS
+        /* only when decimating */
+        if (rate < denom) {
+            iw_record_aa_design(&gus->ad1848, rate, denom);
+            gus->ad1848.record_aa_active_mic = 1;
+        }
+#endif
+    }
+
+    interp = (rate != denom);
+    filt   = gus->ad1848.record_aa_active_mic;
+
+    gain_l = gus->ad1848.regs[0] & 0x0f;
+    gain_r = gus->ad1848.regs[1] & 0x0f;
+
+    sel_l_mic = sel_r_mic = 0;
+    sel_l_linel = sel_r_liner = 0;
+
+    if (gus->type == GUS_INTERWAVE) {
+        sel_l_mic   = (((gus->ad1848.regs[0] & 0xc0) == 0x80) ? 1 : 0);
+        sel_l_linel = (((gus->ad1848.regs[0] & 0xc0) == 0x00) ? 1 : 0);
+
+        sel_r_mic   = (((gus->ad1848.regs[1] & 0xc0) == 0x80) ? 1 : 0);
+        sel_r_liner = (((gus->ad1848.regs[1] & 0xc0) == 0x00) ? 1 : 0);
+    } else { /* GUS MAX drivers only have recording gain control; the
+                inputs are switched by the GF1 mix control, as on the GUS */
+        sel_l_mic   = sel_r_mic = (gus->latch_enable & 0x04) ? 1 : 0;
+        sel_l_linel = sel_r_liner = !(gus->latch_enable & 0x01) ? 1 : 0;
+    }
+
+    for (c = 0; c < len * 2; c += 2) {
+        const int32_t cap_l = (int32_t) line[c];
+        const int32_t cap_r = (int32_t) line[c + 1];
+
+        /* mic is the host's input, mixed to mono. truncating division for dc symmetry */
+        const int32_t mic = ((int32_t) host[c] + (int32_t) host[c + 1]) / 2;
+
+        int32_t mix_l = (mic * sel_l_mic) + (cap_l * sel_l_linel);
+        int32_t mix_r = (mic * sel_r_mic) + (cap_r * sel_r_liner);
+        int32_t in_l;
+        int32_t in_r;
+
+        /* run on every input frame*/
+        if (filt) {
+            mix_l = (int32_t) lrint(iw_record_aa_step(&gus->ad1848, 0, (double) mix_l));
+            mix_r = (int32_t) lrint(iw_record_aa_step(&gus->ad1848, 1, (double) mix_r));
+        }
+
+        in_l = GUS_RECORD_CLAMP(mix_l * iw_input_gain_vols_4bits[gain_l]);
+        in_r = GUS_RECORD_CLAMP(mix_r * iw_input_gain_vols_4bits[gain_r]);
+
+        /* start new device change with first frame in interpolartor queue */
+        if (!gus->ad1848.record_prev_valid_mic) {
+            gus->ad1848.record_prev_l_mic     = in_l;
+            gus->ad1848.record_prev_r_mic     = in_r;
+            gus->ad1848.record_prev_valid_mic = 1;
+        }
+
+        /* phase ticks this forward, while-loop for new samples so they arent dropped */
+        gus->ad1848.record_phase_mic += rate;
+        while (gus->ad1848.record_phase_mic >= denom) {
+            int32_t out_l;
+            int32_t out_r;
+
+            gus->ad1848.record_phase_mic -= denom; /* denom tracks input frame vs emitted frame , (rate - phase) / rate */
+
+            if (interp) {
+
+                const int32_t num = rate - gus->ad1848.record_phase_mic;
+
+                out_l = gus->ad1848.record_prev_l_mic
+                        + (int32_t) ((((int64_t) (in_l - gus->ad1848.record_prev_l_mic)) * num) / rate);
+                out_r = gus->ad1848.record_prev_r_mic
+                        + (int32_t) ((((int64_t) (in_r - gus->ad1848.record_prev_r_mic)) * num) / rate);
+            } else {
+                out_l = in_l;
+                out_r = in_r;
+            }
+
+            gus->ad1848.record_buffer[gus->ad1848.record_pos_write_mic]                = (int16_t) out_l;
+            gus->ad1848.record_buffer[(gus->ad1848.record_pos_write_mic + 1) & 0xffff] = (int16_t) out_r;
+
+            gus->ad1848.record_pos_write_mic = (gus->ad1848.record_pos_write_mic + 2) & 0xffff;
+        }
+
+        gus->ad1848.record_prev_l_mic = in_l;
+        gus->ad1848.record_prev_r_mic = in_r;
+    }
+}
+
+/* The InterWave's output stage, for the GF1 and the codec sources alike: the
+   master volume and the TEA6330T's bass and treble, with filter user f. */
+static void
+gus_iw_output(const gus_t *gus, const int f, double *l, double *r)
+{
+    if (gus->ad1848.regs[25] & 0x80)
+        *l = 0;
+    else
+        *l *= (iw_vols_5bits_master_gain[gus->ad1848.regs[25] & 0x1f]) / 16384.0; /* L master vol */
+    if (gus->ad1848.regs[27] & 0x80)
+        *r = 0;
+    else
+        *r *= (iw_vols_5bits_master_gain[gus->ad1848.regs[27] & 0x1f]) / 16384.0; /* R master vol */
+    if (gus->cur_tea6330_addr) {
+        /* Shelves with gain a below (bass) or above (treble) the corner and
+           1 on the other side: a boost adds (a - 1) of the band, a cut mixes
+           a of the signal with (1 - a) of the rest of the band. */
+        const double bass   = gus->tea6330t_bass[gus->bval];
+        const double treble = gus->tea6330t_treble[gus->tval];
+
+        if (gus->bval >= 8) {
+            *l += (low_iir(f, 0, *l)) * (bass - 1.0);
+            *r += (low_iir(f, 1, *r)) * (bass - 1.0);
+        } else if (gus->bval <= 6) {
+            *l = (*l * bass) + (low_cut_iir(f, 0, *l) * (1.0 - bass));
+            *r = (*r * bass) + (low_cut_iir(f, 1, *r) * (1.0 - bass));
+        }
+        if (gus->tval >= 8) {
+            *l += (high_iir(f, 0, *l)) * (treble - 1.0);
+            *r += (high_iir(f, 1, *r)) * (treble - 1.0);
+        } else if (gus->tval <= 6) {
+            *l = (*l * treble) + (high_cut_iir(f, 0, *l) * (1.0 - treble));
+            *r = (*r * treble) + (high_cut_iir(f, 1, *r) * (1.0 - treble));
+        }
+        *l *= 2;
+        *r *= 2;
+    }
+}
+
 static void
 gus_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 {
     gus_t *gus = (gus_t *) priv;
+    uint8_t gf1_mute = (gus->latch_enable & 0x02) ? 1 : 0;
 
-    if (((gus->type == GUS_MAX) && (gus->max_ctrl)) || gus->type == GUS_INTERWAVE)
-        ad1848_update(&gus->ad1848);
+    filters_set_rate(0, (double) sound_source_get_rate(gus->src_snd));
 
     gus_update(gus);
     for (uint16_t c = 0; c < len * 2; c += 2) {
         double temp_l = 0.0;
         double temp_r = 0.0;
-        if ((gus->type == GUS_CLASSIC_37) || (gus->type == GUS_MAX)) {
+        if ((gus->type == GUS_CLASSIC_37) || (gus->type == GUS_MAX) || gus->daughter) {
             temp_l = (double) gus->buffer[0][c >> 1];
             temp_r = (double) gus->buffer[1][c >> 1];
-            if (gus->type == GUS_MAX) {
-                if (gus->max_ctrl) {
-                    buffer[c]     += (int32_t) (gus->ad1848.buffer[c] / 2);
-                    buffer[c + 1] += (int32_t) (gus->ad1848.buffer[c + 1] / 2);
-                }
+            if (gus->type == GUS_MAX || gus->daughter)
                 ad1848_filter_channel(&gus->ad1848, AD1848_AUX1, &temp_l, &temp_r);
-            } else
+            else
                 gus_ics2101_filter(&gus->ics2101, GUS_ICS2101_GF1_OUT, &temp_l, &temp_r);
+            if (gf1_mute)
+                temp_l = temp_r = 0;
             buffer[c]     += (int32_t) temp_l;
             buffer[c + 1] += (int32_t) temp_r;
         } else if (gus->type == GUS_INTERWAVE) {
             temp_l = (double) gus->buffer[0][c >> 1];
             temp_r = (double) gus->buffer[1][c >> 1];
             ad1848_filter_channel(&gus->ad1848, AD1848_AUX1, &temp_l, &temp_r);
-            temp_l += (gus->ad1848.buffer[c] / 16);
-            temp_r += (gus->ad1848.buffer[c + 1] / 16);
-            if (gus->ad1848.regs[25] & 0x80)
-                temp_l = 0;
-            else
-                temp_l *= (iw_vols_5bits_master_gain[gus->ad1848.regs[25] & 0x1f]) / 16384.0; /* L master vol */
-            if (gus->ad1848.regs[27] & 0x80)
-                temp_r = 0;
-            else
-                temp_r *= (iw_vols_5bits_master_gain[gus->ad1848.regs[27] & 0x1f]) / 16384.0; /* R master vol */
-            if (gus->cur_tea6330_addr) {
-                if (gus->bval >= 8) {
-                    temp_l += (low_iir(0, 0, temp_l)) * (gus->tea6330t_bass[gus->bval]);
-                    temp_r += (low_iir(0, 1, temp_r)) * (gus->tea6330t_bass[gus->bval]);
-                } else if (gus->bval <= 6) {
-                    temp_l = (temp_l *gus->tea6330t_bass[gus->bval] + low_cut_iir(0, 0, temp_l)) * (1.0 + gus->tea6330t_bass[gus->bval]);
-                    temp_r = (temp_r *gus->tea6330t_bass[gus->bval] + low_cut_iir(0, 1, temp_r)) * (1.0 + gus->tea6330t_bass[gus->bval]);
-                }
-                if (gus->tval >= 8) {
-                    temp_l += (high_iir(0, 0, temp_l)) * (gus->tea6330t_treble[gus->tval]);
-                    temp_r += (high_iir(0, 1, temp_r)) * (gus->tea6330t_treble[gus->tval]);
-                } else if (gus->tval <= 6) {
-                    temp_l = (temp_l *gus->tea6330t_treble[gus->tval] + high_cut_iir(0, 0, temp_l)) * (1.0 + gus->tea6330t_treble[gus->tval]);
-                    temp_r = (temp_r *gus->tea6330t_treble[gus->tval] + high_cut_iir(0, 1, temp_r)) * (1.0 + gus->tea6330t_treble[gus->tval]);
-                }
-                temp_l *= 2;
-                temp_r *= 2;
-            }
+            gus_iw_output(gus, 0, &temp_l, &temp_r);
+            /* Mixer Control bit 1 controls audio ouput for all sources on InterWave */
+            if (gf1_mute)
+                temp_l = temp_r = 0;
             buffer[c]     += (int32_t) temp_l;
             buffer[c + 1] += (int32_t) temp_r;
-        } else {
+        } else if (!gf1_mute) {
             buffer[c]     += (int32_t) gus->buffer[0][c >> 1];
             buffer[c + 1] += (int32_t) gus->buffer[1][c >> 1];
         }
     }
 
-    if (((gus->type == GUS_MAX) && (gus->max_ctrl)) || gus->type == GUS_INTERWAVE)
-        gus->ad1848.pos = 0;
-
     gus->pos = 0;
+}
+
+/* The codec of the GUS MAX, the InterWave and the daughter card has a source of
+   its own, at the codec's rate. It goes through the board's output stage like
+   the GF1: the mute, and on the InterWave the master volume and tone control. */
+static void
+gus_get_codec_buffer(int32_t *buffer, uint16_t len, void *priv)
+{
+    gus_t  *gus      = (gus_t *) priv;
+    uint8_t gf1_mute = (gus->latch_enable & 0x02) ? 1 : 0;
+
+    if (!(((gus->type == GUS_MAX) && (gus->max_ctrl)) || gus->type == GUS_INTERWAVE || gus->daughter))
+        return;
+
+    filters_set_rate(1, (double) sound_source_get_rate(gus->src_codec));
+
+    ad1848_update(&gus->ad1848);
+    for (int c = 0; c < len * 2; c += 2) {
+        if (gus->type == GUS_INTERWAVE) {
+            double temp_l = (low_fir_ad1848(0, (double) (gus->ad1848.buffer[c]))) / 16;
+            double temp_r = (low_fir_ad1848(1, (double) (gus->ad1848.buffer[c + 1]))) / 16;
+
+            gus_iw_output(gus, 1, &temp_l, &temp_r);
+            if (gf1_mute)
+                temp_l = temp_r = 0;
+            buffer[c]     += (int32_t) temp_l;
+            buffer[c + 1] += (int32_t) temp_r;
+        } else if (!gf1_mute) {
+            buffer[c]     += (int32_t) (low_fir_ad1848(0, (double) (gus->ad1848.buffer[c]))) / 2;
+            buffer[c + 1] += (int32_t) (low_fir_ad1848(1, (double) (gus->ad1848.buffer[c + 1]))) / 2;
+        }
+    }
+
+    gus->ad1848.pos = 0;
 }
 
 static void
 gus_extreme_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 {
     gus_t *gus = (gus_t *) priv;
+    uint8_t gf1_mute = (gus->latch_enable & 0x02) ? 1 : 0;
 
     gus_update(gus);
 
@@ -2768,6 +3234,8 @@ gus_extreme_get_buffer(int32_t *buffer, uint16_t len, void *priv)
         temp_r = (double) gus->buffer[1][c >> 1] * gus->ess->mixer_ess.auxb_r;
         temp_l *= gus->ess->mixer_ess.master_l;
         temp_r *= gus->ess->mixer_ess.master_r;
+        if (gf1_mute)
+            temp_l = temp_r = 0;
         buffer[c]     += (int32_t) temp_l;
         buffer[c + 1] += (int32_t) temp_r;
     }
@@ -2779,10 +3247,14 @@ void
 gus_filter_cd_audio(int channel, double *buffer, void *priv)
 {
     const gus_t *gus = (gus_t *) priv;
-    /* FIXME: No channel remapping possible with the current architecture */
-    if (gus->ics2101.channels[GUS_ICS2101_CD_IN].ctrl[channel] && gus->ics2101.channels[GUS_ICS2101_MASTER].ctrl[channel])
-        *buffer *= gus->ics2101.channels[GUS_ICS2101_CD_IN].level[channel] * gus->ics2101.channels[GUS_ICS2101_MASTER].level[channel];
-    else
+    if (gus->type == GUS_CLASSIC_37) {
+        /* FIXME: No channel remapping possible with the current architecture */
+        if (gus->ics2101.channels[GUS_ICS2101_CD_IN].ctrl[channel] && gus->ics2101.channels[GUS_ICS2101_MASTER].ctrl[channel])
+            *buffer *= gus->ics2101.channels[GUS_ICS2101_CD_IN].level[channel] * gus->ics2101.channels[GUS_ICS2101_MASTER].level[channel];
+        else
+            *buffer *= 0.0;
+    }
+    if (gus->latch_enable & 0x02)
         *buffer *= 0.0;
 }
 
@@ -2795,6 +3267,58 @@ gus_pnp_filter_cd_audio(int channel, double *buffer, void *priv)
     double       c      = ((*buffer * cd_vol) * (master / 131072.0)) / 131072.0;
 
     *buffer = c;
+}
+
+/* Line In into the output mix, at CD audio's scale on each board. On the
+   GF1 boards the mix control register gates it (bit 0 disables the line
+   in, bit 1 the line out), with the 3.7's ICS2101 line and master
+   attenuators after it; the MAX (with the same gates) takes it through its
+   CS4231's line input
+   (I18/I19; the GF1 has AUX1, CD audio AUX2), the InterWave through its
+   codec's line input and master (I25/I27), the Extreme and ViperMAX
+   through the ES1688 mixer's line volume and master. */
+static void
+gus_line_gain(void *priv, double *l, double *r)
+{
+    const gus_t *gus = (const gus_t *) priv;
+
+    if (gus->ess != NULL) {
+        *l = (gus->ess->mixer_ess.line_l * gus->ess->mixer_ess.master_l) / 3.0;
+        *r = (gus->ess->mixer_ess.line_r * gus->ess->mixer_ess.master_r) / 3.0;
+        return;
+    }
+
+    switch (gus->type) {
+        case GUS_INTERWAVE:
+            ad1848_line_gain((void *) &gus->ad1848, l, r);
+            *l = (*l * iw_vols_5bits_master_gain[gus->ad1848.regs[25] & 0x1f]) / 262144.0;
+            *r = (*r * iw_vols_5bits_master_gain[gus->ad1848.regs[27] & 0x1f]) / 262144.0;
+            return;
+
+        case GUS_MAX:
+            /* Line out disable mutes the codec too, as for CD audio. */
+            if (gus->latch_enable & 0x03)
+                *l = *r = 0.0;
+            else
+                ad1848_line_gain((void *) &gus->ad1848, l, r);
+            return;
+
+        default:
+            break;
+    }
+
+    *l = *r = (gus->latch_enable & 0x03) ? 0.0 : 1.0;
+    if (gus->type == GUS_CLASSIC_37) {
+        for (int c = 0; c < 2; c++) {
+            const ics2101_chan_t *line   = &gus->ics2101.channels[GUS_ICS2101_LINE_IN];
+            const ics2101_chan_t *master = &gus->ics2101.channels[GUS_ICS2101_MASTER];
+
+            if (line->ctrl[c] && master->ctrl[c])
+                *(c ? r : l) *= line->level[c] * master->level[c];
+            else
+                *(c ? r : l) = 0.0;
+        }
+    }
 }
 
 static void
@@ -2829,7 +3353,7 @@ gus_input_sysex(void *priv, uint8_t *buffer, uint32_t len, int abort)
     }
     gus->sysex = 1;
     for (uint32_t i = 0; i < len; i++) {
-        if (gus->midi_r == gus->midi_w)
+        if (gus->midi_used >= 63)
             return (len - i);
         gus->midi_queue[gus->midi_w++] = buffer[i];
         gus->midi_w &= 63;
@@ -2955,6 +3479,8 @@ gus_pnp_config_changed(const uint8_t ld, isapnp_device_config_t *config, void *p
             gus->cur_irq2 = 0;
             gus->cur_dma1 = 0;
             gus->cur_dma2 = 0;
+            gus->irq      = -1;
+            gus->irq_midi = -1;
             ad1848_setirq(&gus->ad1848, 0);
             ad1848_setdma(&gus->ad1848, 0);
             ad1848_setdma2(&gus->ad1848, 0);
@@ -2978,6 +3504,7 @@ gus_pnp_config_changed(const uint8_t ld, isapnp_device_config_t *config, void *p
                 if (config->irq[0].irq != ISAPNP_IRQ_DISABLED) {
                     gus->cur_irq1 = config->irq[0].irq;
                     gus->irq      = gus->cur_irq1;
+                    gus->irq_midi = gus->irq;
                     gus_log(gus->log, "Updating InterWave IRQ to %i\n", gus->cur_irq1);
                     ad1848_setirq(&gus->ad1848, gus->irq);
                 }
@@ -3159,7 +3686,7 @@ gus_reset(void *priv)
 
     gus->voices = 14;
 
-    gus->samp_latch = (uint64_t) (TIMER_USEC * (1000000.0 / 44100.0));
+    gus_update_samp_rate(gus);
 
     gus->t1l = gus->t2l = 0xff;
 
@@ -3208,6 +3735,7 @@ gus_reset(void *priv)
     gus->ad_timer_ctrl = 0;
 
     gus->midi_ctrl = 0;
+    midi_tx_reset(&gus->midi_tx);
     gus->midi_status = 0;
     memset(gus->midi_queue, 0x00, 64 * sizeof(uint8_t));
     gus->midi_data = 0;
@@ -3253,10 +3781,15 @@ gus_init(UNUSED(const device_t *info))
     int     c;
     double  out     = 1.0;
     double  gain;
+    double  attenuation;
     uint8_t gus_ram = device_get_config_int("gus_ram");
     gus_t  *gus     = calloc(1, sizeof(gus_t));
 
     gus->log = log_open("GUS");
+
+    /* No IRQ until the IRQ latch selects one. */
+    gus->irq      = -1;
+    gus->irq_midi = -1;
 
     if ((info->local == GUS_CLASSIC) || (info->local == GUS_CLASSIC_34) || (info->local == GUS_CLASSIC_37))
         gus->gus_end_ram = gus_ram * 262144;
@@ -3277,7 +3810,7 @@ gus_init(UNUSED(const device_t *info))
 
     gus->voices = 14;
 
-    gus->samp_latch = (uint64_t) (TIMER_USEC * (1000000.0 / 44100.0));
+    gus_update_samp_rate(gus);
 
     gus->t1l = gus->t2l = 0xff;
 
@@ -3319,28 +3852,92 @@ gus_init(UNUSED(const device_t *info))
             ics2101_att[i] = pow(10.0, gain / 20.0);
         }
 
-        sound_set_cd_audio_filter(gus_filter_cd_audio, gus);
     }
+    if (gus->type <= GUS_CLASSIC_37 && !device_get_config_int("daughter"))
+        sound_set_cd_audio_filter(gus_filter_cd_audio, gus);
 
     if (gus->type == GUS_MAX) {
         ad1848_init(&gus->ad1848, AD1848_TYPE_CS4231);
         ad1848_set_cd_audio_channel(&gus->ad1848, AD1848_AUX2);
+        gus->ad1848.line_reg = AD1848_LINE_IN;
         gus->cur_codec_addr = gus->base + 0x10C;
         io_sethandler(0x10C + gus->base, 4,
                       ad1848_read, NULL, NULL, ad1848_write, NULL, NULL, &gus->ad1848);
     }
 
+    /* the 16-bit recording daughter card of the UltraSound (UltraSound SDK 2.22,
+       6.4): a CS4231 at 530h, 604h, E80h or F40h with its own jumpered IRQ (3/4/5/6/7/9)
+       and one 8-bit DMA channel (1-3), so no full duplex. */
+    if ((gus->type <= GUS_CLASSIC_37) && device_get_config_int("daughter")) {
+        const uint16_t codec_base = device_get_config_hex16("codec_base");
+
+        gus->daughter = 1;
+        ad1848_init(&gus->ad1848, AD1848_TYPE_CS4231);
+        ad1848_setirq(&gus->ad1848, device_get_config_int("codec_irq"));
+        ad1848_setdma(&gus->ad1848, device_get_config_int("codec_dma"));
+        ad1848_setdma2(&gus->ad1848, 4);
+        /* The daughterboard has its own CD audio connector that routes through the CS4231 */
+        ad1848_set_cd_audio_channel(&gus->ad1848, AD1848_AUX2);
+        io_sethandler(codec_base, 4,
+                      ad1848_read, NULL, NULL, ad1848_write, NULL, NULL, &gus->ad1848);
+    }
+
+    midi_tx_init(&gus->midi_tx, NULL, 1, gus_midi_tx_complete, gus);
     timer_add(&gus->samp_timer, gus_poll_wave, gus, 1);
     timer_add(&gus->timer_1, gus_poll_timer_1, gus, 1);
     timer_add(&gus->timer_2, gus_poll_timer_2, gus, 1);
     timer_add(&gus->sample_timer, gus_input_poll, gus, 0);
 
-    sound_add_handler(gus_get_buffer, gus);
+    gus->src_snd   = sound_source_add_stream(I_NORMAL, gus_get_buffer, gus);
+    sound_source_set_label(gus->src_snd, "Wavetable");
+    gus->line_mon  = sound_line_monitor_add(gus_line_gain, gus);
+    gus->clock     = sound_source_get_pos_ptr(gus->src_snd);
+    gus_update_samp_rate(gus);
+    if ((gus->type == GUS_MAX) || gus->daughter) {
+        /* After the other sources, so that their saved gains keep their meaning. */
+        gus->src_codec = sound_source_add_stream(I_NORMAL, gus_get_codec_buffer, gus);
+        sound_source_set_label(gus->src_codec, "Codec");
+        gus->ad1848.clock = sound_source_get_pos_ptr(gus->src_codec);
+        ad1848_set_source(&gus->ad1848, gus->src_codec);
+    }
+    if (gus->type == GUS_MAX) {
+        sound_in_add_split_handler(iw_put_buffer, gus);
+        sound_in_start_input();
+    } else if (gus->type <= GUS_CLASSIC_37) {
+        sound_in_add_split_handler(gus_put_buffer, gus);
+        if (gus->daughter)
+            sound_in_add_split_handler(iw_put_buffer, gus);
+        sound_in_start_input();
+    }
 
     if ((gus->type != GUS_ACE) && (device_get_config_int("receive_input")))
         midi_in_handler(1, gus_input_msg, gus_input_sysex, gus_input_remain, gus);
 
+    for (c = 0; c < 16; c++) {
+        attenuation = 0.0;
+        if (c & 0x01)
+            attenuation += 1.5;
+        if (c & 0x02)
+            attenuation += 3.0;
+        if (c & 0x04)
+            attenuation += 6.0;
+        if (c & 0x08)
+            attenuation += 12.0;
+
+        /* dB of amplitude, kept as a fraction: truncated, 0 to 3 dB would all give 1 */
+        attenuation = pow(10, attenuation / 20);
+
+        iw_input_gain_vols_4bits[c] = attenuation;
+    }
+
     return gus;
+}
+
+/* The secondary IDE port is there only when enabled. */
+static uint32_t
+gus_extreme_ide_boards(UNUSED(const device_t *dev))
+{
+    return device_get_config_int("enable_ide") ? (1 << 1) : 0;
 }
 
 void *
@@ -3351,6 +3948,10 @@ gus_extreme_init(UNUSED(const device_t *info))
     gus_t  *gus     = calloc(1, sizeof(gus_t));
 
     gus->log = log_open("GUS");
+
+    /* No IRQ until the IRQ latch selects one. */
+    gus->irq      = -1;
+    gus->irq_midi = -1;
 
     /* Init ES1688 section */
     gus->ess = calloc(1, sizeof(sb_t));
@@ -3371,8 +3972,12 @@ gus_extreme_init(UNUSED(const device_t *info))
 
     gus->ess->mixer_enabled = 1;
     gus->ess->mixer_ess.regs[0x40] = 0x02;
-    sound_add_handler(sb_get_buffer_ess, gus->ess);
-    music_add_handler(sb_get_music_buffer_ess, gus->ess);
+    gus->ess->src_snd   = sound_source_add_stream(I_NORMAL, sb_get_buffer_ess, gus->ess);
+    sound_source_set_label(gus->ess->src_snd, "Sound Blaster");
+    gus->ess->dsp.clock = sound_source_get_pos_ptr(gus->ess->src_snd);
+    gus->ess->src_music = sound_source_add_stream(I_MUSIC, sb_get_music_buffer_ess, gus->ess);
+    if (gus->ess->opl.set_clock != NULL)
+        gus->ess->opl.set_clock(gus->ess->opl.priv, sound_source_get_pos_ptr(gus->ess->src_music));
     sound_set_cd_audio_filter(ess_filter_cd_audio, gus->ess);
 
     /* Filter is always enabled on ES1688 */
@@ -3386,6 +3991,7 @@ gus_extreme_init(UNUSED(const device_t *info))
     /* NOTE: The MPU is initialized disabled and with no IRQ assigned.
      * It will be later initialized by the guest OS's drivers. */
     mpu401_init(gus->ess->mpu, 0, -1, M_UART, device_get_config_int("receive_input401"));
+    gus->ess->mpu->tx_limit = 12; /* ES1688: 12-byte transmit FIFO, as listed in ALSA's MPU-401 driver */
     sb_dsp_set_mpu(&gus->ess->dsp, gus->ess->mpu);
 
     gus->ess->ess_readseq_state = 0;
@@ -3413,7 +4019,7 @@ gus_extreme_init(UNUSED(const device_t *info))
 
     gus->voices = 14;
 
-    gus->samp_latch = (uint64_t) (TIMER_USEC * (1000000.0 / 44100.0));
+    gus_update_samp_rate(gus);
 
     gus->t1l = gus->t2l = 0xff;
 
@@ -3425,11 +4031,20 @@ gus_extreme_init(UNUSED(const device_t *info))
 
     gus->base = 0;
 
+    midi_tx_init(&gus->midi_tx, NULL, 1, gus_midi_tx_complete, gus);
     timer_add(&gus->samp_timer, gus_poll_wave, gus, 1);
     timer_add(&gus->timer_1, gus_poll_timer_1, gus, 1);
     timer_add(&gus->timer_2, gus_poll_timer_2, gus, 1);
 
-    sound_add_handler(gus_extreme_get_buffer, gus);
+    ess_calc_input_gains();
+
+    gus->src_snd = sound_source_add_stream(I_NORMAL, gus_extreme_get_buffer, gus);
+    sound_source_set_label(gus->src_snd, "Wavetable");
+    gus->line_mon  = sound_line_monitor_add(gus_line_gain, gus);
+    gus->clock   = sound_source_get_pos_ptr(gus->src_snd);
+    gus_update_samp_rate(gus);
+    sound_in_add_split_handler(ess_put_buffer, gus->ess);
+    sound_in_start_input();
 
     gus->gameport = gameport_add(&gameport_pnp_1io_device);
     gameport_remap(gus->gameport, 0x201);
@@ -3463,6 +4078,10 @@ gus_pnp_init(const device_t *info)
     gus_t  *gus     = calloc(1, sizeof(gus_t));
 
     gus->log = log_open("GUS");
+
+    /* No IRQ until the PnP configuration assigns one. */
+    gus->irq      = -1;
+    gus->irq_midi = -1;
 
     FILE *rom_fp;
 
@@ -3546,14 +4165,32 @@ gus_pnp_init(const device_t *info)
         if (c & 0x10)
             attenuation -= 24.0;
 
-        attenuation = pow(10, attenuation / 10);
+        /* dB of amplitude: 0 to -46.5 dB in 1.5 dB steps (InterWave programmer's guide, CLOAI/CROAI) */
+        attenuation = pow(10, attenuation / 20);
 
         iw_vols_5bits_master_gain[c] = (attenuation * 65536);
     }
 
+    for (c = 0; c < 16; c++) {
+        attenuation = 0.0;
+        if (c & 0x01)
+            attenuation += 1.5;
+        if (c & 0x02)
+            attenuation += 3.0;
+        if (c & 0x04)
+            attenuation += 6.0;
+        if (c & 0x08)
+            attenuation += 12.0;
+
+        /* dB of amplitude, kept as a fraction: truncated, 0 to 3 dB would all give 1 */
+        attenuation = pow(10, attenuation / 20);
+
+        iw_input_gain_vols_4bits[c] = attenuation;
+    }
+
     gus->voices = 14;
 
-    gus->samp_latch = (uint64_t) (TIMER_USEC * (1000000.0 / 44100.0));
+    gus_update_samp_rate(gus);
 
     gus->t1l = gus->t2l = 0xff;
 
@@ -3570,18 +4207,31 @@ gus_pnp_init(const device_t *info)
 
     ad1848_init(&gus->ad1848, AD1848_TYPE_INTERWAVE);
     ad1848_set_cd_audio_channel(&gus->ad1848, AD1848_AUX2);
+    gus->ad1848.line_reg = AD1848_LINE_IN;
     sound_set_cd_audio_filter(NULL, NULL); /* Seems to be necessary for the filter below to apply */
     sound_set_cd_audio_filter(gus_pnp_filter_cd_audio, gus);
     ad1848_setirq(&gus->ad1848, 0);
     ad1848_setdma(&gus->ad1848, 0);
 
 
+    midi_tx_init(&gus->midi_tx, NULL, 1, gus_midi_tx_complete, gus);
     timer_add(&gus->samp_timer, gus_poll_wave, gus, 1);
     timer_add(&gus->timer_1, gus_poll_timer_1, gus, 1);
     timer_add(&gus->timer_2, gus_poll_timer_2, gus, 1);
     timer_add(&gus->sample_timer, gus_input_poll, gus, 0);
 
-    sound_add_handler(gus_get_buffer, gus);
+    gus->src_snd   = sound_source_add_stream(I_NORMAL, gus_get_buffer, gus);
+    sound_source_set_label(gus->src_snd, "Wavetable");
+    gus->line_mon  = sound_line_monitor_add(gus_line_gain, gus);
+    gus->clock     = sound_source_get_pos_ptr(gus->src_snd);
+    gus_update_samp_rate(gus);
+    /* After the other sources, so that their saved gains keep their meaning. */
+    gus->src_codec = sound_source_add_stream(I_NORMAL, gus_get_codec_buffer, gus);
+    sound_source_set_label(gus->src_codec, "Codec");
+    gus->ad1848.clock = sound_source_get_pos_ptr(gus->src_codec);
+    ad1848_set_source(&gus->ad1848, gus->src_codec);
+    sound_in_add_split_handler(iw_put_buffer, gus);
+    sound_in_start_input();
 
     if (device_get_config_int("receive_input"))
         midi_in_handler(1, gus_input_msg, gus_input_sysex, gus_input_remain, gus);
@@ -3649,12 +4299,10 @@ gus_pnp_init(const device_t *info)
     int8_t bass[16] = {-12, -12, -12, -12, -9, -6, -3, 0, 3, 6, 9, 12, 15, 15, 15, 15};
     int8_t treble[16] = {-12, -12, -12, -12, -9, -6, -3, 0, 3, 6, 9, 12, 12, 12, 12, 12};
 
+    /* Shelf gain per code as an amplitude factor (TEA6330T data sheet, tables 3 and 4) */
     for (c = 0; c < 16; c++) {
-        double attenuation = 0;
-        attenuation = pow(10, bass[c] / 10);
-        gus->tea6330t_bass[c] = (attenuation);
-        attenuation = pow(10, treble[c] / 10);
-        gus->tea6330t_treble[c] = (attenuation);
+        gus->tea6330t_bass[c]   = pow(10.0, bass[c] / 20.0);
+        gus->tea6330t_treble[c] = pow(10.0, treble[c] / 20.0);
     }
 
     return gus;
@@ -3664,6 +4312,15 @@ void
 gus_close(void *priv)
 {
     gus_t *gus = (gus_t *) priv;
+
+    sound_source_remove(gus->src_snd);
+    sound_line_monitor_remove(gus->line_mon);
+    if (gus->src_codec != NULL)
+        sound_source_remove(gus->src_codec);
+    if (gus->ess != NULL) {
+        sound_source_remove(gus->ess->src_snd);
+        sound_source_remove(gus->ess->src_music);
+    }
 
     if (gus->log != NULL) {
         log_close(gus->log);
@@ -3710,14 +4367,77 @@ gus_speed_changed(void *priv)
 {
     gus_t *gus = (gus_t *) priv;
 
-    if ((gus->voices < 14) || (gus->type == GUS_INTERWAVE && gus->iw_enhanced))
-        gus->samp_latch = (uint64_t) (TIMER_USEC * (1000000.0 / 44100.0));
-    else
-        gus->samp_latch = (uint64_t) (TIMER_USEC * (1000000.0 / gusfreqs[gus->voices - 14]));
+    gus_update_samp_rate(gus);
 
-    if (((gus->type == GUS_MAX) && (gus->max_ctrl)) || gus->type == GUS_INTERWAVE)
+    if (((gus->type == GUS_MAX) && (gus->max_ctrl)) || gus->type == GUS_INTERWAVE || gus->daughter)
         ad1848_speed_changed(&gus->ad1848);
 }
+
+/* the 16-bit recording daughter card's jumpers (UltraSound SDK 2.22, 6.4). */
+#define GUS_DAUGHTER_CONFIG                                                  \
+    {                                                                        \
+        .name           = "daughter",                                        \
+        .description    = "16-bit recording daughter card",                  \
+        .type           = CONFIG_BINARY,                                     \
+        .default_string = NULL,                                              \
+        .default_int    = 0,                                                 \
+        .file_filter    = NULL,                                              \
+        .spinner        = { 0 },                                             \
+        .selection      = { { 0 } },                                         \
+        .bios           = { { 0 } }                                          \
+    },                                                                       \
+    {                                                                        \
+        .name           = "codec_base",                                      \
+        .description    = "Daughter card address",                           \
+        .type           = CONFIG_HEX16,                                      \
+        .default_string = NULL,                                              \
+        .default_int    = 0x530,                                             \
+        .file_filter    = NULL,                                              \
+        .spinner        = { 0 },                                             \
+        .selection      = {                                                  \
+            { .description = "530H", .value = 0x530 },                       \
+            { .description = "604H", .value = 0x604 },                       \
+            { .description = "E80H", .value = 0xe80 },                       \
+            { .description = "F40H", .value = 0xf40 },                       \
+            { NULL                                  }                        \
+        },                                                                   \
+        .bios           = { { 0 } }                                          \
+    },                                                                       \
+    {                                                                        \
+        .name           = "codec_irq",                                       \
+        .description    = "Daughter card IRQ",                               \
+        .type           = CONFIG_SELECTION,                                  \
+        .default_string = NULL,                                              \
+        .default_int    = 5,                                                 \
+        .file_filter    = NULL,                                              \
+        .spinner        = { 0 },                                             \
+        .selection      = {                                                  \
+            { .description = "IRQ 3", .value = 3 },                          \
+            { .description = "IRQ 4", .value = 4 },                          \
+            { .description = "IRQ 5", .value = 5 },                          \
+            { .description = "IRQ 6", .value = 6 },                          \
+            { .description = "IRQ 7", .value = 7 },                          \
+            { .description = "IRQ 9", .value = 9 },                          \
+            { .description = ""                  }                           \
+        },                                                                   \
+        .bios           = { { 0 } }                                          \
+    },                                                                       \
+    {                                                                        \
+        .name           = "codec_dma",                                       \
+        .description    = "Daughter card DMA",                               \
+        .type           = CONFIG_SELECTION,                                  \
+        .default_string = NULL,                                              \
+        .default_int    = 3,                                                 \
+        .file_filter    = NULL,                                              \
+        .spinner        = { 0 },                                             \
+        .selection      = {                                                  \
+            { .description = "DMA 1", .value = 1 },                          \
+            { .description = "DMA 2", .value = 2 },                          \
+            { .description = "DMA 3", .value = 3 },                          \
+            { .description = ""                  }                           \
+        },                                                                   \
+        .bios           = { { 0 } }                                          \
+    }
 
 static const device_config_t gus_config[] = {
     // clang-format off
@@ -3768,6 +4488,7 @@ static const device_config_t gus_config[] = {
         .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
+    GUS_DAUGHTER_CONFIG,
     {
         .name           = "receive_input",
         .description    = "Receive MIDI input",
@@ -3821,6 +4542,7 @@ static const device_config_t gus_v37_config[] = {
         },
         .bios           = { { 0 } }
     },
+    GUS_DAUGHTER_CONFIG,
     {
         .name           = "receive_input",
         .description    = "Receive MIDI input",
@@ -3956,7 +4678,7 @@ static const device_config_t gus_vipermax_config[] = {
     },
     {
         .name           = "enable_ide",
-        .description    = "Enable IDE (Secondary Channel)",
+        .description    = "Enable IDE (secondary channel)",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
@@ -3993,7 +4715,7 @@ static const device_config_t gus_vipermax_config[] = {
 static const device_config_t gus_extreme_config[] = {
     {
         .name           = "enable_ide",
-        .description    = "Enable IDE (Secondary Channel)",
+        .description    = "Enable IDE (secondary channel)",
         .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
@@ -4102,7 +4824,7 @@ static const device_config_t gus_pnp_compaq_config[] = {
 const device_t gus_device = {
     .name          = "Gravis UltraSound",
     .internal_name = "gus",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = GUS_CLASSIC,
     .init          = gus_init,
     .close         = gus_close,
@@ -4116,7 +4838,7 @@ const device_t gus_device = {
 const device_t gus_v34_device = {
     .name          = "Gravis UltraSound (rev 3.4)",
     .internal_name = "gusv34",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = GUS_CLASSIC_34,
     .init          = gus_init,
     .close         = gus_close,
@@ -4130,7 +4852,7 @@ const device_t gus_v34_device = {
 const device_t gus_v37_device = {
     .name          = "Gravis UltraSound (rev 3.7)",
     .internal_name = "gusv37",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = GUS_CLASSIC_37,
     .init          = gus_init,
     .close         = gus_close,
@@ -4144,7 +4866,7 @@ const device_t gus_v37_device = {
 const device_t gus_max_device = {
     .name          = "Gravis UltraSound MAX",
     .internal_name = "gusmax",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = GUS_MAX,
     .init          = gus_init,
     .close         = gus_close,
@@ -4172,7 +4894,7 @@ const device_t gus_ace_device = {
 const device_t gus_extreme_device = {
     .name          = "Gravis UltraSound Extreme",
     .internal_name = "gusextreme",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = GUS_EXTREME,
     .init          = gus_extreme_init,
     .close         = gus_close,
@@ -4180,13 +4902,15 @@ const device_t gus_extreme_device = {
     .available     = NULL,
     .speed_changed = gus_speed_changed,
     .force_redraw  = NULL,
-    .config        = gus_extreme_config
+    .config        = gus_extreme_config,
+    .short_name    = "GUS Extreme",
+    .ide_boards    = gus_extreme_ide_boards
 };
 
 const device_t gus_vipermax_device = {
     .name          = "Synergy ViperMAX",
     .internal_name = "gusvipermax",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = GUS_VIPERMAX,
     .init          = gus_extreme_init,
     .close         = gus_close,
@@ -4195,13 +4919,15 @@ const device_t gus_vipermax_device = {
     .speed_changed = gus_speed_changed,
     .force_redraw  = NULL,
     .alias         = "Synergy UltraSound VIP/Extreme",
-    .config        = gus_vipermax_config
+    .config        = gus_vipermax_config,
+    .short_name    = "ViperMAX",
+    .ide_boards    = gus_extreme_ide_boards
 };
 
 const device_t gus_pnp_device = {
     .name          = "Gravis UltraSound PnP (Old)",
     .internal_name = "guspnp",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = IW_GUS_PNP_OLD,
     .init          = gus_pnp_init,
     .close         = gus_close,
@@ -4209,13 +4935,15 @@ const device_t gus_pnp_device = {
     .available     = gus_pnp_available,
     .speed_changed = gus_speed_changed,
     .force_redraw  = NULL,
-    .config        = gus_pnp_config
+    .config        = gus_pnp_config,
+    .short_name    = "GUS PnP",
+    .ide_boards    = ide_boards_quaternary
 };
 
 const device_t gus_pnp_new_device = {
     .name          = "Gravis UltraSound PnP (New)",
     .internal_name = "guspnp_new",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = IW_GUS_PNP_NEW,
     .init          = gus_pnp_init,
     .close         = gus_close,
@@ -4223,13 +4951,15 @@ const device_t gus_pnp_new_device = {
     .available     = gus_pnp_new_available,
     .speed_changed = gus_speed_changed,
     .force_redraw  = NULL,
-    .config        = gus_pnp_config
+    .config        = gus_pnp_config,
+    .short_name    = "GUS PnP",
+    .ide_boards    = ide_boards_quaternary
 };
 
 const device_t gus_pnp_nocd_device = {
     .name          = "Gravis UltraSound PnP (No CD)",
     .internal_name = "guspnp_nocd",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = IW_GUS_PNP_NOCD,
     .init          = gus_pnp_init,
     .close         = gus_close,
@@ -4243,7 +4973,7 @@ const device_t gus_pnp_nocd_device = {
 const device_t gus_pnp_compaq_device = {
     .name          = "Compaq UltraSound 32",
     .internal_name = "guspnp_compaq",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = IW_GUS_COMPAQ,
     .init          = gus_pnp_init,
     .close         = gus_close,

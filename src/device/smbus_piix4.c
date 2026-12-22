@@ -26,6 +26,7 @@
 #include <86box/i2c.h>
 #include <86box/smbus.h>
 #include <86box/plat_fallthrough.h>
+#include "cpu.h"
 
 #ifdef ENABLE_SMBUS_PIIX4_LOG
 int smbus_piix4_do_log = ENABLE_SMBUS_PIIX4_LOG;
@@ -151,8 +152,8 @@ smbus_piix4_write(uint16_t addr, uint8_t val, void *priv)
                     case 0x1:     /* byte R/W */
                         if (read) /* byte read */
                             dev->data0 = i2c_read(i2c_smbus, smbus_addr);
-                        else /* byte write */
-                            i2c_write(i2c_smbus, smbus_addr, dev->data0);
+                        else /* byte write (Send Byte transmits HST_CMD per PIIX4/VIA datasheet) */
+                            i2c_write(i2c_smbus, smbus_addr, dev->cmd);
                         timer_bytes++;
 
                         break;
@@ -320,6 +321,7 @@ unknown_protocol:
         timer_disable(&dev->response_timer);
         /* delay = ((half clock for start + half clock for stop) + (bytes * (8 bits + ack))) * bit period in usecs */
         timer_set_delay_u64(&dev->response_timer, (1 + (timer_bytes * 9)) * dev->bit_period * TIMER_USEC);
+        cpu_override_dynarec |= CPU_OVERRIDE_BOARD;
     }
 }
 
@@ -330,6 +332,8 @@ smbus_piix4_response(void *priv)
 
     /* Dispatch the status register update. */
     dev->stat = dev->next_stat;
+
+    cpu_override_dynarec &= ~CPU_OVERRIDE_BOARD;
 }
 
 void

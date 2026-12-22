@@ -385,7 +385,7 @@ et4000_out(uint16_t addr, uint8_t val, void *priv)
                         svga->fullchange = 3;
                         svga->memaddr_latch   = ((svga->crtc[0xc] << 8) | svga->crtc[0xd]) + ((svga->crtc[8] & 0x60) >> 5);
                     } else {
-                        svga->fullchange = changeframecount;
+                        svga->fullchange = svga->monitor->mon_changeframecount;
                         svga_recalctimings(svga);
                     }
                 }
@@ -532,10 +532,12 @@ et4000_kasan_out(uint16_t addr, uint8_t val, void *priv)
                 case 5:
                     et4000->kasan_cfg_regs[5]              = val;
                     et4000->svga.ksc5601_english_font_type = 0x100 | val;
-                    fallthrough;
+                    svga_recalctimings(&et4000->svga);
+                    break;
                 case 6:
                 case 7:
                     et4000->svga.ksc5601_udc_area_msb[et4000->kasan_cfg_index - 0xF6] = val;
+                    fallthrough;
                 default:
                     et4000->kasan_cfg_regs[et4000->kasan_cfg_index - 0xF0] = val;
                     svga_recalctimings(&et4000->svga);
@@ -674,6 +676,19 @@ et4000_recalctimings(svga_t *svga)
     if (svga->attrregs[0x16] & 0x20) {
         svga->hdisp <<= 1;
         svga->dots_per_clock <<= 1;
+    }
+
+    /* Interlace (CRTC 35 bit 7), the vertical registers count frame lines */
+    svga->interlace = svga->crtc[0x35] & 0x80;
+    if (svga->interlace) {
+        int shift = (svga->crtc[0x17] & 0x04) ? 2 : 1;
+
+        svga->vtotal >>= shift;
+        svga->vsyncstart >>= shift;
+        svga->vblankstart >>= shift;
+        svga->dispend >>= shift;
+        /* svga->split already has the +1 of the line compare */
+        svga->split = ((svga->split - 1) >> shift) + 1;
     }
 
     if (svga->getclock == NULL) {
@@ -848,7 +863,7 @@ et4000_init(const device_t *info)
             vram                                = device_get_config_int("memory");
             video_clamp_vram(bios_flags, &vram);
             dev->vram_size                      = vram << 10;
-            video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_et4000_isa);
+            video_inform_card(&dev->svga.timing, &timing_et4000_isa, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
             svga_init(info, &dev->svga, dev, dev->vram_size,
                       et4000_recalctimings, et4000_in, et4000_out,
                       NULL, NULL);
@@ -860,7 +875,7 @@ et4000_init(const device_t *info)
 
         case ET4000_TYPE_MCA: /* MCA ET4000AX */
             dev->vram_size                      = 1024 << 10;
-            video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_et4000_mca);
+            video_inform_card(&dev->svga.timing, &timing_et4000_mca, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
             svga_init(info, &dev->svga, dev, dev->vram_size,
                       et4000_recalctimings, et4000_in, et4000_out,
                       NULL, NULL);
@@ -883,7 +898,7 @@ et4000_init(const device_t *info)
             dev->svga.ksc5601_udc_area_msb[1]   = 0xfe;
             dev->svga.ksc5601_swap_mode         = 0;
             dev->svga.ksc5601_english_font_type = 0;
-            video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_et4000_isa);
+            video_inform_card(&dev->svga.timing, &timing_et4000_isa, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
             svga_init(info, &dev->svga, dev, dev->vram_size,
                       et4000_recalctimings, et4000k_in, et4000k_out,
                       NULL, NULL);
@@ -921,7 +936,7 @@ et4000_init(const device_t *info)
             dev->kasan_cfg_regs[6] = 0xC9;
             dev->kasan_cfg_regs[7] = 0xFE;
             dev->kasan_access_addr = 0x250;
-            video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_et4000_isa);
+            video_inform_card(&dev->svga.timing, &timing_et4000_isa, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
             svga_init(info, &dev->svga, dev, dev->vram_size,
                       et4000_kasan_recalctimings, et4000_in, et4000_out,
                       NULL, NULL);
@@ -987,7 +1002,7 @@ et4000_force_redraw(void *priv)
 {
     et4000_t *dev = (et4000_t *) priv;
 
-    dev->svga.fullchange = changeframecount;
+    dev->svga.fullchange = dev->svga.monitor->mon_changeframecount;
 }
 
 static int
@@ -1117,9 +1132,9 @@ static const device_config_t et4000_config[] = {
 };
 
 const device_t et4000_isa_device = {
-    .name          = "Tseng Labs ET4000AX (ISA)",
+    .name          = "Tseng Labs ET4000AX",
     .internal_name = "et4000ax",
-    .flags         = DEVICE_ISA,
+    .flags         = DEVICE_ISA | DEVICE_ISA16,
     .local         = ET4000_TYPE_USE_CONFIG_BIOS,
     .init          = et4000_init,
     .close         = et4000_close,
@@ -1131,7 +1146,7 @@ const device_t et4000_isa_device = {
 };
 
 const device_t et4000_mca_device = {
-    .name          = "Tseng Labs ET4000AX (MCA)",
+    .name          = "Tseng Labs ET4000AX",
     .internal_name = "et4000mca",
     .flags         = DEVICE_MCA,
     .local         = ET4000_TYPE_MCA,

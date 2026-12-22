@@ -17,6 +17,8 @@
 #ifndef EMU_CLI_H
 #define EMU_CLI_H
 
+#include <wchar.h>
+
 #define CLI_RENDER_OUTPUT stderr
 
 #ifdef USE_CLI
@@ -74,7 +76,10 @@ extern cli_term_t cli_term;
 extern const uint8_t cga_ansi_palette[];
 
 /* video.c */
-extern int cli_blit;
+extern ATOMIC_INT cli_blit;
+
+struct monitor_t;
+extern struct monitor_t *volatile cli_render_monitor; /* display being shown on the terminal */
 
 /* cli.c */
 extern void cli_term_setcolor(uint8_t level, char *source);
@@ -89,18 +94,18 @@ extern void cli_input_init(void);
 extern void cli_input_close(void);
 
 /* cli_render.c */
-extern void cli_render_blank(void);
-extern void cli_render_gfx(char *str);
-extern void cli_render_gfx_box(char *str);
+extern void cli_render_blank(struct monitor_t *monitor);
+extern void cli_render_gfx(struct monitor_t *monitor, const char *str);
+extern void cli_render_gfx_box(struct monitor_t *monitor, const char *str);
 #    ifdef EMU_VIDEO_H
 extern void cli_render_gfx_blit(bitmap_t *bitmap, int x, int y, int w, int h);
 #    endif
-extern void cli_render_cga(uint8_t cy, uint8_t rowcount,
+extern void cli_render_cga(struct monitor_t *monitor, uint8_t cy, uint8_t rowcount,
                            int xlimit, int xinc,
                            const uint8_t *fb, uint32_t fb_base, uint32_t fb_mask, uint8_t fb_step,
                            uint8_t do_render, uint8_t do_blink,
                            uint32_t ca, uint8_t con);
-extern void cli_render_mda(int xlimit, uint8_t rowcount,
+extern void cli_render_mda(struct monitor_t *monitor, int xlimit, uint8_t rowcount,
                            const uint8_t *fb, uint16_t fb_base,
                            uint8_t do_render, uint8_t do_blink,
                            uint16_t ca, uint8_t con);
@@ -113,7 +118,7 @@ extern void cli_render_monitorexit(void);
 
 extern int  cli_render_setcolor_none(char *p, uint8_t index, uint8_t is_background);
 extern void cli_render_setcolorlevel(void);
-extern void cli_render_setpal(uint8_t index, uint32_t color);
+extern void cli_render_setpal(struct monitor_t *monitor, uint8_t index, uint32_t color);
 extern void cli_render_updatescreen(void);
 
 extern void cli_render_process_screenshot(char *path, uint32_t *buf, int start_x, int start_y, int w, int h, int row_len);

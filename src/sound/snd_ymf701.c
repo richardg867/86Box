@@ -39,6 +39,7 @@
 #include <86box/rom.h>
 #include <86box/plat_unused.h>
 #include <86box/log.h>
+#include <86box/filters.h>
 
 #ifdef ENABLE_YMF701_LOG
 int ymf701_do_log = ENABLE_YMF701_LOG;
@@ -61,8 +62,13 @@ static int ymf701_wss_dma[4]  = { 0, 0, 1, 3 };
 static int ymf701_wss_dma2[4] = { 1, 1, 0, 0 };
 static int ymf701_wss_irq[8]  = { 0, 7, 9, 10, 11, 0, 0, 0 };
 
+static double ymf701_input_gain_vols_4bits[16];
+
 typedef struct ymf701_t {
     uint8_t type;
+
+    void *src_wss;
+    void *line_mon; /* the mixers playing the line in */
 
     uint8_t wss_config;
     uint8_t reg_enabled;
@@ -92,6 +98,20 @@ typedef struct ymf701_t {
 
     void *    log;  /* New logging system */
 } ymf701_t;
+
+/* Line In into the output mix, following the mixer CD audio follows: the
+   codec's line input (I18/I19) in WSS mode, the SB Pro mixer's line volume
+   (2Eh) and master in SB mode. */
+static void
+ymf701_line_gain(void *priv, double *l, double *r)
+{
+    const ymf701_t *ymf701 = (const ymf701_t *) priv;
+
+    if (ymf701->cur_wss_enabled)
+        ad1848_line_gain((void *) &ymf701->ad1848, l, r);
+    else
+        sb_line_gain_sbpro(ymf701->sb, l, r);
+}
 
 static void
 ymf701_filter_opl(void *priv, double *out_l, double *out_r)
@@ -156,6 +176,165 @@ ymf701_wss_write(uint16_t addr, uint8_t val, void *priv)
     }
 }
 
+#define YMF701_RECORD_CLAMP(x) (((x) < -32768) ? -32768 : (((x) > 32767) ? 32767 : (x)))
+
+/* filter when freq < capture rate */
+#define YMF701_RECORD_ANTIALIAS 1
+
+/* nyquist anti alias */
+#define YMF701_RECORD_AA_NYQ 0.9
+
+/* audio filter called on filter rate change */
+static void
+ymf701_record_aa_design(ad1848_t *ad1848, int out_rate, int in_rate)
+{
+    const double fc    = (YMF701_RECORD_AA_NYQ * 0.5) * ((double) out_rate);
+    const double w0    = (2.0 * M_PI * fc) / ((double) in_rate);
+    const double cw    = cos(w0);
+    const double sw    = sin(w0);
+    const double alpha = sw / (2.0 * 0.70710678118654752);
+    const double a0    = 1.0 + alpha;
+
+    ad1848->record_aa_b0_mic = ((1.0 - cw) / 2.0) / a0;
+    ad1848->record_aa_b1_mic = (1.0 - cw) / a0;
+    ad1848->record_aa_b2_mic = ad1848->record_aa_b0_mic;
+    ad1848->record_aa_a1_mic = (-2.0 * cw) / a0;
+    ad1848->record_aa_a2_mic = (1.0 - alpha) / a0;
+}
+
+static double
+ymf701_record_aa_step(ad1848_t *ad1848, int ch, double x)
+{
+    const double y = (ad1848->record_aa_b0_mic * x) + ad1848->record_aa_z1_mic[ch];
+
+    ad1848->record_aa_z1_mic[ch] = (ad1848->record_aa_b1_mic * x) - (ad1848->record_aa_a1_mic * y)
+                                + ad1848->record_aa_z2_mic[ch];
+    ad1848->record_aa_z2_mic[ch] = (ad1848->record_aa_b2_mic * x) - (ad1848->record_aa_a2_mic * y);
+
+    return y;
+}
+
+static void
+ymf701_put_buffer(int16_t *host, int16_t *line, int len, void *priv)
+{
+    ymf701_t *ymf701 = (ymf701_t *) priv;
+
+    /* divisor is rate capture device opened at*/
+    const int cap_rate = sound_backend_input_get_rate();
+    const int denom    = (cap_rate > 0) ? cap_rate : SOUND_FREQ;
+    int rate = 0;
+    if (ymf701->ad1848.regs[9] & 0x02)
+        rate = ymf701->ad1848.freq;
+    else
+        rate = ymf701->sb->dsp.sb_freq;
+
+    int c;
+    int gain_l;
+    int gain_r;
+    int sel_l_mic, sel_l_linel;
+    int sel_r_mic, sel_r_liner;
+    int interp;
+    int filt;
+
+    /* freq is 0 until the guest programs a rate  */
+    if (rate <= 0)
+        return;
+
+    if ((denom != ymf701->ad1848.record_denom_mic) || (rate != ymf701->ad1848.record_rate_mic)) {
+        ymf701->ad1848.record_denom_mic      = denom;
+        ymf701->ad1848.record_rate_mic       = rate;
+        ymf701->ad1848.record_phase_mic      = 0;
+        ymf701->ad1848.record_prev_l_mic     = 0;
+        ymf701->ad1848.record_prev_r_mic     = 0;
+        ymf701->ad1848.record_prev_valid_mic = 0;
+
+        ymf701->ad1848.record_aa_z1_mic[0] = 0.0;
+        ymf701->ad1848.record_aa_z1_mic[1] = 0.0;
+        ymf701->ad1848.record_aa_z2_mic[0] = 0.0;
+        ymf701->ad1848.record_aa_z2_mic[1] = 0.0;
+        ymf701->ad1848.record_aa_active_mic = 0;
+
+#if YMF701_RECORD_ANTIALIAS
+        /* only when decimating */
+        if (rate < denom) {
+            ymf701_record_aa_design(&ymf701->ad1848, rate, denom);
+            ymf701->ad1848.record_aa_active_mic = 1;
+        }
+#endif
+    }
+
+    interp = (rate != denom);
+    filt   = ymf701->ad1848.record_aa_active_mic;
+
+    gain_l = ymf701->ad1848.regs[0] & 0x0f;
+    gain_r = ymf701->ad1848.regs[1] & 0x0f;
+
+    sel_l_mic   = (((ymf701->ad1848.regs[0] & 0xc0) == 0x80) ? 1 : 0);
+    sel_l_linel = (((ymf701->ad1848.regs[0] & 0xc0) == 0x00) ? 1 : 0);
+
+    sel_r_mic   = (((ymf701->ad1848.regs[1] & 0xc0) == 0x80) ? 1 : 0);
+    sel_r_liner = (((ymf701->ad1848.regs[1] & 0xc0) == 0x00) ? 1 : 0);
+
+    for (c = 0; c < len * 2; c += 2) {
+        const int32_t cap_l = (int32_t) line[c];
+        const int32_t cap_r = (int32_t) line[c + 1];
+
+        /* mic is the host's input, mixed to mono. truncating division for dc symmetry */
+        const int32_t mic = ((int32_t) host[c] + (int32_t) host[c + 1]) / 2;
+
+        int32_t mix_l = (mic * sel_l_mic) + (cap_l * sel_l_linel);
+        int32_t mix_r = (mic * sel_r_mic) + (cap_r * sel_r_liner);
+        int32_t in_l;
+        int32_t in_r;
+
+        /* run on every input frame*/
+        if (filt) {
+            mix_l = (int32_t) lrint(ymf701_record_aa_step(&ymf701->ad1848, 0, (double) mix_l));
+            mix_r = (int32_t) lrint(ymf701_record_aa_step(&ymf701->ad1848, 1, (double) mix_r));
+        }
+
+        in_l = YMF701_RECORD_CLAMP(mix_l * ymf701_input_gain_vols_4bits[gain_l]);
+        in_r = YMF701_RECORD_CLAMP(mix_r * ymf701_input_gain_vols_4bits[gain_r]);
+
+        /* start new device change with first frame in interpolartor queue */
+        if (!ymf701->ad1848.record_prev_valid_mic) {
+            ymf701->ad1848.record_prev_l_mic     = in_l;
+            ymf701->ad1848.record_prev_r_mic     = in_r;
+            ymf701->ad1848.record_prev_valid_mic = 1;
+        }
+
+        /* phase ticks this forward, while-loop for new samples so they arent dropped */
+        ymf701->ad1848.record_phase_mic += rate;
+        while (ymf701->ad1848.record_phase_mic >= denom) {
+            int32_t out_l;
+            int32_t out_r;
+
+            ymf701->ad1848.record_phase_mic -= denom; /* denom tracks input frame vs emitted frame , (rate - phase) / rate */
+
+            if (interp) {
+
+                const int32_t num = rate - ymf701->ad1848.record_phase_mic;
+
+                out_l = ymf701->ad1848.record_prev_l_mic
+                        + (int32_t) ((((int64_t) (in_l - ymf701->ad1848.record_prev_l_mic)) * num) / rate);
+                out_r = ymf701->ad1848.record_prev_r_mic
+                        + (int32_t) ((((int64_t) (in_r - ymf701->ad1848.record_prev_r_mic)) * num) / rate);
+            } else {
+                out_l = in_l;
+                out_r = in_r;
+            }
+
+            ymf701->ad1848.record_buffer[ymf701->ad1848.record_pos_write_mic]                = (int16_t) out_l;
+            ymf701->ad1848.record_buffer[(ymf701->ad1848.record_pos_write_mic + 1) & 0xffff] = (int16_t) out_r;
+
+            ymf701->ad1848.record_pos_write_mic = (ymf701->ad1848.record_pos_write_mic + 2) & 0xffff;
+        }
+
+        ymf701->ad1848.record_prev_l_mic = in_l;
+        ymf701->ad1848.record_prev_r_mic = in_r;
+    }
+}
+
 static void
 ymf701_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 {
@@ -163,8 +342,10 @@ ymf701_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 
     /* wss part */
     ad1848_update(&ymf701->ad1848);
-    for (uint16_t c = 0; c < len * 2; c++)
-        buffer[c] += (ymf701->ad1848.buffer[c] / 2);
+    for (int c = 0; c < len * 2; c += 2) {
+        buffer[c] += (int32_t) (low_fir_ad1848(0, (double) ymf701->ad1848.buffer[c]));
+        buffer[c + 1] += (int32_t) (low_fir_ad1848(1, (double) ymf701->ad1848.buffer[c + 1]));
+    }
 
     ymf701->ad1848.pos = 0;
 }
@@ -372,7 +553,8 @@ ymf701_reg_read(uint16_t addr, void *priv)
                 temp = ymf701->index;
                 break;
             case 0xF87:
-                temp = ymf701->regs[ymf701->index];
+                if (ymf701->index < sizeof(ymf701->regs))
+                    temp = ymf701->regs[ymf701->index];
                 /* Only goes into phase 2 on data reads? */
                 ymf701->passwd_phase = 0x02;
                 ymf701_log(ymf701->log, "Passwd phase 2\n");
@@ -454,17 +636,48 @@ ymf701_init(const device_t *info)
 
     io_sethandler(ymf701->cur_sb_addr + 4, 0x0002, sb_ct1345_mixer_read, NULL, NULL, sb_ct1345_mixer_write, NULL, NULL, ymf701->sb);
 
-    sound_add_handler(ymf701_get_buffer, ymf701);
-    sound_add_handler(ymf701_get_sbpro_buffer, ymf701);
-    music_add_handler(sb_get_music_buffer_sbpro, ymf701->sb);
+    ymf701->src_wss      = sound_source_add_stream(I_NORMAL, ymf701_get_buffer, ymf701);
+    sound_source_set_label(ymf701->src_wss, "WSS");
+    ymf701->ad1848.clock = sound_source_get_pos_ptr(ymf701->src_wss);
+    ad1848_set_source(&ymf701->ad1848, ymf701->src_wss);
+    ymf701->sb->src_snd   = sound_source_add_stream(I_NORMAL, ymf701_get_sbpro_buffer, ymf701);
+    sound_source_set_label(ymf701->sb->src_snd, "Sound Blaster");
+    ymf701->sb->dsp.clock = sound_source_get_pos_ptr(ymf701->sb->src_snd);
+    sound_in_add_split_handler(ymf701_put_buffer, ymf701);
+    sound_in_start_input();
+
+    ymf701->sb->src_music = sound_source_add_stream(I_MUSIC, sb_get_music_buffer_sbpro, ymf701->sb);
+    if (ymf701->sb->opl.set_clock != NULL)
+        ymf701->sb->opl.set_clock(ymf701->sb->opl.priv, sound_source_get_pos_ptr(ymf701->sb->src_music));
     ad1848_set_cd_audio_channel(&ymf701->ad1848, AD1848_AUX1);
     sound_set_cd_audio_filter(ad1848_filter_cd_audio, &ymf701->ad1848);
+    ymf701->ad1848.line_reg = AD1848_LINE_IN; /* CD audio is on AUX1, the FM on AUX2 */
+    ymf701->line_mon        = sound_line_monitor_add(ymf701_line_gain, ymf701);
 
     ymf701->mpu = (mpu_t *) calloc(1, sizeof(mpu_t));
     mpu401_init(ymf701->mpu, ymf701->cur_mpu401_addr, ymf701->cur_mpu401_irq, M_UART, device_get_config_int("receive_input401"));
+    ymf701->mpu->tx_limit = 16; /* 16-byte transmit FIFO */
 
     if (device_get_config_int("receive_input"))
         midi_in_handler(1, sb_dsp_input_msg, sb_dsp_input_sysex, sb_dsp_input_remain, &ymf701->sb->dsp);
+
+    double attenuation;
+    for (uint8_t c = 0; c < 16; c++) {
+        attenuation = 0.0;
+        if (c & 0x01)
+            attenuation += 1.5;
+        if (c & 0x02)
+            attenuation += 3.0;
+        if (c & 0x04)
+            attenuation += 6.0;
+        if (c & 0x08)
+            attenuation += 12.0;
+
+        /* dB of amplitude, kept as a fraction: truncated, 0 to 3 dB would all give 1 */
+        attenuation = pow(10, attenuation / 20);
+
+        ymf701_input_gain_vols_4bits[c] = attenuation;
+    }
 
     return ymf701;
 }
@@ -479,6 +692,8 @@ ymf701_close(void *priv)
         ymf701->log = NULL;
     }
 
+    sound_source_remove(ymf701->src_wss);
+    sound_line_monitor_remove(ymf701->line_mon);
     sb_close(ymf701->sb);
     free(ymf701->mpu);
     free(priv);
@@ -524,7 +739,7 @@ static const device_config_t ymf701_config[] = {
 const device_t ymf701_device = {
     .name          = "Yamaha YMF-701 (OPL3-SA)",
     .internal_name = "ymf701",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = 0x00,
     .init          = ymf701_init,
     .close         = ymf701_close,

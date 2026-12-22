@@ -56,6 +56,7 @@ const uint8_t scsi_disk_command_flags[0x100] = {
     [0x0a ... 0x0b] = IMPLEMENTED | CHECK_READY,
     [0x12]          = IMPLEMENTED | ALLOW_UA,
     [0x13]          = IMPLEMENTED | CHECK_READY | SCSI_ONLY,
+    [0x1b]          = IMPLEMENTED | CHECK_READY | SCSI_ONLY,
     [0x15]          = IMPLEMENTED,
     [0x16 ... 0x17] = IMPLEMENTED | SCSI_ONLY,
     [0x1a]          = IMPLEMENTED,
@@ -66,9 +67,11 @@ const uint8_t scsi_disk_command_flags[0x100] = {
     [0x2a ... 0x2b] = IMPLEMENTED | CHECK_READY,
     [0x2e]          = IMPLEMENTED | CHECK_READY,
     [0x2f]          = IMPLEMENTED | CHECK_READY | SCSI_ONLY,
+    [0x35]          = IMPLEMENTED | CHECK_READY,
     [0x41]          = IMPLEMENTED | CHECK_READY,
     [0x55]          = IMPLEMENTED,
     [0x5a]          = IMPLEMENTED,
+    [0x91]          = IMPLEMENTED | CHECK_READY,
     [0xa8]          = IMPLEMENTED | CHECK_READY,
     [0xaa]          = IMPLEMENTED | CHECK_READY,
     [0xae]          = IMPLEMENTED | CHECK_READY,
@@ -282,11 +285,13 @@ scsi_disk_mode_sense_read(const scsi_disk_t *dev, const uint8_t pgctl,
                     case 0:
                     case 1:
                         return scsi_disk_mode_sense_pages_default.pages[page][pos];
-                    /* Actual sectors + the 1 "alternate sector" we report. */
+                    /* Actual sectors + the 1 "alternate sector" we report.
+                       PC-98 partitions are cylinder-aligned to the real
+                       geometry, so report it unmodified there. */
                     case 10:
-                        return ((dev->drv->spt + 1) >> 8) & 0xff;
+                        return ((dev->drv->spt + !IS_ARCH(machine, MACHINE_PC98)) >> 8) & 0xff;
                     case 11:
-                        return (dev->drv->spt + 1) & 0xff;
+                        return (dev->drv->spt + !IS_ARCH(machine, MACHINE_PC98)) & 0xff;
                 }
 
             default:
@@ -311,7 +316,8 @@ uint32_t
 scsi_disk_mode_sense(const scsi_disk_t *dev, uint8_t *buf, uint32_t pos,
                      uint8_t page, const uint8_t block_descriptor_len)
 {
-    int     size = hdd_image_get_last_sector(dev->id);
+    int           size  = hdd_image_get_last_sector(dev->id);
+    const uint8_t pgctl = (page >> 6) & 3;
 
     page &= 0x3f;
 
@@ -326,11 +332,13 @@ scsi_disk_mode_sense(const scsi_disk_t *dev, uint8_t *buf, uint32_t pos,
         buf[pos++] = 0;
     }
 
-    for (uint8_t i = 0; i < 0x40; i++) {
+    for (uint8_t pg = 1; pg < 0x41; pg++) {
+        /* Make sure page 0 is always transferred last. */
+        const uint8_t i = (pg == 0x40) ? 0 : pg;
         if ((page == GPMODE_ALL_PAGES) || (page == i)) {
-            if (scsi_disk_mode_sense_page_flags & (1LL << (uint64_t) page)) {
-                const uint8_t pgctl  = (page >> 6) & 3;
-                const uint8_t msplen = scsi_disk_mode_sense_read(dev, pgctl, i, 1);
+            const uint8_t msplen = scsi_disk_mode_sense_read(dev, pgctl, i, 1);
+
+            if ((scsi_disk_mode_sense_page_flags & (1LL << ((uint64_t) i))) && msplen) {
                 buf[pos++]           = scsi_disk_mode_sense_read(dev, pgctl, i, 0);
                 buf[pos++]           = msplen;
                 scsi_disk_log(dev->log, "MODE SENSE: Page [%02X] length %i\n",
@@ -790,7 +798,16 @@ scsi_disk_blocks(scsi_disk_t *dev, int32_t *len, const int out)
         } else {
             *len    = dev->requested_blocks << 9;
 
-            for (int i = 0; i < dev->requested_blocks; i++) {
+            /* Transfer the whole request in one image call. If that fails,
+               redo it one sector at a time below, so the error is reported
+               for the exact failing sector, as before. */
+            const int batch = out ?
+                hdd_image_write(dev->id, dev->sector_pos, dev->requested_blocks, dev->temp_buffer) :
+                hdd_image_read(dev->id, dev->sector_pos, dev->requested_blocks, dev->temp_buffer);
+
+            if (batch >= 0)
+                dev->sector_pos += dev->requested_blocks;
+            else for (int i = 0; i < dev->requested_blocks; i++) {
                 if (out) {
                     if (hdd_image_write(dev->id, dev->sector_pos, 1, dev->temp_buffer +
                                         (i << 9)) < 0) {
@@ -1029,7 +1046,39 @@ scsi_disk_command(scsi_common_t *sc, const uint8_t *cdb)
         case GPCMD_SCSI_RESERVE:
         case GPCMD_SCSI_RELEASE:
         case GPCMD_TEST_UNIT_READY:
+        /* A hard disk here is spinning from the moment it exists, so
+           START STOP UNIT has nothing to do but succeed. Firmware that
+           sends it -- the Adaptec 1.x BIOSes do, before the boot -- and
+           was told ILLEGAL REQUEST gave up on the drive. */
+        case GPCMD_START_STOP_UNIT:
+            scsi_disk_set_phase(dev, SCSI_PHASE_STATUS);
+            scsi_disk_command_complete(dev);
+            break;
+
+        /* SYNCHRONIZE CACHE (10) and (16): the whole image reaches stable
+           storage, whatever range the command names. A failed host flush
+           is logged but never fails the command. */
+        case GPCMD_SYNCHRONIZE_CACHE:
+        case GPCMD_SYNCHRONIZE_CACHE_16:
+            if (hdd_image_flush(dev->id) < 0)
+                scsi_disk_log(dev->log, "Host flush of hard disk %i failed, ignored\n", dev->id);
+            scsi_disk_set_phase(dev, SCSI_PHASE_STATUS);
+            scsi_disk_command_complete(dev);
+            break;
+
         case GPCMD_FORMAT_UNIT:
+            if ((dev->drv->bus_type == HDD_BUS_SCSI) && (cdb[1] & 0x10)) {
+                /* FmtData=1: receive the 4-byte defect list header (and optional defect list). */
+                len = (*BufLen > 4) ? *BufLen : 4;
+                scsi_disk_buf_alloc(dev, len);
+                scsi_disk_set_buf_len(dev, BufLen, &len);
+                if (len > 0) {
+                    scsi_disk_set_phase(dev, SCSI_PHASE_DATA_OUT);
+                    dev->total_length = len;
+                    scsi_disk_data_command_finish(dev, len, len, len, 1);
+                    break;
+                }
+            }
             scsi_disk_set_phase(dev, SCSI_PHASE_STATUS);
             scsi_disk_command_complete(dev);
             break;
@@ -1300,40 +1349,60 @@ scsi_disk_command(scsi_common_t *sc, const uint8_t *cdb)
                 scsi_disk_buf_alloc(dev, 65536);
             }
 
-            memset(dev->temp_buffer, 0, len);
-            alloc_length = len;
-
-            if (cdb[0] == GPCMD_MODE_SENSE_6) {
-                len = scsi_disk_mode_sense(dev, dev->temp_buffer, 4,
-                                           cdb[2], block_desc);
-                if (len > alloc_length)
-                    len = alloc_length;
-                dev->temp_buffer[0] = len - 1;
-                dev->temp_buffer[1] = 0;
-                if (block_desc)
-                    dev->temp_buffer[3] = 8;
-            } else {
-                len = scsi_disk_mode_sense(dev, dev->temp_buffer, 8, cdb[2], block_desc);
-                if (len > alloc_length)
-                    len = alloc_length;
-                dev->temp_buffer[0] = (len - 2) >> 8;
-                dev->temp_buffer[1] = (len - 2) & 255;
-                dev->temp_buffer[2] = 0;
-                if (block_desc) {
-                    dev->temp_buffer[6] = 0;
-                    dev->temp_buffer[7] = 8;
-                }
-            }
-
-            if (len > alloc_length)
-                len = alloc_length;
-            else if (len < alloc_length)
+            /*
+               If PC == 0 and page code == 0, return only the header and,
+               if applicable, the block descriptor.
+             */
+            if (!cdb[2] || (scsi_disk_mode_sense_page_flags &
+                            (1LL << (uint64_t) (cdb[2] & 0x3f)))) {
+                memset(dev->temp_buffer, 0, len);
                 alloc_length = len;
 
-            scsi_disk_set_buf_len(dev, BufLen, &alloc_length);
-            scsi_disk_log(dev->log, "Reading mode page: %02X...\n", cdb[2]);
+                if (cdb[0] == GPCMD_MODE_SENSE_6) {
+                    len = scsi_disk_mode_sense(dev, dev->temp_buffer, 4,
+                                               cdb[2], block_desc);
+                    if (block_desc && alloc_length == 0x40 &&
+                        ((cdb[2] == 0x3f) || (cdb[2] == 0xff)) &&
+                        dev->drv->bus_type == HDD_BUS_SCSI &&
+                        hdd_scsi_controller_requires_nec_scsi1(scsi_bus_get_controller_internal_name(scsi_bus))) {
+                        /* The PC-9801-55 BIOS reads geometry at fixed offsets in
+                           this reply. Its drive table shares the upper cylinder
+                           nibble with the sector size and drive flags. */
+                        const uint32_t cylinders = MIN(dev->drv->tracks, 0x1000u);
+                        dev->temp_buffer[0x17] = dev->drv->hpc;
+                        dev->temp_buffer[0x1f] = dev->drv->spt;
+                        dev->temp_buffer[0x28] &= ~0x40;
+                        dev->temp_buffer[0x2f] = cylinders >> 8;
+                        dev->temp_buffer[0x30] = cylinders & 0xff;
+                    }
+                    dev->temp_buffer[0] = len - 1;
+                    len                 = MIN(len, alloc_length);
+                    dev->temp_buffer[1] = 0;
+                    if (block_desc)
+                        dev->temp_buffer[3] = 8;
+                } else {
+                    len = scsi_disk_mode_sense(dev, dev->temp_buffer, 8, cdb[2], block_desc);
+                    dev->temp_buffer[0] = (len - 2) >> 8;
+                    dev->temp_buffer[1] = (len - 2) & 255;
+                    len                 = MIN(len, alloc_length);
+                    dev->temp_buffer[2] = 0;
+                    if (block_desc) {
+                        dev->temp_buffer[6] = 0;
+                        dev->temp_buffer[7] = 8;
+                    }
+                }
 
-            scsi_disk_data_command_finish(dev, len, len, alloc_length, 0);
+                if (len > alloc_length)
+                    len = alloc_length;
+                else if (len < alloc_length)
+                    alloc_length = len;
+
+                scsi_disk_set_buf_len(dev, BufLen, &alloc_length);
+                scsi_disk_log(dev->log, "Reading mode page: %02X...\n", cdb[2]);
+
+                scsi_disk_data_command_finish(dev, len, len, len, 0);
+            } else
+                scsi_disk_invalid_field(dev, cdb[2]);
             break;
 
         case GPCMD_MODE_SELECT_6:
@@ -1572,6 +1641,11 @@ scsi_disk_phase_data_out(scsi_common_t *sc)
             ret = 0;
         break;
 
+        case GPCMD_FORMAT_UNIT:
+            scsi_disk_log(dev->log, "FORMAT UNIT: defect list header %02X %02X %02X %02X\n",
+                          dev->temp_buffer[0], dev->temp_buffer[1],
+                          dev->temp_buffer[2], dev->temp_buffer[3]);
+            break;
         case GPCMD_VERIFY_6:
         case GPCMD_VERIFY_10:
         case GPCMD_VERIFY_12:
@@ -1704,7 +1778,7 @@ scsi_disk_get_max(UNUSED(const ide_t *ide), int ide_has_dma, const int type)
             ret = ide_has_dma ? 2 : -1;
             break;
         case TYPE_UDMA:
-            ret = ide_has_dma ? 5 : -1;
+            ret = ide_has_dma ? 6 : -1;
             break;
         default:
             ret = -1;
@@ -1811,7 +1885,8 @@ scsi_disk_hard_reset(void)
 
             valid = 1;
 
-            hdd_preset_apply(c);
+            const char *ctrl_name = scsi_bus_get_controller_internal_name(scsi_bus);
+            hdd_preset_apply_for_scsi_controller(c, ctrl_name);
 
             if (hdd[c].priv == NULL) {
                 hdd[c].priv  = (scsi_disk_t *) calloc(1, sizeof(scsi_disk_t));

@@ -24,6 +24,12 @@ msgstr "&Oikea CTRL on vasen ALT"
 msgid "&Hard reset"
 msgstr "&Uudelleenkäynnistys (kylmä)"
 
+msgid "Hard reset into &Setup (hold HELP)"
+msgstr ""
+
+msgid "Hard reset holding the HELP key, to enter the setup menu"
+msgstr ""
+
 msgid "&Ctrl+Alt+Del"
 msgstr "&Ctrl+Alt+Del"
 
@@ -48,10 +54,13 @@ msgstr "&Näytä"
 msgid "&Hide status bar"
 msgstr "&Piilota tilapalkki"
 
+msgid "Show US&B activity"
+msgstr ""
+
 msgid "Hide &toolbar"
 msgstr "Piilota &työkalupalkki"
 
-msgid "&Resizeable window"
+msgid "&Resizable window"
 msgstr "&Salli koon muuttaminen"
 
 msgid "R&emember size && position"
@@ -81,6 +90,9 @@ msgstr "&Määritä koko…"
 msgid "Force &4:3 display ratio"
 msgstr "Pakota &4:3-kuvasuhde"
 
+msgid "Force &machine display ratio"
+msgstr ""
+
 msgid "Force &%1:%2 display ratio"
 msgstr "Pakota &%1:%2-kuvasuhde"
 
@@ -90,32 +102,8 @@ msgstr "&Ikkunan kokokerroin"
 msgid "&0.5x"
 msgstr "&0.5x"
 
-msgid "&1x"
-msgstr "&1x"
-
 msgid "1.&5x"
 msgstr "1.&5x"
-
-msgid "&2x"
-msgstr "&2x"
-
-msgid "&3x"
-msgstr "&3x"
-
-msgid "&4x"
-msgstr "&4x"
-
-msgid "&5x"
-msgstr "&5x"
-
-msgid "&6x"
-msgstr "&6x"
-
-msgid "&7x"
-msgstr "&7x"
-
-msgid "&8x"
-msgstr "&8x"
 
 msgid "Fi&lter method"
 msgstr "&Suodatusmetodi"
@@ -149,6 +137,15 @@ msgstr "&Kokonaislukuskaalaus"
 
 msgid "4:&3 Integer scale"
 msgstr "4:&3 Kokonaislukuskaalaus"
+
+msgid "&Center"
+msgstr ""
+
+msgid "4:3 Cen&ter"
+msgstr ""
+
+msgid "4:3 Integer scale (&vertical)"
+msgstr ""
 
 msgid "Inverted VGA monitor"
 msgstr "VGA-näyttö käänteisillä väreillä"
@@ -188,6 +185,135 @@ msgstr "Yliskannaus"
 
 msgid "Change contrast for monochrome display"
 msgstr "Muuta harmaavärinäytön kontrastia"
+
+msgid "Disable pixel and line doubling"
+msgstr ""
+
+msgid "Video capture card:"
+msgstr ""
+
+msgid "Video input"
+msgstr ""
+
+msgid "Source:"
+msgstr ""
+
+msgid "Field standard:"
+msgstr ""
+
+msgid "RF channel:"
+msgstr ""
+
+msgid "The channel TV tuners receive the video input on, as an RF modulator of the standard's region would output it, when no TV stations are set up."
+msgstr ""
+
+msgid "Aspect ratio:"
+msgstr ""
+
+msgid "How pictures from images, video files and streams are fitted into the 4:3 video frame."
+msgstr ""
+
+msgid "Letterbox"
+msgstr ""
+
+msgid "Stretch to 4:3"
+msgstr ""
+
+msgid "Stretch to 16:9 with letterbox"
+msgstr ""
+
+msgid "Image file:"
+msgstr ""
+
+msgid "Video file:"
+msgstr ""
+
+msgid "Stream URL:"
+msgstr ""
+
+msgid "TV stations:"
+msgstr ""
+
+msgid "TV Stations…"
+msgstr ""
+
+msgid "Test pattern"
+msgstr ""
+
+msgid "Image"
+msgstr ""
+
+msgid "Local video"
+msgstr ""
+
+msgid "Raw YUYV file"
+msgstr ""
+
+msgid "NTSC-Japan (NTSC-M-JP)"
+msgstr ""
+
+msgid "%1 (%L2 fields/s)"
+msgstr ""
+
+msgid "Images"
+msgstr ""
+
+msgid "Virtual TV stations received by emulated TV tuners,\nsuch as the ones on the 3dfx Voodoo3 3500 TV and Bt848 cards."
+msgstr ""
+
+msgid "Raw YUYV video"
+msgstr ""
+
+msgid "Video files"
+msgstr ""
+
+msgid "Channel %1"
+msgstr ""
+
+msgid "Cable %1"
+msgstr ""
+
+msgid "TV Stations"
+msgstr ""
+
+msgid "Stations broadcast to the emulated TV tuners of this machine, on the channels of the video standard set in the video input settings. Video files and network streams are decoded with FFmpeg. With no stations, the video input is broadcast on its RF channel."
+msgstr ""
+
+msgid "%1 (not in this standard)"
+msgstr ""
+
+msgid "Video file"
+msgstr ""
+
+msgid "Image file"
+msgstr ""
+
+msgid "Color bars, or #RRGGBB for a plain color"
+msgstr ""
+
+msgid "The video input set in the display settings"
+msgstr ""
+
+msgid "Select image"
+msgstr ""
+
+msgid "Select video file"
+msgstr ""
+
+msgid "Two stations are on %1. Give each station its own channel."
+msgstr ""
+
+msgid "%1 and %2 are on the same frequency. Give each station its own frequency."
+msgstr ""
+
+msgid "The station on %1 has nothing to broadcast. Choose its file, stream or image."
+msgstr ""
+
+msgid "The test pattern on %1 takes a color as #RRGGBB, or nothing for color bars."
+msgstr ""
+
+msgid "The station on %1: %2"
+msgstr ""
 
 msgid "&Media"
 msgstr "&Media"
@@ -234,11 +360,44 @@ msgstr "&Ääni"
 msgid "&Preferences…"
 msgstr "&Sovellusasetukset…"
 
-msgid "Enable &Discord integration"
-msgstr "&Discord-integraatio"
-
 msgid "Sound &gain…"
 msgstr "&Äänitasot…"
+
+msgid "M&IDI output device"
+msgstr ""
+
+msgid "Restart &device"
+msgstr ""
+
+msgid "Send MIDI &command"
+msgstr ""
+
+msgid "&GM System On"
+msgstr ""
+
+msgid "G&S Reset"
+msgstr ""
+
+msgid "&XG System On"
+msgstr ""
+
+msgid "&MT-32 Reset"
+msgstr ""
+
+msgid "All &notes off"
+msgstr ""
+
+msgid "Show MIDI &LCD"
+msgstr ""
+
+msgid "MIDI LCD"
+msgstr ""
+
+msgid "Always on &top"
+msgstr ""
+
+msgid "&Close"
+msgstr ""
 
 msgid "Begin trace"
 msgstr "Aloita jäljitys"
@@ -285,17 +444,32 @@ msgstr "&Levykuva…"
 msgid "E&xport to 86F…"
 msgstr "&Vie 86F-tiedostoon…"
 
+msgid "Nex&t disk"
+msgstr ""
+
+msgid "Nex&t disc"
+msgstr ""
+
+msgid "Pre&vious disk"
+msgstr ""
+
+msgid "Pre&vious disc"
+msgstr ""
+
 msgid "&Mute"
 msgstr "&Mykistä"
-
-msgid "E&mpty"
-msgstr "&Tyhjä"
 
 msgid "Reload previous image"
 msgstr "Lataa edellinen levykuva uudelleen"
 
-msgid "&Folder…"
-msgstr "&Kansio…"
+msgid "Mount &folder…"
+msgstr "Liitä &kansio…"
+
+msgid "Mount folder (&High Sierra)…"
+msgstr ""
+
+msgid "Mount folder (&UDF only)…"
+msgstr ""
 
 msgid "Preferences"
 msgstr "Sovellusasetukset"
@@ -305,6 +479,12 @@ msgstr "Äänen taso"
 
 msgid "New Image"
 msgstr "Uusi levykuva"
+
+msgid "Removable disk type:"
+msgstr ""
+
+msgid "MO type:"
+msgstr ""
 
 msgid "Settings"
 msgstr "Asetukset"
@@ -318,14 +498,8 @@ msgstr "OK"
 msgid "Cancel"
 msgstr "Peruuta"
 
-msgid "&Default"
-msgstr "&Oletus"
-
 msgid "Language:"
 msgstr "Kieli:"
-
-msgid "Gain"
-msgstr "Taso"
 
 msgid "File name:"
 msgstr "Tiedostonimi:"
@@ -335,9 +509,6 @@ msgstr "Levyn koko:"
 
 msgid "RPM mode:"
 msgstr "Kierroslukutila:"
-
-msgid "Progress:"
-msgstr "Edistyminen:"
 
 msgid "Width:"
 msgstr "Leveys:"
@@ -360,12 +531,6 @@ msgstr "Suorituskyky"
 msgid "Machine type:"
 msgstr "Tietokoneen tyyppi:"
 
-msgid "[1989] i486 (Socket 168 and 1)"
-msgstr "[1989] i486 (Socket 168 ja 1)"
-
-msgid "[1994] i486 (Miscellaneous)"
-msgstr "[1994] i486 (Sekalaiset)"
-
 msgid "[1995] Socket 7 (Single Voltage)"
 msgstr "[1995] Socket 7 (Single Voltage)"
 
@@ -387,17 +552,29 @@ msgstr "Suoritin:"
 msgid "CPU type:"
 msgstr "Suorittimen tyyppi:"
 
-msgid "Speed:"
-msgstr "Nopeus:"
-
 msgid "Frequency:"
 msgstr "Taajuus:"
+
+msgid "Underclocked"
+msgstr ""
+
+msgid "Overclocked"
+msgstr ""
+
+msgid "Engineering Sample"
+msgstr ""
 
 msgid "%1 MHz"
 msgstr "%1 MHz"
 
 msgid "FPU:"
 msgstr "Apusuoritin:"
+
+msgid "Weitek WTL 3167/4167 coprocessor"
+msgstr ""
+
+msgid "Memory-mapped floating-point coprocessor at C0000000h for compatible 386/486 software."
+msgstr ""
 
 msgid "Internal"
 msgstr "Sisäinen"
@@ -408,20 +585,47 @@ msgstr "Odotustilat:"
 msgid "MB"
 msgstr "Mt"
 
+msgid "GB"
+msgstr ""
+
+msgid "%1 MB"
+msgstr ""
+
+msgid "%1 GB"
+msgstr ""
+
 msgid "Memory:"
 msgstr "Muisti:"
 
-msgid "Time synchronization"
-msgstr "Kellon synkronointi"
+msgid "Synchronize with host clock"
+msgstr ""
 
-msgid "Disabled"
-msgstr "Ei käytössä"
+msgid "Time zone:"
+msgstr ""
 
-msgid "Enabled (local time)"
-msgstr "Käytössä (paikallinen)"
+msgid "Local"
+msgstr ""
 
-msgid "Enabled (UTC)"
-msgstr "Käytössä (UTC)"
+msgid "UTC"
+msgstr ""
+
+msgid "Date:"
+msgstr ""
+
+msgid "Match the host"
+msgstr ""
+
+msgid "Offset the year by:"
+msgstr ""
+
+msgid "(currently %1)"
+msgstr ""
+
+msgid "Always use the year:"
+msgstr ""
+
+msgid "Do not synchronize the date"
+msgstr ""
 
 msgid "Use the 486 interpreter for 286 and 386 processors"
 msgstr "Käytä 486-tulkintaa 286- ja 386-prosessoreille"
@@ -429,23 +633,26 @@ msgstr "Käytä 486-tulkintaa 286- ja 386-prosessoreille"
 msgid "Dynamic recompiler"
 msgstr "Dynaaminen uudelleenkääntäjä"
 
-msgid "Accurate FPU environment on the dynamic recompiler"
+msgid "Dynamic recompiler is active"
 msgstr ""
 
-msgid "CPU frame size"
-msgstr "CPU frame-koko"
+msgid "Dynamic recompiler is inactive"
+msgstr ""
 
-msgid "Larger frames (less smooth)"
-msgstr "Suuret framet (vähemmän sulava)"
-
-msgid "Smaller frames (smoother)"
-msgstr "Pienemmät framet (sulavampi)"
+msgid "Debug registers on 486 and later processors"
+msgstr ""
 
 msgid "Video:"
 msgstr "Näytönohjain:"
 
 msgid "Video #2:"
 msgstr "Toinen näytönohjain:"
+
+msgid "Video #3:"
+msgstr ""
+
+msgid "Video #4:"
+msgstr ""
 
 msgid "Monitor"
 msgstr "Näyttö"
@@ -462,6 +669,9 @@ msgstr "XGA-grafiikkasuoritin"
 msgid "IBM PS/55 Display Adapter Graphics"
 msgstr "IBM PS/55-näyttöadapteri"
 
+msgid "PowerVR PCX1/PCX2 Graphics"
+msgstr ""
+
 msgid "SCSI:"
 msgstr "SCSI:"
 
@@ -470,6 +680,15 @@ msgstr "Voodoo:"
 
 msgid "Keyboard:"
 msgstr "Näppäimistö:"
+
+msgid "Key repeat:"
+msgstr ""
+
+msgid "Whether held keys repeat as the emulated keyboard repeats them, on emulated time, or as the host's key repeat sends them."
+msgstr ""
+
+msgid "Emulated keyboard"
+msgstr ""
 
 msgid "Keyboard"
 msgstr "Näppäimistö"
@@ -537,17 +756,89 @@ msgstr "MIDI-ulostulo:"
 msgid "Standalone MPU-401"
 msgstr "Erillinen MPU-401"
 
-msgid "Use FLOAT32 sound"
-msgstr "Käytä FLOAT32-ääntä"
-
 msgid "FM synth driver:"
 msgstr "FM-syntetisaattoriohjain:"
+
+msgid "C/MS synth driver:"
+msgstr ""
 
 msgid "Nuked (more accurate)"
 msgstr "Nuked (tarkempi)"
 
 msgid "YMFM (faster)"
 msgstr "YMFM (nopeampi)"
+
+msgid "SAASound (more accurate)"
+msgstr ""
+
+msgid "Legacy"
+msgstr ""
+
+msgid "FM Radio Stations"
+msgstr ""
+
+msgid "Stations broadcast to the emulated FM tuners of this machine. Audio files and network streams are decoded with FFmpeg (set in the video input settings)."
+msgstr ""
+
+msgid "Frequency (MHz)"
+msgstr ""
+
+msgid "Program"
+msgstr ""
+
+msgid "Stereo"
+msgstr ""
+
+msgid "Stereo Sound Module"
+msgstr ""
+
+msgid "&Add"
+msgstr ""
+
+msgid "Audio file"
+msgstr ""
+
+msgid "Audio and video files"
+msgstr ""
+
+msgid "Network stream"
+msgstr ""
+
+msgid "Video input audio"
+msgstr ""
+
+msgid "Test tone"
+msgstr ""
+
+msgid "Audio or video file"
+msgstr ""
+
+msgid "Stream URL (http://, https://, rtp://…)"
+msgstr ""
+
+msgid "Audio of the video input set in the display settings"
+msgstr ""
+
+msgid "Tone frequency in Hz (1000 if empty)"
+msgstr ""
+
+msgid "Select audio file"
+msgstr ""
+
+msgid "Two stations are on %1 MHz. Give each station its own frequency."
+msgstr ""
+
+msgid "The station on %1 MHz has no file or stream to play."
+msgstr ""
+
+msgid "FM radio stations:"
+msgstr ""
+
+msgid "FM Radio…"
+msgstr ""
+
+msgid "Virtual FM radio stations received by emulated FM tuners,\nsuch as the one on the 3dfx Voodoo3 3500 TV (NTSC)."
+msgstr ""
 
 msgid "Internal LPT ECP DMA:"
 msgstr "Sisäisen LPT:n ECP DMA:"
@@ -567,40 +858,40 @@ msgstr "MKE/Panasonic-liitäntä"
 msgid "MKE/Panasonic interface (Creative)"
 msgstr "MKE/Panasonic-liitäntä (Creative)"
 
-msgid "IDE Controller"
+msgid "IDE controller"
 msgstr "IDE-ohjain"
 
-msgid "IDE Controller (Dual-Channel)"
+msgid "IDE controller (dual-channel)"
 msgstr "IDE-ohjain (kaksikanavainen)"
 
-msgid "PC/AT IDE Controller"
+msgid "PC/AT IDE controller"
 msgstr "PC/AT IDE-ohjain"
 
-msgid "PC/AT IDE Controller (Dual-Channel)"
+msgid "PC/AT IDE controller (dual-channel)"
 msgstr "PC/AT IDE-ohjain (kaksikanavainen)"
 
-msgid "PC/AT XTIDE (Primary Only)"
+msgid "PC/AT XTIDE (primary only)"
 msgstr "PC/AT XTIDE (vain ensisijainen)"
 
-msgid "PS/2 AT XTIDE (1.1.5) (Primary Only)"
+msgid "PS/2 AT XTIDE (1.1.5) (primary only)"
 msgstr "PS/2 AT XTIDE (1.1.5) (vain ensisijainen)"
 
-msgid "CMD PCI-0646 (Tertiary and Quaternary)"
+msgid "CMD PCI-0646 (tertiary and quaternary)"
 msgstr "CMD PCI-0646 (kolmas ja neljäs IDE-kanava)"
 
-msgid "CMD PCI-0648 (Tertiary and Quaternary)"
+msgid "CMD PCI-0648 (tertiary and quaternary)"
 msgstr "CMD PCI-0648 (kolmas ja neljäs IDE-kanava)"
 
-msgid "CMD PCI-0649 (Tertiary and Quaternary)"
+msgid "CMD PCI-0649 (tertiary and quaternary)"
 msgstr "CMD PCI-0649 (kolmas ja neljäs IDE-kanava)"
 
-msgid "McIDE Controller"
+msgid "McIDE controller"
 msgstr "McIDE-ohjain"
 
-msgid "Tertiary IDE Controller"
+msgid "Tertiary IDE controller"
 msgstr "Kolmas IDE-ohjain"
 
-msgid "Quaternary IDE Controller"
+msgid "Quaternary IDE controller"
 msgstr "Neljäs IDE-ohjain"
 
 msgid "Hard disk controllers"
@@ -624,20 +915,25 @@ msgstr "Ohjain 4:"
 msgid "Cassette"
 msgstr "Kasettiasema"
 
-msgid "Hard disks:"
-msgstr "Kiintolevyt:"
+msgid "Turbo IDE"
+msgstr ""
 
-msgid "Firmware Version"
-msgstr "Laiteohjelmiston versio"
+msgid "Removes the IDE transfer mode speed limit. Hard disk and CD-ROM drive timings still apply."
+msgstr ""
 
 msgid "DSP Version"
 msgstr "DSP:n versio"
 
-msgid "&New…"
+#, fuzzy
+msgid "&Add new…"
 msgstr "&Uusi…"
 
-msgid "&Existing…"
+#, fuzzy
+msgid "Add &existing…"
 msgstr "&Olemassaoleva…"
+
+msgid "&Add…"
+msgstr ""
 
 msgid "&Remove"
 msgstr "&Poista"
@@ -648,8 +944,41 @@ msgstr "Väylä:"
 msgid "Channel:"
 msgstr "Kanava:"
 
-msgid "ID:"
-msgstr "ID:"
+msgid "%1 (Onboard)"
+msgstr ""
+
+msgid "(none)"
+msgstr ""
+
+msgid "Onboard"
+msgstr ""
+
+msgid "Onboard %1"
+msgstr ""
+
+msgid "Onboard controller"
+msgstr ""
+
+msgid "No controller"
+msgstr ""
+
+msgid "Size"
+msgstr "Koko"
+
+msgid "%1: no free channels"
+msgstr ""
+
+msgid "%1: channels %2 in use"
+msgstr ""
+
+msgid "IDE Conflict"
+msgstr ""
+
+msgid "These IDE controllers need channels that another device already has, and will not work:"
+msgstr ""
+
+msgid "Do you want to save the configuration anyway?"
+msgstr ""
 
 msgid "Sectors:"
 msgstr "Sektorit:"
@@ -668,6 +997,12 @@ msgstr "Tyyppi:"
 
 msgid "Image Format:"
 msgstr "Tiedostomuoto:"
+
+msgid "Allocation:"
+msgstr ""
+
+msgid "Cluster size:"
+msgstr ""
 
 msgid "Block Size:"
 msgstr "Lohkon koko:"
@@ -699,11 +1034,8 @@ msgstr "3.5\" 720k"
 msgid "3.5\" 1.44M"
 msgstr "3.5\" 1.44M"
 
-msgid "3.5\" 1.25M PC-98"
-msgstr "3.5\" 1.25M PC-98"
-
-msgid "3.5\" 1.44M 300/360 RPM"
-msgstr "3.5\" 1.44M 300/360 RPM"
+msgid "3.5\" 1.44M/1.25M 300/360 RPM"
+msgstr "3.5\" 1.44M/1.25M 300/360 RPM"
 
 msgid "3.5\" 2.88M"
 msgstr "3.5\" 2.88M"
@@ -726,6 +1058,9 @@ msgstr "CD-ROM:"
 msgid "MO drives"
 msgstr "Magneettisoptiset asemat (MO)"
 
+msgid "MD DATA drives"
+msgstr ""
+
 msgid "MO:"
 msgstr "MO:"
 
@@ -744,8 +1079,8 @@ msgstr "Nauha-asemat:"
 msgid "ISA RTC:"
 msgstr "ISA-RTC (kello):"
 
-msgid "ISA Memory Expansion"
-msgstr "ISA-muistilaajennus"
+msgid "ISA/MCA Memory Expansion"
+msgstr "ISA/MCA-muistilaajennus"
 
 msgid "ISA ROM Cards"
 msgstr "ISA ROM-kortit"
@@ -764,6 +1099,27 @@ msgstr "Kortti 4:"
 
 msgid "Generic ISA ROM Board"
 msgstr "Yleinen ISA ROM-kortti"
+
+msgid "No devices found. Make sure VT-d or IOMMU is enabled on your system."
+msgstr ""
+
+msgid "Custom ROM:"
+msgstr ""
+
+msgid "Group"
+msgstr ""
+
+msgid "Location"
+msgstr ""
+
+msgid "Name"
+msgstr ""
+
+msgid "ROM images"
+msgstr ""
+
+msgid "Unknown device"
+msgstr ""
 
 msgid "Generic Dual ISA ROM Board"
 msgstr "Yleinen Dual ISA ROM-kortti"
@@ -816,6 +1172,9 @@ msgstr "%1 ei löytänyt käyttökelpoisia ROM-tiedostoja.\n\nVoit <a href=\"%2\
 msgid "(empty)"
 msgstr "(tyhjä)"
 
+msgid "(not available)"
+msgstr ""
+
 msgid "All files"
 msgstr "Kaikki tiedostot"
 
@@ -861,8 +1220,26 @@ msgstr ""
 msgid "Sound"
 msgstr "Ääni"
 
+msgid "%1 (not detected)"
+msgstr ""
+
 msgid "Network"
 msgstr "Verkko"
+
+msgid "Receive IPv4 and ARP as 802.3 LLC/SNAP"
+msgstr ""
+
+msgid "Subnet:"
+msgstr ""
+
+msgid "Custom /24 subnet for this SLiRP adapter, only the first three octets are specified here. Leave empty for the default."
+msgstr ""
+
+msgid "Loopback (127.0.0.0/8), class D/E (224.0.0.0/3), and this network (0.0.0.0/24) prefixes are not permitted."
+msgstr ""
+
+msgid "This prefix is outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).  Internet access may be impaired."
+msgstr ""
 
 msgid "Ports (COM & LPT)"
 msgstr "Portit (COM & LPT)"
@@ -933,20 +1310,89 @@ msgstr "Muut irrotettavat laitteet"
 msgid "Other peripherals"
 msgstr "Muut oheislaitteet"
 
+msgid "CompactFlash: %1 (write-protected)"
+msgstr ""
+
+msgid "CompactFlash: %1"
+msgstr ""
+
+msgid "Empty (take the card out)"
+msgstr ""
+
+msgid "CompactFlash"
+msgstr ""
+
+msgid "&New CompactFlash card…"
+msgstr ""
+
+msgid "New CompactFlash card"
+msgstr ""
+
+msgid "Insert CompactFlash card"
+msgstr ""
+
+msgid "&Remove CompactFlash card"
+msgstr ""
+
+msgid "Could not use %1 as a CompactFlash image."
+msgstr ""
+
+msgid "PCMCIA"
+msgstr ""
+
+msgid "PC Card bridge:"
+msgstr ""
+
+msgid "An Intel 82365SL-compatible PC Card (PCMCIA) controller with two sockets, as found in laptops and on PC Card adapter cards.\nDOS card and socket services, Windows 95/98 and Linux find it."
+msgstr ""
+
+msgid "Network:"
+msgstr ""
+
+msgid "Socket %1"
+msgstr ""
+
+msgid "Socket %1: %2"
+msgstr ""
+
+msgid "PC Cards"
+msgstr ""
+
+msgid "PC Card &%1 (%2) %3"
+msgstr ""
+
+msgid "PC Card %1 (%2) %3"
+msgstr ""
+
+msgid "Interrupt wiring"
+msgstr ""
+
+msgid "ISA IRQs (laptop)"
+msgstr ""
+
+msgid "PCI INTA# (add-in card)"
+msgstr ""
+
 msgid "Other devices"
 msgstr "Muut laitteet"
 
 msgid "Click to capture mouse"
 msgstr "Kaappaa hiiri klikkaamalla"
 
+msgid "Click to capture input"
+msgstr ""
+
 msgid "Press %1 to release mouse"
 msgstr "Paina %1 vapauttaaksesi hiiren"
+
+msgid "Press %1 to release input"
+msgstr ""
 
 msgid "Press %1 or middle button to release mouse"
 msgstr "Paina %1 tai keskipainiketta vapauttaaksesi hiiren"
 
-msgid "Bus"
-msgstr "Väylä"
+msgid "Press %1 or side button to release mouse"
+msgstr ""
 
 msgid "File"
 msgstr "Tiedosto"
@@ -1097,11 +1543,41 @@ msgstr "&MO %1 (%2): %3"
 msgid "MO images"
 msgstr "MO-levykuvat"
 
+msgid "MD DATA images"
+msgstr ""
+
+msgid "&MD DATA %1 (%2): %3"
+msgstr ""
+
+msgid "MD DATA %1 (%2): %3"
+msgstr ""
+
 msgid "Welcome to 86Box!"
 msgstr "Tervetuloa 86Boxiin!"
 
 msgid "Internal device"
 msgstr "Sisäinen laite"
+
+msgid "Do not touch unless you know what you're doing."
+msgstr ""
+
+msgid "Clear a switch to use the corresponding datasheet behavior."
+msgstr ""
+
+msgid "I know what I'm doing"
+msgstr ""
+
+msgid "Driver compatibility"
+msgstr ""
+
+msgid "Advanced settings differ from their defaults."
+msgstr ""
+
+msgid "NEC PC-9872 mouse"
+msgstr ""
+
+msgid "External"
+msgstr ""
 
 msgid "&File"
 msgstr "&Tiedosto"
@@ -1124,6 +1600,96 @@ msgstr "Poistu"
 msgid "No ROMs found"
 msgstr "ROM-tiedostoja ei löytynyt"
 
+msgid "Unsupported Hardware"
+msgstr ""
+
+msgid "Hardware in this machine profile is not supported by this current build of 86Box."
+msgstr ""
+
+msgid "(and %i others)"
+msgstr ""
+
+msgid "Loading the configuration anyway will replace the machine and overwrite the existing configuration."
+msgstr ""
+
+msgid "Loading the configuration anyway will remove these components and overwrite the existing configuration."
+msgstr ""
+
+msgid "Loading the configuration anyway will replace the machine, remove the other components and overwrite the existing configuration."
+msgstr ""
+
+msgid "Do you want to continue?"
+msgstr ""
+
+msgid "Machine type \"%s\""
+msgstr ""
+
+msgid "Video card \"%s\""
+msgstr ""
+
+msgid "Keyboard \"%s\""
+msgstr ""
+
+msgid "Mouse \"%s\""
+msgstr ""
+
+msgid "Tablet \"%s\""
+msgstr ""
+
+msgid "Joystick \"%s\""
+msgstr ""
+
+msgid "Sound card \"%s\""
+msgstr ""
+
+msgid "MIDI output device \"%s\""
+msgstr ""
+
+msgid "MIDI input device \"%s\""
+msgstr ""
+
+msgid "Network card \"%s\""
+msgstr ""
+
+msgid "Serial port device \"%s\""
+msgstr ""
+
+msgid "Parallel port device \"%s\""
+msgstr ""
+
+msgid "Game port \"%s\""
+msgstr ""
+
+msgid "SCSI card \"%s\""
+msgstr ""
+
+msgid "Floppy controller \"%s\""
+msgstr ""
+
+msgid "Disk controller \"%s\""
+msgstr ""
+
+msgid "CD-ROM interface \"%s\""
+msgstr ""
+
+msgid "Memory expansion card \"%s\""
+msgstr ""
+
+msgid "ROM expansion card \"%s\""
+msgstr ""
+
+msgid "RTC card \"%s\""
+msgstr ""
+
+msgid "The image \"%s\" exceeds the maximum capacity of this drive and will be ignored."
+msgstr ""
+
+msgid "%s was not connected: every USB port of this machine is in use."
+msgstr ""
+
+msgid "%s was not connected: this machine has no USB controller that can take devices."
+msgstr ""
+
 msgid "Do you want to save the settings?"
 msgstr "Tallennetaanko asetukset?"
 
@@ -1136,8 +1702,8 @@ msgstr "Tallenna"
 msgid "About %1"
 msgstr "Tietoja %1:sta"
 
-msgid "An emulator of old computers\n\nAuthors: Miran Grča (OBattler), RichardG867, Jasmine Iwanek, TC1995, coldbrewed, Teemu Korhonen (Manaatti), Joakim L. Gilje, Adrien Moulin (elyosh), Daniel Balsom (gloriouscow), Cacodemon345, Fred N. van Kempen (waltje), Tiseno100, reenigne, and others.\n\nWith previous core contributions from Sarah Walker, leilei, JohnElliott, greatpsycho, and others.\n\nReleased under the GNU General Public License version 2 or later. See LICENSE for more information."
-msgstr "Vanhojen tietokoneiden emulaattori\n\nTekijät: Miran Grča (OBattler), RichardG867, Jasmine Iwanek, TC1995, coldbrewed, Teemu Korhonen (Manaatti), Joakim L. Gilje, Adrien Moulin (elyosh), Daniel Balsom (gloriouscow), Cacodemon345, Fred N. van Kempen (waltje), Tiseno100, reenigne ja muut.\n\nSisältää Sarah Walkerin, leilein, JohnElliottin, greatpsychon ja muiden aiemmat keskeiset työpanokset.\n\nJulkaistu GNU General Public License 2. version tai myöhemmän alaisena. Tarkempia tietoja LICENSE-tiedostossa."
+msgid "An emulator of old computers\n\nAuthors: Miran Grča (OBattler), RichardG867, Jasmine Iwanek, skiretic, TC1995, Dizzy, Clara, Hinoserm, win2kgamer, wnt50, lemondrops, Lili, coldbrewed, Teemu Korhonen (Manaatti), Joakim L. Gilje, Adrien Moulin (elyosh), Daniel Balsom (gloriouscow), Cacodemon345, Fred N. van Kempen (waltje), Tiseno100, reenigne, and others.\n\nUsing the 808x CPU core by Daniel Balsom (gloriouscow) and reenigne and the Vx0 CPU core by Daniel Balsom (gloriouscow).\n\nWith previous core contributions from Sarah Walker, leilei, JohnElliott, greatpsycho, and others.\n\nReleased under the GNU General Public License version 2 or later. See LICENSE for more information."
+msgstr "Vanhojen tietokoneiden emulaattori\n\nTekijät: Miran Grča (OBattler), RichardG867, Jasmine Iwanek, skiretic, TC1995, Dizzy, Clara, Hinoserm, win2kgamer, wnt50, lemondrops, Lili, coldbrewed, Teemu Korhonen (Manaatti), Joakim L. Gilje, Adrien Moulin (elyosh), Daniel Balsom (gloriouscow), Cacodemon345, Fred N. van Kempen (waltje), Tiseno100, reenigne ja muut.\n\nKäytössä ovat Daniel Balsomin (gloriouscow) ja reenignen kehittämä 808x-prosessorin ydin sekä Daniel Balsomin (gloriouscow) kehittämä Vx0-prosessorin ydin.\n\nSisältää Sarah Walkerin, leilein, JohnElliottin, greatpsychon ja muiden aiemmat keskeiset työpanokset.\n\nJulkaistu GNU General Public License 2. version tai myöhemmän alaisena. Tarkempia tietoja LICENSE-tiedostossa."
 
 msgid "Hardware not available"
 msgstr "Laitteisto ei ole saatavilla"
@@ -1148,11 +1714,194 @@ msgstr "Älä näytä tätä viestiä uudelleen"
 msgid "CD-ROM images"
 msgstr "CD-ROM-levykuvat"
 
+msgid "DVD-RAM images"
+msgstr ""
+
+msgid "DVD-RAM image"
+msgstr ""
+
+msgid "ISO DVD-RAM images"
+msgstr ""
+
+msgid "Raw DVD-RAM images"
+msgstr ""
+
+msgid "PD cartridge image"
+msgstr ""
+
+msgid "PD cartridge images"
+msgstr ""
+
+msgid "&New CD-R image…"
+msgstr ""
+
+msgid "New CD-R&W image…"
+msgstr ""
+
+msgid "New &DVD-RAM image…"
+msgstr ""
+
+msgid "New &PD cartridge image…"
+msgstr ""
+
+msgid "CD-RW image"
+msgstr ""
+
+msgid "CD-R image"
+msgstr ""
+
+msgid "Aaru images"
+msgstr ""
+
+msgid "Unable to create image"
+msgstr ""
+
+msgid "The DVD-RAM image could not be created:\n%1"
+msgstr ""
+
+msgid "The PD cartridge image could not be created:\n%1"
+msgstr ""
+
 msgid "%1 Device Configuration"
 msgstr "%1 - Laitteen määritykset"
 
+msgid "Advanced"
+msgstr ""
+
+msgid "Compatibility"
+msgstr ""
+
+msgid "Host keyboard mapping"
+msgstr ""
+
+msgid "PC-98 key positions"
+msgstr ""
+
+msgid "US ANSI symbols (PC-98 keymap)"
+msgstr ""
+
+msgid "US ANSI symbols (Plamo Linux)"
+msgstr ""
+
+msgid "Initialize memory switch on boot (SW3)"
+msgstr ""
+
+msgid "Onboard FM sound (SW7)"
+msgstr ""
+
+msgid "Floppy port switching (SW3-1)"
+msgstr ""
+
+msgid "Automatic port exchange"
+msgstr ""
+
+msgid "Fixed port range"
+msgstr ""
+
+msgid "Floppy density preference (SW3-2)"
+msgstr ""
+
+msgid "From configured drives"
+msgstr ""
+
+msgid "1 MB (2HD)"
+msgstr ""
+
+msgid "640 KB (2DD)"
+msgstr ""
+
+msgid "Skip BIOS timer checks (CPU upgrades)"
+msgstr ""
+
+msgid "NEC PC-9801-27 SASI interface"
+msgstr ""
+
+msgid "I/O base"
+msgstr ""
+
+msgid "FreeDOS(98) boot compatibility"
+msgstr ""
+
+msgid "Unit 0 drive type switches"
+msgstr ""
+
+msgid "Automatic from image"
+msgstr ""
+
+msgid "Disconnected"
+msgstr ""
+
+msgid "Unit 1 drive type switches"
+msgstr ""
+
+msgid "BIOS ROM address switches"
+msgstr ""
+
+msgid "IRQ 13 (PC-98 mouse clock)"
+msgstr ""
+
+msgid "Host SCSI ID"
+msgstr ""
+
+msgid "DMA channel"
+msgstr ""
+
+msgid "Channel 0"
+msgstr ""
+
+msgid "Channel 2"
+msgstr ""
+
+msgid "Channel 3"
+msgstr ""
+
+msgid "Port base (JP6A4)"
+msgstr ""
+
+msgid "Interrupt level (JP6A1/JP6A3)"
+msgstr ""
+
+msgid "Sound BIOS address (JP6A2)"
+msgstr ""
+
+msgid "Port base (SW1)"
+msgstr ""
+
+msgid "Interrupt level (SW3/SW4)"
+msgstr ""
+
+msgid "Chibi-oto ADPCM memory (256 KiB)"
+msgstr ""
+
+msgid "Sound BIOS at CC000H (SW2)"
+msgstr ""
+
+msgid "Port base"
+msgstr ""
+
+msgid "Interrupt level"
+msgstr ""
+
+msgid "20 MB (8-head)"
+msgstr ""
+
+msgid "20 MB (4-head)"
+msgstr ""
+
+msgid "Graphics GDC clock (SW2-8)"
+msgstr ""
+
+msgid "2.5 MHz"
+msgstr ""
+
+msgid "5 MHz"
+msgstr ""
+
 msgid "Monitor in sleep mode"
 msgstr "Näyttö lepotilassa"
+
+msgid "No signal"
+msgstr ""
 
 msgid "GLSL shaders"
 msgstr "GLSL-varjostinohjelmat"
@@ -1274,6 +2023,35 @@ msgstr "Käytä säännöllisiä lausekkeita (regex) hakukentässä"
 msgid "Delete virtual machines to Recycle Bin"
 msgstr ""
 
+msgid "Discord"
+msgstr ""
+
+msgid "Show running machines in my Discord status"
+msgstr ""
+
+msgid "Details shown:"
+msgstr ""
+
+msgid "Machine name and hardware"
+msgstr ""
+
+msgid "Hardware only"
+msgstr ""
+
+msgid "No details"
+msgstr ""
+
+msgid "Using %1"
+msgstr ""
+
+msgid "%n machine(s) active"
+msgid_plural "%n machines active"
+msgstr[0] ""
+
+msgid " (+%n more)"
+msgid_plural " (+%n more)"
+msgstr[0] ""
+
 msgid "%n machine(s) are currently active. Are you sure you want to exit the VM manager anyway?"
 msgid_plural "%n machines are currently active. Are you sure you want to exit the VM manager anyway?"
 msgstr[0] ""
@@ -1376,6 +2154,12 @@ msgstr "Aseta &kuvake…"
 msgid "Select an icon"
 msgstr "Valitse kuvake"
 
+msgid "Use a custom icon:"
+msgstr ""
+
+msgid "Could not open the icon file."
+msgstr ""
+
 msgid "C&lone…"
 msgstr "K&loonaa…"
 
@@ -1424,12 +2208,6 @@ msgstr "Hakemiston poistaminen epäonnistui"
 msgid "Some files in the machine's directory were unable to be deleted. Please delete them manually."
 msgstr "Joitakin konehakemiston tiedostoista ei voitu poistaa. Poista ne käsin."
 
-msgid "Build"
-msgstr "Käännös"
-
-msgid "Version"
-msgstr "Versio"
-
 msgid "An update to 86Box is available: %1 %2"
 msgstr "86Box-päivitys on saatavilla: %1 %2"
 
@@ -1466,12 +2244,6 @@ msgstr "Ei kuvakaappausta"
 msgid "Search"
 msgstr "Hae"
 
-msgid "Searching for VMs…"
-msgstr "Haetaan virtuaalikoneita…"
-
-msgid "Found %1"
-msgstr "%1 löydetty"
-
 msgid "System"
 msgstr "Järjestelmä"
 
@@ -1493,16 +2265,19 @@ msgstr "Ääni:"
 msgid "ACPI shutdown"
 msgstr "ACPI-sammutus"
 
-msgid "ACP&I shutdown"
-msgstr "ACP&I-sammutus"
+msgid "&ACPI shutdown"
+msgstr "&ACPI-sammutus"
 
 msgid "Power off"
 msgstr ""
 
-msgid "Power &off…"
+msgid "Power &off"
 msgstr ""
 
-msgid "Power &off"
+msgid "Suspen&d"
+msgstr ""
+
+msgid "Suspend"
 msgstr ""
 
 msgid "Powering off the emulated machine may cause data loss. Are you sure you want to continue?"
@@ -1510,6 +2285,12 @@ msgstr ""
 
 msgid "Hard disk (%1)"
 msgstr "Kiintolevy (%1)"
+
+msgid "Board LED"
+msgstr ""
+
+msgid "Board LED %1"
+msgstr ""
 
 msgid "Custom…"
 msgstr "Mukautettu…"
@@ -1538,14 +2319,8 @@ msgstr "Tiedostoa ei voitu lukea"
 msgid "Unable to write file"
 msgstr "Tiedostoa ei voitu kirjoittaa"
 
-msgid "HDI or HDX images with a sector size other than 512 are not supported."
-msgstr "HDI- ja HDX-levykuvien ainoa tuettu sektorikoko on 512."
-
 msgid "Disk image file already exists"
 msgstr "Levykuva on jo olemassa"
-
-msgid "Please specify a valid file name."
-msgstr "Anna kelvollinen tiedostonimi."
 
 msgid "Disk image created"
 msgstr "Levykuva luotu"
@@ -1609,6 +2384,9 @@ msgstr "HDI-levykuva"
 msgid "HDX image"
 msgstr "HDX-levykuva"
 
+msgid "Dynamic VHD images"
+msgstr ""
+
 msgid "Fixed-size VHD"
 msgstr "Kiinteä VHD"
 
@@ -1617,6 +2395,15 @@ msgstr "Dynaaminen VHD"
 
 msgid "Differencing VHD"
 msgstr "Differentiaalinen VHD"
+
+msgid "QCOW2 image"
+msgstr ""
+
+msgid "QCOW2 images"
+msgstr ""
+
+msgid "Differencing QCOW2 image"
+msgstr ""
 
 msgid "(N/A)"
 msgstr "(Ei mikään)"
@@ -1638,6 +2425,18 @@ msgstr "Dynaaminen VHD (.vhd)"
 
 msgid "Differencing VHD (.vhd)"
 msgstr "Differentiaalinen VHD (.vhd)"
+
+msgid "QCOW2 image (.qcow2)"
+msgstr ""
+
+msgid "Differencing QCOW2 image (.qcow2)"
+msgstr ""
+
+msgid "Safe writes (QCOW2): order every write on the host disk; slower"
+msgstr ""
+
+msgid "Keeps the image consistent if the host crashes or loses power, and makes the guest's cache flushes wait until its data is on the host disk."
+msgstr ""
 
 msgid "Large blocks (2 MB)"
 msgstr "Suuret lohkot (2 Mt)"
@@ -1765,9 +2564,6 @@ msgstr "PIT-tila:"
 msgid "Auto"
 msgstr "Automaattinen"
 
-msgid "Slow"
-msgstr "Hidas"
-
 msgid "Fast"
 msgstr "Nopea"
 
@@ -1783,11 +2579,29 @@ msgstr "WinBoxia ei enää tueta"
 msgid "Development of the WinBox manager stopped in 2022 due to a lack of maintainers. As we direct our efforts towards making 86Box even better, we have made the decision to no longer support WinBox as a manager.\n\nNo further updates will be provided through WinBox, and you may encounter incorrect behavior should you continue using it with newer versions of 86Box. Any bug reports related to WinBox behavior will be closed as invalid.\n\nGo to 86box.net for a list of other managers you can use."
 msgstr "WinBox-managerin kehitys lopetettiin vuonna 2022, koska ylläpitäjiä ei ollut riittävästi. Koska suuntaamme ponnistuksemme 86Boxin parantamiseen entisestään, olemme päättäneet olla enää tukematta WinBoxia managerina.\n\nWinBoxin kautta ei enää toimiteta päivityksiä, ja saatat kohdata virheellistä käyttäytymistä, jos jatkat sen käyttöä 86Boxin uudemmissa versioissa. Kaikki WinBoxin käyttäytymiseen liittyvät vikailmoitukset suljetaan virheellisinä.\n\nSiirry osoitteeseen 86box.net saadaksesi luettelon muista hallintaohjelmista."
 
+msgid "About &Qt"
+msgstr "Tietoja &Qt:sta"
+
 msgid "Generate"
 msgstr "Luo"
 
+msgid "&Tablet tool"
+msgstr "Tablettityökalu"
+
 msgid "Joystick configuration"
 msgstr "Peliohjaimen määritys"
+
+msgid "GamePad model"
+msgstr ""
+
+msgid "Slots 3 and 4 are chained behind slots 1 and 2. A GamePad-I cannot host a chained controller."
+msgstr ""
+
+msgid "GamePad configuration"
+msgstr ""
+
+msgid "GamePad-I in slot %1 cannot host a chained controller. The controller in slot %2 will not be available."
+msgstr ""
 
 msgid "Device"
 msgstr "Laite"
@@ -1798,23 +2612,26 @@ msgstr "%1 (X-akseli)"
 msgid "%1 (Y axis)"
 msgstr "%1 (Y-akseli)"
 
-msgid "MCA devices"
-msgstr "MCA-laitteet"
+msgid "No devices."
+msgstr ""
 
-msgid "List of MCA devices:"
-msgstr "Luettelo MCA-laitteista:"
+msgid "Expansion bus devices"
+msgstr ""
 
-msgid "&Tablet tool"
-msgstr "Tablettityökalu"
+msgid "&Expansion bus devices…"
+msgstr ""
 
-msgid "About &Qt"
-msgstr "Tietoja &Qt:sta"
+msgid "Download file"
+msgstr ""
 
-msgid "&MCA devices…"
-msgstr "MCA-laitteet…"
+msgid "Main window monitor"
+msgstr ""
 
 msgid "Show non-&primary monitors"
 msgstr "Näytä muut kuin ensisijaiset näytöt"
+
+msgid "Non-primary monitors"
+msgstr ""
 
 msgid "Open screenshots &folder…"
 msgstr "Avaa kuvakaappaukset-kansio…"
@@ -1842,6 +2659,12 @@ msgstr "Luo…"
 
 msgid "Host CD/DVD Drive (%1)"
 msgstr "Isännän CD/DVD-asema (%1)"
+
+msgid "The drive is in use by another application. Close it and select the drive again."
+msgstr ""
+
+msgid "The drive cannot be opened. See the log for more information."
+msgstr ""
 
 msgid "Unknown Bus"
 msgstr "Tuntematon väylä"
@@ -1912,11 +2735,8 @@ msgstr "Siirsin sen"
 msgid "I Copied It"
 msgstr "Kopioin sen"
 
-msgid "86Box Monitor #%1"
-msgstr "86Box Monitor %1"
-
-msgid "No MCA devices."
-msgstr "Ei MCA-laitteita."
+msgid "Monitor #%1"
+msgstr "Näyttö %1"
 
 msgid "MiB"
 msgstr "MiB"
@@ -1975,6 +2795,9 @@ msgstr "PS/2-näppäimistö"
 msgid "PS/55 Keyboard"
 msgstr "PS/55-näppäimistö"
 
+msgid "USB Keyboard"
+msgstr ""
+
 msgid "Keys"
 msgstr "Näppäimet"
 
@@ -2005,8 +2828,14 @@ msgstr "PS/2-hiiri"
 msgid "PS/2 QuickPort Mouse"
 msgstr "PS/2 QuickPort-hiiri"
 
+msgid "USB Mouse"
+msgstr ""
+
 msgid "3M MicroTouch (Serial)"
 msgstr "3M MicroTouch (sarja)"
+
+msgid "USB Tablet"
+msgstr ""
 
 msgid "Default Baud rate"
 msgstr "Oletussiirtonopeus"
@@ -2032,8 +2861,14 @@ msgstr "OPL4-ML-tytärlevy"
 msgid "System MIDI"
 msgstr "Järjestelmän MIDI"
 
+msgid "USB Speaker"
+msgstr ""
+
 msgid "MIDI Input Device"
 msgstr "MIDI-syöttölaite"
+
+msgid "Emulate MIDI cable delay"
+msgstr ""
 
 msgid "BIOS file"
 msgstr "BIOS-tiedosto"
@@ -2179,6 +3014,9 @@ msgstr "MIDI-kellon ulostulo"
 msgid "Output Gain"
 msgstr "Lähtötaso"
 
+msgid "ROM folder"
+msgstr ""
+
 msgid "Chorus"
 msgstr "Chorus"
 
@@ -2244,9 +3082,6 @@ msgstr "Versio"
 
 msgid "Controller"
 msgstr "Ohjain"
-
-msgid "Show Crosshair"
-msgstr "Näytä tähtäin"
 
 msgid "DMA"
 msgstr "DMA"
@@ -2323,17 +3158,32 @@ msgstr "Surround-moduuli"
 msgid "SB Address"
 msgstr "SB-osoite"
 
+msgid "SB Address (SW1-3)"
+msgstr ""
+
+msgid "SB IRQ (SW4-5)"
+msgstr ""
+
+msgid "Initial DMA"
+msgstr ""
+
+msgid "Enable OPN (SW6, JP4/JP5)"
+msgstr ""
+
+msgid "OPN Address (SW7)"
+msgstr ""
+
+msgid "OPN IRQ (SW8-9)"
+msgstr ""
+
+msgid "Enable ASP (JP2/JP3)"
+msgstr ""
+
 msgid "Adlib Address"
 msgstr "Adlib-osoite"
 
 msgid "Use EEPROM setting"
 msgstr "Käytä EEPROM-asetusta"
-
-msgid "WSS IRQ"
-msgstr "WSS-IRQ"
-
-msgid "WSS DMA"
-msgstr "WSS-DMA"
 
 msgid "RTC IRQ"
 msgstr "RTC:n IRQ"
@@ -2352,9 +3202,6 @@ msgstr "OPL"
 
 msgid "Receive MIDI input (MPU-401)"
 msgstr "Vastaanota MIDI-tulo (MPU-401)"
-
-msgid "SB low DMA"
-msgstr "Matala SB-DMA"
 
 msgid "6CH variant (6-channel)"
 msgstr "6CH-versio (6-kanavainen)"
@@ -2383,8 +3230,11 @@ msgstr "EMU8000-osoite"
 msgid "Codec"
 msgstr "Koodekki"
 
-msgid "GUS type"
-msgstr "GUS-tyyppi"
+msgid "Enable legacy audio at power-on"
+msgstr ""
+
+msgid "Connect SB-Link cable with supported boards"
+msgstr ""
 
 msgid "Enable 0x04 \"Exit 86Box\" command"
 msgstr "Salli 0x04-komento \"Sulje 86Box\""
@@ -2404,6 +3254,9 @@ msgstr "Linjan kaksinkertaistamistyyppi"
 msgid "Snow emulation"
 msgstr "Lumiemulointi"
 
+msgid "Display Enhancement Board (GO329)"
+msgstr ""
+
 msgid "Monitor type"
 msgstr "Näytön tyyppi"
 
@@ -2412,12 +3265,6 @@ msgstr "Merkistö"
 
 msgid "XGA type"
 msgstr "XGA-tyyppi"
-
-msgid "Instance"
-msgstr "Instanssi"
-
-msgid "MMIO Address"
-msgstr "MMIO-osoite"
 
 msgid "RAMDAC type"
 msgstr "RAMDAC-tyyppi"
@@ -2464,6 +3311,9 @@ msgstr "SLI"
 msgid "Start Address"
 msgstr "Aloitusosoite"
 
+msgid "Allow RAM up to the system ROM"
+msgstr ""
+
 msgid "Contiguous Size"
 msgstr "Vierekkäinen koko"
 
@@ -2494,8 +3344,107 @@ msgstr "EMS 1-muistin koko"
 msgid "EMS 2 Memory Size"
 msgstr "EMS 2-muistin koko"
 
-msgid "Enable EMS"
-msgstr "EMS"
+msgid "Range 1 start address (KB)"
+msgstr ""
+
+msgid "Range 1 size (KB, 0 = none)"
+msgstr ""
+
+msgid "Range 2 start address (KB)"
+msgstr ""
+
+msgid "Range 2 size (KB, 0 = none)"
+msgstr ""
+
+msgid "EMS Fast Mode (16-bit EMS)"
+msgstr ""
+
+msgid "Off (8-bit)"
+msgstr ""
+
+msgid "On (16-bit)"
+msgstr ""
+
+msgid "Dual Page Mode"
+msgstr ""
+
+msgid "Conventional Memory Starting Address"
+msgstr ""
+
+msgid "Memory used for Base 640K"
+msgstr ""
+
+msgid "Up to 256K"
+msgstr ""
+
+msgid "Up to 512K"
+msgstr ""
+
+msgid "Up to 768K"
+msgstr ""
+
+msgid "Conventional Memory"
+msgstr ""
+
+msgid "260H (default)"
+msgstr ""
+
+msgid "Fill base memory from (KB, 0 = no fill)"
+msgstr ""
+
+msgid "Extended memory start (KB)"
+msgstr ""
+
+msgid "Extended memory size (KB)"
+msgstr ""
+
+msgid "EMS transfer width"
+msgstr ""
+
+msgid "Board control address"
+msgstr ""
+
+msgid "I/O address (switches)"
+msgstr ""
+
+msgid "I/O address (new EEPROM)"
+msgstr ""
+
+msgid "268H (factory)"
+msgstr ""
+
+msgid "Bus (PC selection plug)"
+msgstr ""
+
+msgid "8-bit (plug fitted)"
+msgstr ""
+
+msgid "16-bit (no plug)"
+msgstr ""
+
+msgid "Conventional fill (new EEPROM)"
+msgstr ""
+
+msgid "Extended memory start KB (new EEPROM, 0 = none)"
+msgstr ""
+
+msgid "Extended memory size KB (new EEPROM)"
+msgstr ""
+
+msgid "ASIC revision"
+msgstr ""
+
+msgid "Rev 1 (512K extended granularity)"
+msgstr ""
+
+msgid "Rev 2 (128K extended granularity)"
+msgstr ""
+
+msgid "6MB Piggyback Option"
+msgstr ""
+
+msgid "Board number (jumper E9-E12)"
+msgstr ""
 
 msgid "Address for > 2 MB"
 msgstr "> 2 Mt-osoite"
@@ -2908,11 +3857,9 @@ msgstr "&Poista %1"
 msgid "&Unmute"
 msgstr "&Poista mykistys"
 
-msgid "Softfloat FPU"
+#, fuzzy
+msgid "Exact 80-bit FPU arithmetic (SoftFloat)"
 msgstr "Softfloat-FPU"
-
-msgid "High performance impact"
-msgstr "Merkittävä vaikutus suorituskykyyn"
 
 msgid "[Generic] RAM Disk (max. speed)"
 msgstr "[Yleinen] RAM-levy (maksiminopeus)"
@@ -3078,6 +4025,9 @@ msgstr "Syöte"
 
 msgid "Key bindings"
 msgstr "Pikanäppäimet"
+
+msgid "VM Manager"
+msgstr ""
 
 msgid "Action"
 msgstr "Toiminto"
@@ -3285,6 +4235,9 @@ msgstr "CGA:n komposiittiasetukset"
 msgid "Monitor EDID"
 msgstr "Näytön EDID"
 
+msgid "VGA Interrupt"
+msgstr ""
+
 msgid "Export…"
 msgstr "Vie…"
 
@@ -3311,6 +4264,15 @@ msgstr "Vaalea"
 
 msgid "Dark"
 msgstr "Tumma"
+
+msgid "Style:"
+msgstr ""
+
+msgid "Windows Native"
+msgstr ""
+
+msgid "Windows Classic"
+msgstr ""
 
 msgid "Force interpretation"
 msgstr "Pakota tulkinta"
@@ -3350,6 +4312,15 @@ msgstr "Äänen ulostulolaite:"
 
 msgid "System Default"
 msgstr "Järjestelmän oletus"
+
+msgid "Resampler:"
+msgstr ""
+
+msgid "fastest, lowest quality"
+msgstr ""
+
+msgid "slowest, best quality"
+msgstr ""
 
 msgid "Unable to open image or folder \"%s\"."
 msgstr "Levykuvaa tai kansiota \"%s\" ei voitu avata."
@@ -3409,9 +4380,6 @@ msgstr "Oikea kanava"
 msgid "Allow Flash BIOS Updates"
 msgstr "Salli BIOS-päivitykset"
 
-msgid "Slot #"
-msgstr "Paikka #"
-
 msgid "Parallel Port"
 msgstr "Rinnakkaisportti"
 
@@ -3427,6 +4395,15 @@ msgstr "Legal (sivuttain)"
 msgid "B4 (sideways)"
 msgstr "B4 (sivuttain)"
 
+msgid "A4 (sideways)"
+msgstr ""
+
+msgid "Continuous, 10 x 11 inches"
+msgstr ""
+
+msgid "Continuous, 15 x 11 inches"
+msgstr ""
+
 msgid "Quality"
 msgstr "Laatu"
 
@@ -3438,6 +4415,15 @@ msgstr "(Near) Letter"
 
 msgid "Auto LF"
 msgstr "Automaattinen LF"
+
+msgid "Mincho font"
+msgstr ""
+
+msgid "Gothic font"
+msgstr ""
+
+msgid "ESC/P (Japanese)"
+msgstr ""
 
 msgid "Tandy PSSJ Clone"
 msgstr "Tandy PSSJ-klooni"
@@ -3514,11 +4500,2215 @@ msgstr "932 (japani)"
 msgid "938 (Traditional Chinese)"
 msgstr "938 (perinteinen kiina)"
 
-msgid "Sample rate:"
+msgid "Enable audio input (mic/line-in)"
+msgstr ""
+
+msgid "Audio input device:"
+msgstr ""
+
+msgid "Audio input sample rate:"
+msgstr ""
+
+msgid "Rate the host input capture device is opened at.\n\n44100 divides evenly by SB16/AWE32 rates of 44.1/22/11 kHz."
 msgstr ""
 
 msgid "CGA lightpen"
 msgstr ""
 
 msgid "Luminance threshold (%)"
+msgstr ""
+
+msgid "VFIO: Could not open /dev/vfio/vfio: %s. Make sure the vfio-pci module is loaded."
+msgstr ""
+
+msgid "VFIO %s: Invalid device location."
+msgstr ""
+
+msgid "VFIO %s: Device not found."
+msgstr ""
+
+msgid "VFIO %s: Device has no IOMMU group. Make sure VT-d or IOMMU is enabled on your system."
+msgstr ""
+
+msgid "VFIO %s: Device is not bound to vfio-pci."
+msgstr ""
+
+msgid "VFIO %s: Could not open IOMMU group %d: %s"
+msgstr ""
+
+msgid "VFIO %s: IOMMU group %d is not viable. All devices in the group must be bound to vfio-pci."
+msgstr ""
+
+msgid "VFIO: Could not map guest memory for DMA: %s. The locked memory limit (ulimit -l) may be too low."
+msgstr ""
+
+msgid "VFIO %s: Could not read ROM file \"%s\"; using the device's own ROM."
+msgstr ""
+
+msgid "VFIO %s: Could not read ROM file \"%s\"; the ROM is disabled."
+msgstr ""
+
+msgid "VFIO %s: The ROM looks invalid. A custom ROM can be loaded through the VFIO settings."
+msgstr ""
+
+msgid "VFIO: These devices must be bound to vfio-pci, which requires administrator rights:\n\n%s\nBind them now?"
+msgstr ""
+
+msgid "VFIO: Administrator rights are required to give 86Box access to the passed-through devices. Continue?"
+msgstr ""
+
+msgid "These devices were not selected, but share an IOMMU group with a selected device, so they will be bound as well:"
+msgstr ""
+
+msgid "VFIO %s: IOMMU group %d also contains %s, which the host needs. The group will not be bound to vfio-pci."
+msgstr ""
+
+msgid "VFIO: Could not prepare the devices for passthrough:\n%s"
+msgstr ""
+
+msgid "VFIO: Administrator rights could not be requested. To prepare the devices for passthrough, run this command, then hard reset:\n\n%s"
+msgstr ""
+
+msgid "Prepare PCI devices for VFIO passthrough"
+msgstr ""
+
+msgid "Authentication is required to prepare PCI devices for passthrough to 86Box."
+msgstr ""
+
+msgid "Disabled"
+msgstr ""
+
+msgid "Unlimited capacity"
+msgstr ""
+
+msgid "CD speed:"
+msgstr ""
+
+msgid "DVD speed:"
+msgstr ""
+
+msgid "HD/BD speed:"
+msgstr ""
+
+msgid "Software-initiated poweroff device (IBM 5140)"
+msgstr ""
+
+msgid "Memory &viewer"
+msgstr ""
+
+msgid "The emulator is busy; the memory view was not updated."
+msgstr ""
+
+msgid "The match is not on mapped memory; the selection and the view did not move."
+msgstr ""
+
+msgid "Only RAM and video memory can be written."
+msgstr ""
+
+msgid "not written (not writable RAM or video memory, or the emulator is busy)."
+msgstr ""
+
+msgid "The emulator is busy; try again."
+msgstr ""
+
+msgid "Copied %1 bytes from %2 to the clipboard"
+msgstr ""
+
+msgid " (%1 could not be read)"
+msgstr ""
+
+msgid " of a %1 byte selection"
+msgstr ""
+
+msgid "There is no mapped memory to search."
+msgstr ""
+
+msgid "There is no mapped memory in the requested range."
+msgstr ""
+
+msgid "The search is limited to %1 bytes."
+msgstr ""
+
+msgid "Searching memory…"
+msgstr ""
+
+msgid "The search was cancelled. The selection did not move."
+msgstr ""
+
+msgid "Found at %1."
+msgstr ""
+
+msgid "Not found. The selection did not move."
+msgstr ""
+
+msgid "Fill selection"
+msgstr ""
+
+msgid "Fill %1 bytes from %2 with (hex):"
+msgstr ""
+
+msgid "Enter a hex byte from 00 to FF."
+msgstr ""
+
+msgid "Filled %1 of %2 bytes with %3 (%4 were not writable RAM or video memory)."
+msgstr ""
+
+msgid " Selected: %1 bytes (%2 were skipped)."
+msgstr ""
+
+msgid "Edit byte"
+msgstr ""
+
+msgid "Copy selection (hex)"
+msgstr ""
+
+msgid "Copy selection (ASCII)"
+msgstr ""
+
+msgid "Fill selection…"
+msgstr ""
+
+msgid "Copy address"
+msgstr ""
+
+msgid "Disassemble here"
+msgstr ""
+
+msgid "Dump memory from here…"
+msgstr ""
+
+msgid "Memory viewer"
+msgstr ""
+
+msgid "Pause / Resume"
+msgstr ""
+
+msgid "Step"
+msgstr ""
+
+msgid "Run the given number of instructions (F11)"
+msgstr ""
+
+msgid "Instructions per step"
+msgstr ""
+
+msgid "Physical"
+msgstr ""
+
+msgid "Address, register or seg:off"
+msgstr ""
+
+msgid "Go"
+msgstr ""
+
+msgid "Live update"
+msgstr ""
+
+msgid "Dump…"
+msgstr ""
+
+msgid "Commands"
+msgstr ""
+
+msgid "Show or hide debugger commands (Ctrl+D)"
+msgstr ""
+
+msgid "Hex bytes"
+msgstr ""
+
+msgid "ASCII text"
+msgstr ""
+
+msgid "Value, byte"
+msgstr ""
+
+msgid "Value, word"
+msgstr ""
+
+msgid "Value, dword"
+msgstr ""
+
+msgid "What to look for: raw hex bytes, text, or a hex value stored little-endian, as in the hex view."
+msgstr ""
+
+msgid "Memory search"
+msgstr ""
+
+msgid "Ctrl+F focuses this box; Enter or F3 finds the next match, Shift+F3 the previous."
+msgstr ""
+
+msgid "Find previous"
+msgstr ""
+
+msgid "Search upwards from the selection (Shift+F3)"
+msgstr ""
+
+msgid "Find next"
+msgstr ""
+
+msgid "Search downwards from the selection (F3)"
+msgstr ""
+
+msgid "Range…"
+msgstr ""
+
+msgid "Search within an address range instead of all memory"
+msgstr ""
+
+msgid "From"
+msgstr ""
+
+msgid "Where the search starts (hex, register or seg:off; empty means the first mapped byte; . means the selection start)."
+msgstr ""
+
+msgid "To (inclusive)"
+msgstr ""
+
+msgid "Where the search ends, that address included (hex, register or seg:off; empty means the last mapped byte; . means the selection end)."
+msgstr ""
+
+msgid "Range from"
+msgstr ""
+
+msgid "to"
+msgstr ""
+
+msgid "RAM"
+msgstr ""
+
+msgid "Mapped, not RAM"
+msgstr ""
+
+msgid "Unmapped"
+msgstr ""
+
+msgid "Inaccessible"
+msgstr ""
+
+msgid "Inaccessible: only device handlers answer there (reading would have side effects), or the linear page is not present."
+msgstr ""
+
+msgid "Linear address, register or seg:off"
+msgstr ""
+
+msgid "Follow CS:IP"
+msgstr ""
+
+msgid "Bytes"
+msgstr ""
+
+msgid "Instruction"
+msgstr ""
+
+msgid "Note"
+msgstr ""
+
+msgid "Double-click a line to set or clear a breakpoint there"
+msgstr ""
+
+msgid "Disassembly"
+msgstr ""
+
+msgid "Disassembly (not available in this build)"
+msgstr ""
+
+msgid "Viewer message"
+msgstr ""
+
+msgid "Selected range"
+msgstr ""
+
+msgid "Debugger commands"
+msgstr ""
+
+msgid "Debugger command output"
+msgstr ""
+
+msgid "Debugger command"
+msgstr ""
+
+msgid "help — commands; Up/Down — history; . — selected address"
+msgstr ""
+
+msgid "Commands share the memory viewer's address space and selection. Type help for commands."
+msgstr ""
+
+msgid "Let the processor run (F5)"
+msgstr ""
+
+msgid "Stop the processor at the next instruction (F5)"
+msgstr ""
+
+msgid "Too many breakpoints."
+msgstr ""
+
+msgid "Stopped: %1"
+msgstr ""
+
+msgid "The emulator is busy; the view was not updated."
+msgstr ""
+
+msgid "Stopped at a breakpoint."
+msgstr ""
+
+msgid "Stopped after stepping."
+msgstr ""
+
+msgid "Stopped."
+msgstr ""
+
+msgid "Stepping…"
+msgstr ""
+
+msgid "Running."
+msgstr ""
+
+msgid "The emulator is paused; resume it to run or step."
+msgstr ""
+
+msgid "The dynamic recompiler is off while this window is open."
+msgstr ""
+
+msgid "Enter an address."
+msgstr ""
+
+msgid "The selector cannot be looked up."
+msgstr ""
+
+msgid "Unknown segment \"%1\"."
+msgstr ""
+
+msgid "Unknown offset \"%1\"."
+msgstr ""
+
+msgid "The linear address is not mapped to physical memory."
+msgstr ""
+
+msgid "\"%1\" is not an address or a register."
+msgstr ""
+
+msgid "Usage: %1"
+msgstr ""
+
+msgid "The selection is physical; use a linear address or switch to linear space."
+msgstr ""
+
+msgid "r name [hex-value]: read or edit a register supported by the current processor.\nEAX ECX EDX EBX ESP EBP ESI EDI; AX CX DX BX SP BP SI DI; AL CL DL BL AH CH DH BH\nIP EIP FLAGS EFLAGS; CS SS DS ES FS GS; MSW CR0 CR2 CR3 CR4; DR0..DR7\nGDTR.base GDTR.limit IDTR.base IDTR.limit LDTR TR\nCS/SS/DS/ES/FS/GS/LDTR/TR: .base .limit .access .flags (hidden descriptor cache)\nSelectors load descriptors without executing guest instructions; cache fields are literal edits.\nWrites require pause at a complete instruction boundary. NEC 8080-mode register edits are unavailable."
+msgstr ""
+
+msgid "Numbers are hexadecimal; step counts are decimal. Addresses accept registers and seg:off.\n. means the hex selection; omitted memory addresses use it.\nhelp | clear | refresh | regs\nrun | pause | step [count]\nspace physical|linear | goto address | db [address [length]] (max 1000 hex bytes)\nwrite address byte [byte ...] | dump (opens selection export)\ndbio [address [length]] | writeio address byte [byte ...] (device side effects; requires pause)\nu address (linear disassembly) | follow on|off\nbp address | bc address|all | bl (linear breakpoints)\nr [register [value]] (read/set; values are hex); help registers lists names\npeek port [b|w|d] | poke port value [b|w|d]\nRegister/memory writes and I/O require pause. I/O invokes device handlers, including read side effects."
+msgstr ""
+
+msgid "Register unavailable, value invalid, or processor not paused at a complete instruction boundary."
+msgstr ""
+
+msgid "Pause the processor before side-effecting memory access."
+msgstr ""
+
+msgid "Write exceeds 4096 bytes or wraps the address space."
+msgstr ""
+
+msgid "Pause the processor before writing memory."
+msgstr ""
+
+msgid "Issued %1 of %2 byte writes; devices may ignore writes. Untranslated addresses are skipped."
+msgstr ""
+
+msgid "Wrote %1 of %2 bytes; read-only or inaccessible bytes are skipped."
+msgstr ""
+
+msgid "Disassembly is not available in this build."
+msgstr ""
+
+msgid "Breakpoint %1 at %2."
+msgstr ""
+
+msgid "set"
+msgstr ""
+
+msgid "cleared"
+msgstr ""
+
+msgid "%n breakpoint(s), linear addresses:"
+msgid_plural "%n breakpoints, linear addresses:"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "Pause the processor before accessing I/O ports."
+msgstr ""
+
+msgid "Unknown command or invalid arguments. Type help for syntax."
+msgstr ""
+
+msgid "Dump memory"
+msgstr ""
+
+msgid "Start (hex, register or seg:off):"
+msgstr ""
+
+msgid "Address space:"
+msgstr ""
+
+msgid "Fill byte for memory that cannot be read:"
+msgstr ""
+
+msgid "File:"
+msgstr ""
+
+msgid "Only RAM and other directly mapped memory is read. Unmapped and inaccessible bytes are not read; the fill byte is written in their place."
+msgstr ""
+
+msgid "Binary files"
+msgstr ""
+
+msgid "The fill byte must be a hex number from 00 to FF."
+msgstr ""
+
+msgid "Could not open %1 for writing."
+msgstr ""
+
+msgid "Dumping memory…"
+msgstr ""
+
+msgid "Could not write to %1."
+msgstr ""
+
+msgid "Dumped %1 bytes from %2 to %3 (%4 bytes could not be read and were filled)."
+msgstr ""
+
+msgid "Enter hex bytes in pairs, e.g. \"8B 44 24 08\"."
+msgstr ""
+
+msgid "\"%1\" is not made of hex bytes."
+msgstr ""
+
+msgid "Enter a hex value from 0 to %1."
+msgstr ""
+
+msgid "The value is too large for %1 bytes."
+msgstr ""
+
+msgid "Enter something to search for."
+msgstr ""
+
+msgid "The range ends before it starts."
+msgstr ""
+
+msgid "Serial Plug and Play"
+msgstr ""
+
+msgid "Standard 9600 bps modem (PNPC100)"
+msgstr ""
+
+msgid "Standard 14400 bps modem (PNPC101)"
+msgstr ""
+
+msgid "Standard 28800 bps modem (PNPC102)"
+msgstr ""
+
+msgid "Standard modem (PNPC103)"
+msgstr ""
+
+msgid "Enhanced 9600 bps modem (PNPC104)"
+msgstr ""
+
+msgid "Enhanced 14400 bps modem (PNPC105)"
+msgstr ""
+
+msgid "Enhanced 28800 bps modem (PNPC106)"
+msgstr ""
+
+msgid "Enhanced modem (PNPC107)"
+msgstr ""
+
+msgid "Telephone Tone Region"
+msgstr ""
+
+msgid "Automatic (system language)"
+msgstr ""
+
+msgid "Automatic (emulator language)"
+msgstr ""
+
+msgid "North America"
+msgstr ""
+
+msgid "United Kingdom"
+msgstr ""
+
+msgid "Continental Europe"
+msgstr ""
+
+msgid "Italy"
+msgstr ""
+
+msgid "Greece / former Yugoslavia"
+msgstr ""
+
+msgid "Czech Republic / Slovakia"
+msgstr ""
+
+msgid "Nordic / Latin America"
+msgstr ""
+
+msgid "France / francophone Africa"
+msgstr ""
+
+msgid "Russia / CIS"
+msgstr ""
+
+msgid "China"
+msgstr ""
+
+msgid "Hong Kong"
+msgstr ""
+
+msgid "Korea"
+msgstr ""
+
+msgid "Australia / Southeast Asia"
+msgstr ""
+
+msgid "New Zealand / Pacific"
+msgstr ""
+
+msgid "Southern Africa / India"
+msgstr ""
+
+msgid "Japan"
+msgstr ""
+
+msgid "Handshake Modem Standard"
+msgstr ""
+
+msgid "Automatic (from DTE speed)"
+msgstr ""
+
+msgid "Connection Type"
+msgstr ""
+
+msgid "Username"
+msgstr ""
+
+msgid "Password"
+msgstr ""
+
+msgid "PPP Compression and Encryption"
+msgstr ""
+
+msgid "Automatic"
+msgstr ""
+
+msgid "Require MPPE"
+msgstr ""
+
+msgid "PPP Multilink Group (same on each link)"
+msgstr ""
+
+msgid "PPP Primary DNS Server"
+msgstr ""
+
+msgid "PPP Secondary DNS Server"
+msgstr ""
+
+msgid "CCP Directional Negotiation"
+msgstr ""
+
+msgid "Bidirectional"
+msgstr ""
+
+msgid "Transmit-Only"
+msgstr ""
+
+msgid "Receive-Only"
+msgstr ""
+
+msgid "Asymmetric Preferred"
+msgstr ""
+
+msgid "PPP Callback (Microsoft CBCP)"
+msgstr ""
+
+msgid "Offered (caller may decline)"
+msgstr ""
+
+msgid "Required (caller must accept)"
+msgstr ""
+
+msgid "PPP Keepalive Interval (seconds, 0 = off)"
+msgstr ""
+
+msgid "Report received DTMF to the host (<DLE>digit)"
+msgstr ""
+
+msgid "Off (only with +VDR=1)"
+msgstr ""
+
+msgid "Caller ID between emulator instances (enable on both)"
+msgstr ""
+
+msgid "Caller ID sent when dialing (number,name)"
+msgstr ""
+
+msgid "Network to guest queue limit (back-pressure)"
+msgstr ""
+
+msgid "Unlimited (legacy)"
+msgstr ""
+
+msgid "250 ms of line time"
+msgstr ""
+
+msgid "500 ms of line time"
+msgstr ""
+
+msgid "1 s of line time"
+msgstr ""
+
+msgid "2 s of line time"
+msgstr ""
+
+msgid "TCP send timeout"
+msgstr ""
+
+msgid "Card:"
+msgstr ""
+
+msgid "Hub:"
+msgstr ""
+
+msgid "Mass storage:"
+msgstr ""
+
+msgid "Its drives are hard disks, CD-ROM drives and other removable devices set up on their own pages, on bus SCSI, in the channels named \"USB Mass Storage\". Each drive is one logical unit, in channel order."
+msgstr ""
+
+msgid "Hard disks…"
+msgstr ""
+
+msgid "CD-ROM drives…"
+msgstr ""
+
+msgid "Other removable devices…"
+msgstr ""
+
+msgid "4-port USB 1.1 hub"
+msgstr ""
+
+msgid "USB Mass Storage"
+msgstr ""
+
+msgid "Mount folder as a temporary floppy"
+msgstr ""
+
+msgid "The selected drive does not support folder mounting."
+msgstr ""
+
+msgid "The contents exceed the capacity of the configured floppy drive."
+msgstr ""
+
+msgid "Mount folder as a temporary removable disk"
+msgstr ""
+
+msgid "Unable to mount folder or archive"
+msgstr ""
+
+msgid "The contents don't fit on any medium the drive takes, or a file is 4 GB or larger."
+msgstr ""
+
+msgid "There are too many files in the top folder for the root directory of the medium."
+msgstr ""
+
+msgid "The temporary image could not be written."
+msgstr ""
+
+msgid "There is not enough memory to build the image."
+msgstr ""
+
+msgid "The folder or archive could not be read."
+msgstr ""
+
+msgid "Archives"
+msgstr ""
+
+msgid "Playlists"
+msgstr ""
+
+msgid "The playlist could not be read, or it lists no images."
+msgstr ""
+
+msgid "New USB flash drive"
+msgstr ""
+
+msgid "&New USB flash drive…"
+msgstr ""
+
+msgid "unplugged"
+msgstr ""
+
+msgid "&Unplug"
+msgstr ""
+
+msgid "&Unplug %1"
+msgstr ""
+
+msgid "Plug in %1 (%2)"
+msgstr ""
+
+msgid "&Move %1 to"
+msgstr ""
+
+msgid "Size:"
+msgstr ""
+
+msgid "Custom size:"
+msgstr ""
+
+msgid "None (blank)"
+msgstr ""
+
+msgid "Format:"
+msgstr ""
+
+msgid "Could not create %1."
+msgstr ""
+
+msgid "%1 already exists. Replace it?"
+msgstr ""
+
+msgid "USB port %1 (%2)"
+msgstr ""
+
+msgid "USB port"
+msgstr ""
+
+msgid "%1 (write-protected)"
+msgstr ""
+
+msgid "USB flash drive"
+msgstr ""
+
+msgid "%1 is not a disk image."
+msgstr ""
+
+msgid "Flash drive images"
+msgstr ""
+
+msgid "PCI card"
+msgstr ""
+
+msgid "hub"
+msgstr ""
+
+msgid "board"
+msgstr ""
+
+msgid "now in port %1"
+msgstr ""
+
+msgid "Accurate"
+msgstr ""
+
+msgid "Accuracy"
+msgstr ""
+
+msgid "These settings are only needed by software that depends on very specific hardware behavior. They can greatly reduce performance."
+msgstr ""
+
+msgid "Track FPU instruction and data pointers"
+msgstr ""
+
+msgid "Runs the 8088, 8086, V20 and V30 on the older 86Box cores instead of the cycle-exact XTCE ones. Faster and less accurate."
+msgstr ""
+
+msgid "Use the legacy 8088/8086/V20/V30 cores"
+msgstr ""
+
+msgid "How the emulated programmable interval timer (PIT) works.\nSome software reads its counters for precise timing.\n\nAuto: Chooses the recommended mode for the selected machine.\nAccurate: Advances the counters on every tick like the real chip, but is slower.\nFast: Only updates the counters on demand, which may break timing-sensitive software."
+msgstr ""
+
+msgid "Translates guest code into host code in blocks instead of interpreting it one instruction at a time. Much faster, and required by the fastest processors."
+msgstr ""
+
+msgid "Runs these processors on the faster interpreter used for the 486 instead of their own, more accurate one. Has no effect while the dynamic recompiler is on."
+msgstr ""
+
+msgid "Emulates the FPU's 80-bit arithmetic, rounding and exceptions exactly, instead of the faster but less precise 64-bit approximation."
+msgstr ""
+
+msgid "Keeps the FPU's last instruction and operand pointers, as saved by FNSTENV and FNSAVE, up to date in recompiled code. Some FPU exception handlers and diagnostics need them."
+msgstr ""
+
+msgid "Makes breakpoints set in the debug registers (DR0 to DR7) trigger on 486 and later processors. Only needed by debuggers and software that relies on them."
+msgstr ""
+
+msgid "Invalid disk image header or unsupported sector size."
+msgstr ""
+
+msgid "&Use Host Floppy Drive"
+msgstr ""
+
+msgid "Drive not empty"
+msgstr ""
+
+msgid "The drive must be empty to add a blank disc."
+msgstr ""
+
+msgid "Length (hex bytes, up to 4 GiB):"
+msgstr ""
+
+msgid "The length must be a hex number from 1 to 100000000."
+msgstr ""
+
+msgid "Tape type:"
+msgstr ""
+
+msgid "FFmpeg executable:"
+msgstr ""
+
+msgid "Leave blank to find FFmpeg on the system PATH."
+msgstr ""
+
+msgid "Executables"
+msgstr ""
+
+msgid "Host bridge"
+msgstr ""
+
+msgid "Second host bridge"
+msgstr ""
+
+msgid "AGP bridge"
+msgstr ""
+
+msgid "ISA/LPC bridge"
+msgstr ""
+
+msgid "Power management"
+msgstr ""
+
+msgid "USB controller"
+msgstr ""
+
+msgid "HID version"
+msgstr ""
+
+msgid "Keyboard type"
+msgstr ""
+
+msgid "AGP card"
+msgstr ""
+
+msgid "Add-in card"
+msgstr ""
+
+msgid "Video card"
+msgstr ""
+
+msgid "Hangul card"
+msgstr ""
+
+msgid "IDE card"
+msgstr ""
+
+msgid "SCSI card"
+msgstr ""
+
+msgid "Sound card"
+msgstr ""
+
+msgid "Modem"
+msgstr ""
+
+msgid "Network card"
+msgstr ""
+
+msgid "Serial card"
+msgstr ""
+
+msgid "USB card"
+msgstr ""
+
+msgid "PCI bridge"
+msgstr ""
+
+msgid "Unknown"
+msgstr ""
+
+msgid "Select an image file."
+msgstr ""
+
+msgid "Image file was not found."
+msgstr ""
+
+msgid "Cannot decode image: %1"
+msgstr ""
+
+msgid "FFmpeg executable was not found. Set its path in Preferences under Emulator."
+msgstr ""
+
+msgid "Enter a valid stream URL."
+msgstr ""
+
+msgid "Video file was not found."
+msgstr ""
+
+msgid "Unsupported video input mode."
+msgstr ""
+
+msgid "Port Forwarding…"
+msgstr ""
+
+msgid "SLiRP Port Forwarding (Adapter %1)"
+msgstr ""
+
+msgid "Protocol"
+msgstr ""
+
+msgid "External port"
+msgstr ""
+
+msgid "Internal port"
+msgstr ""
+
+msgid "Master"
+msgstr ""
+
+msgid "&Continue"
+msgstr ""
+
+msgid "Slang shaders"
+msgstr ""
+
+msgid "Slang Error"
+msgstr ""
+
+msgid "Vérité Debug"
+msgstr ""
+
+msgid "Dynarec Settings…"
+msgstr ""
+
+msgid "Vérité Dynarec Settings"
+msgstr ""
+
+msgid "Force interpreter"
+msgstr ""
+
+msgid "Direct block chaining"
+msgstr ""
+
+msgid "Compile self-loops"
+msgstr ""
+
+msgid "Optimize intermediate code"
+msgstr ""
+
+msgid "Maximum instructions per block"
+msgstr ""
+
+msgid "Allow one depth step in multipass blending"
+msgstr ""
+
+msgid "Clock Overrides…"
+msgstr ""
+
+msgid "Vérité Clock Overrides"
+msgstr ""
+
+msgid "Guest PLL"
+msgstr ""
+
+msgid "RISC clock (SClk)"
+msgstr ""
+
+msgid "Memory clock (MClk)"
+msgstr ""
+
+msgid "Native pixel clock (PClk)"
+msgstr ""
+
+msgid "Log Dynarec Statistics"
+msgstr ""
+
+msgid "Disable APIC"
+msgstr ""
+
+msgid "Base memory"
+msgstr ""
+
+msgid "Clock 1"
+msgstr ""
+
+msgid "Clock 2"
+msgstr ""
+
+msgid "Chain address"
+msgstr ""
+
+msgid "Unit 0"
+msgstr ""
+
+msgid "Unit 1"
+msgstr ""
+
+msgid "Unit 2"
+msgstr ""
+
+msgid "Unit 3"
+msgstr ""
+
+msgid "Power-off delay (ms)"
+msgstr ""
+
+msgid "Raise system suspend NMI when enabled"
+msgstr ""
+
+msgid "Plug and Play"
+msgstr ""
+
+msgid "ISA Plug and Play"
+msgstr ""
+
+msgid "Default/legacy address"
+msgstr ""
+
+msgid "Default/legacy IRQ"
+msgstr ""
+
+msgid "IRQ (jumper)"
+msgstr ""
+
+msgid "Address (jumper)"
+msgstr ""
+
+msgid "DMA (jumper)"
+msgstr ""
+
+msgid "Chipset register address (JP3)"
+msgstr ""
+
+msgid "IDE channel (JP4)"
+msgstr ""
+
+msgid "Primary"
+msgstr ""
+
+msgid "Secondary"
+msgstr ""
+
+msgid "Channel IRQ (JP15)"
+msgstr ""
+
+msgid "Enable secondary controller"
+msgstr ""
+
+msgid "Secondary controller IRQ"
+msgstr ""
+
+msgid "Secondary controller DMA"
+msgstr ""
+
+msgid "Floppy controller enabled (jumper)"
+msgstr ""
+
+msgid "DMA 2 (Fixed IRQ 6)"
+msgstr ""
+
+msgid "1.2MB Spindle Speed"
+msgstr ""
+
+msgid "Single Speed"
+msgstr ""
+
+msgid "Dual Speed"
+msgstr ""
+
+msgid "Drive Position 0 Type"
+msgstr ""
+
+msgid "No Drive / Other (720KB, 8 inch)"
+msgstr ""
+
+msgid "360KB or 1.2MB"
+msgstr ""
+
+msgid "Drive Position 1 Type"
+msgstr ""
+
+msgid "Drive Position 2 Type"
+msgstr ""
+
+msgid "Drive Position 3 Type"
+msgstr ""
+
+msgid "Zero wait state"
+msgstr ""
+
+msgid "Write to the file immediately"
+msgstr ""
+
+msgid "Connection handshake sounds"
+msgstr ""
+
+msgid "Simple"
+msgstr ""
+
+msgid "Full (answer tone, negotiation and training)"
+msgstr ""
+
+msgid "Fax and voice AT class support"
+msgstr ""
+
+msgid "Class 0"
+msgstr ""
+
+msgid "Class 1"
+msgstr ""
+
+msgid "Class 0 + Class 1"
+msgstr ""
+
+msgid "Class 8 (voice)"
+msgstr ""
+
+msgid "Class 0 + Class 8"
+msgstr ""
+
+msgid "Class 0 + Class 1 + Class 8"
+msgstr ""
+
+msgid "PPP authentication"
+msgstr ""
+
+msgid "MPPE key strength policy"
+msgstr ""
+
+msgid "Required (strongest offered)"
+msgstr ""
+
+msgid "40+56-Bit (require 40-Bit)"
+msgstr ""
+
+msgid "40+128-Bit (require 40-Bit)"
+msgstr ""
+
+msgid "56+128-Bit (require 56-Bit)"
+msgstr ""
+
+msgid "40+56+128-Bit (require 40-Bit)"
+msgstr ""
+
+msgid "PPP payload compression"
+msgstr ""
+
+msgid "Prefer Stac LZS Extended to MPPC"
+msgstr ""
+
+msgid "Prefer MPPC to Stac LZS Extended"
+msgstr ""
+
+msgid "Prefer Predictor Type 1 to Stac LZS Extended / MPPC"
+msgstr ""
+
+msgid "CCP negotiation mode"
+msgstr ""
+
+msgid "Disabled (skip CCP phase entirely)"
+msgstr ""
+
+msgid "Passive (respond to peer requests only)"
+msgstr ""
+
+msgid "IPCP header compression"
+msgstr ""
+
+msgid "Allow VJ TCP/IP header compression (slot IDs compression allowed)"
+msgstr ""
+
+msgid "Require VJ TCP/IP header compression (compress slot IDs disabled)"
+msgstr ""
+
+msgid "MPPE key state mode"
+msgstr ""
+
+msgid "Offer stateless"
+msgstr ""
+
+msgid "Offer stateful"
+msgstr ""
+
+msgid "Require stateless"
+msgstr ""
+
+msgid "Require stateful"
+msgstr ""
+
+msgid "Auto-negotiate (stateless preferred, stateful fallback)"
+msgstr ""
+
+msgid "Auto-negotiate (stateful preferred, stateless fallback)"
+msgstr ""
+
+msgid "MPPE specification format"
+msgstr ""
+
+msgid "Standard MS-MPPE (RFC 3078 / Type 18)"
+msgstr ""
+
+msgid "Legacy draft MPPE (40/128-bit only, tolerate obsolete D bit)"
+msgstr ""
+
+msgid "LCP address/control field compression (ACFC)"
+msgstr ""
+
+msgid "Disabled (always send 2-byte header 0xFF03)"
+msgstr ""
+
+msgid "Offer ACFC"
+msgstr ""
+
+msgid "Require ACFC"
+msgstr ""
+
+msgid "LCP protocol field compression (PFC)"
+msgstr ""
+
+msgid "Disabled (always send 2-byte protocol ID)"
+msgstr ""
+
+msgid "Offer PFC (compress 0x0021 to 0x21)"
+msgstr ""
+
+msgid "Require PFC"
+msgstr ""
+
+msgid "IPCP DNS/WINS information delivery"
+msgstr ""
+
+msgid "Don't supply name servers"
+msgstr ""
+
+msgid "Offer primary/secondary DNS & WINS"
+msgstr ""
+
+msgid "Require client to accept primary/secondary DNS & WINS"
+msgstr ""
+
+msgid "PPP Numbered-Mode (RFC 1663 reliable link)"
+msgstr ""
+
+msgid "Automatic (when the peer asks)"
+msgstr ""
+
+msgid "Enabled (request and accept)"
+msgstr ""
+
+msgid "PPP Numbered-Mode window"
+msgstr ""
+
+msgid "1 frame (modulo 8)"
+msgstr ""
+
+msgid "3 frames (modulo 8)"
+msgstr ""
+
+msgid "7 frames (modulo 8)"
+msgstr ""
+
+msgid "PPP Self-Describing-Pad (RFC 1570)"
+msgstr ""
+
+msgid "Pad when the peer asks"
+msgstr ""
+
+msgid "Request and pad when asked"
+msgstr ""
+
+msgid "PPP Callback delay"
+msgstr ""
+
+msgid "2 seconds"
+msgstr ""
+
+msgid "5 seconds"
+msgstr ""
+
+msgid "PPP Link Quality Monitoring (RFC 1989)"
+msgstr ""
+
+msgid "Report when the peer asks"
+msgstr ""
+
+msgid "Request and report"
+msgstr ""
+
+msgid "PPP FCS-Alternatives (32-bit FCS)"
+msgstr ""
+
+msgid "Disabled (16-bit FCS)"
+msgstr ""
+
+msgid "Accept when the peer asks"
+msgstr ""
+
+msgid "Offer 32-bit FCS"
+msgstr ""
+
+msgid "PPP Compound-Frames (RFC 1570, receive)"
+msgstr ""
+
+msgid "Accept (also enables Self-Describing-Pad)"
+msgstr ""
+
+msgid "Raw SPP with handshaking"
+msgstr ""
+
+msgid "Command set (DS1-1,2)"
+msgstr ""
+
+msgid "Data format (DS1-3)"
+msgstr ""
+
+msgid "Command set default"
+msgstr ""
+
+msgid "Binary"
+msgstr ""
+
+msgid "Operation mode (DS1-4,5)"
+msgstr ""
+
+msgid "Point"
+msgstr ""
+
+msgid "Suppressed"
+msgstr ""
+
+msgid "Switch stream"
+msgstr ""
+
+msgid "Stream"
+msgstr ""
+
+msgid "Remote request"
+msgstr ""
+
+msgid "Origin type (DS1-6)"
+msgstr ""
+
+msgid "Absolute"
+msgstr ""
+
+msgid "Relative"
+msgstr ""
+
+msgid "Unit of measure (DS1-7)"
+msgstr ""
+
+msgid "Inches"
+msgstr ""
+
+msgid "Millimeters"
+msgstr ""
+
+msgid "Always transmit (DS1-8)"
+msgstr ""
+
+msgid "Baud rate (DS2-1..3)"
+msgstr ""
+
+msgid "Parity (DS2-4,5)"
+msgstr ""
+
+msgid "Odd"
+msgstr ""
+
+msgid "Even"
+msgstr ""
+
+msgid "Stop bits (DS2-6)"
+msgstr ""
+
+msgid "DSR monitor (DS2-7)"
+msgstr ""
+
+msgid "Data length (DS2-8)"
+msgstr ""
+
+msgid "7 bits"
+msgstr ""
+
+msgid "8 bits"
+msgstr ""
+
+msgid "Transfer rate (DS3-1..3)"
+msgstr ""
+
+msgid "Maximum"
+msgstr ""
+
+msgid "Origin location (DS3-4)"
+msgstr ""
+
+msgid "Upper left"
+msgstr ""
+
+msgid "Lower left"
+msgstr ""
+
+msgid "Data terminator (DS3-6,7)"
+msgstr ""
+
+msgid "Resolution (Bit Pad Two / MM)"
+msgstr ""
+
+msgid "Cursor output code (Bit Pad Two)"
+msgstr ""
+
+msgid "Output A"
+msgstr ""
+
+msgid "Output B"
+msgstr ""
+
+msgid "JP1: Manufacturing mode"
+msgstr ""
+
+msgid "JP2: Redirect console to COM2"
+msgstr ""
+
+msgid "JP3: Enable flash write"
+msgstr ""
+
+msgid "JP4: Reduced clock rate"
+msgstr ""
+
+msgid "JP5: User jumper"
+msgstr ""
+
+msgid "Initialize EISA configuration store"
+msgstr ""
+
+msgid "External cache"
+msgstr ""
+
+msgid "Boot logo"
+msgstr ""
+
+msgid "Logo 2"
+msgstr ""
+
+msgid "Logo 3"
+msgstr ""
+
+msgid "Memory card inserted"
+msgstr ""
+
+msgid "Backlit LCD"
+msgstr ""
+
+msgid "Improved-contrast LCD"
+msgstr ""
+
+msgid "IBM 5144 monochrome CRT"
+msgstr ""
+
+msgid "IBM 5145 color CRT"
+msgstr ""
+
+msgid "TV connector 8285989 (composite)"
+msgstr ""
+
+msgid "Composite model"
+msgstr ""
+
+msgid "Old CGA"
+msgstr ""
+
+msgid "New CGA"
+msgstr ""
+
+msgid "Serial/parallel adapter"
+msgstr ""
+
+msgid "Clock option"
+msgstr ""
+
+msgid "Japanese (Font 16)"
+msgstr ""
+
+msgid "Japanese (Font 24)"
+msgstr ""
+
+msgid "Japanese (5250 Emulation)"
+msgstr ""
+
+msgid "Simplified Chinese (Font 24)"
+msgstr ""
+
+msgid "A (Font 16)"
+msgstr ""
+
+msgid "B (Font 24)"
+msgstr ""
+
+msgid "EISA slot"
+msgstr ""
+
+msgid "EISA configuration ID type"
+msgstr ""
+
+msgid "Slot 1"
+msgstr ""
+
+msgid "Slot 2"
+msgstr ""
+
+msgid "Slot 3"
+msgstr ""
+
+msgid "Slot 4"
+msgstr ""
+
+msgid "Boot ROM"
+msgstr ""
+
+msgid "Memory Address"
+msgstr ""
+
+msgid "Remote boot (SW6)"
+msgstr ""
+
+msgid "Remote boot timeout (SW7)"
+msgstr ""
+
+msgid "30 seconds"
+msgstr ""
+
+msgid "150 seconds"
+msgstr ""
+
+msgid "Boot ROM image"
+msgstr ""
+
+msgid "Duplex (EEPROM)"
+msgstr ""
+
+msgid "Half duplex"
+msgstr ""
+
+msgid "Full duplex (10BASE-T)"
+msgstr ""
+
+msgid "Full duplex (10BASE-T and AUI)"
+msgstr ""
+
+msgid "Enable SCSI BIOS"
+msgstr ""
+
+msgid "Daughter card address"
+msgstr ""
+
+msgid "Daughter card IRQ"
+msgstr ""
+
+msgid "Daughter card DMA"
+msgstr ""
+
+msgid "Enable IDE (secondary channel)"
+msgstr ""
+
+msgid "Enable MPU-401"
+msgstr ""
+
+msgid "Chip revision"
+msgstr ""
+
+msgid "Pass MIDI to external output"
+msgstr ""
+
+msgid "Enable SCSI"
+msgstr ""
+
+msgid "Wave port"
+msgstr ""
+
+msgid "Mix rear channels into the stereo output"
+msgstr ""
+
+msgid "Game port"
+msgstr ""
+
+msgid "Write diagnostic log"
+msgstr ""
+
+msgid "Write register trace (Warning: Very large!)"
+msgstr ""
+
+msgid "16-bit recording daughter card"
+msgstr ""
+
+msgid "IBM 5272 color"
+msgstr ""
+
+msgid "IBM 5151 monochrome"
+msgstr ""
+
+msgid "Monochrome display type"
+msgstr ""
+
+msgid "White"
+msgstr ""
+
+msgid "All Points Addressable board"
+msgstr ""
+
+msgid "Bus width"
+msgstr ""
+
+msgid "Assigned by the BIOS"
+msgstr ""
+
+msgid "Coprocessor bus I/O width (JU1)"
+msgstr ""
+
+msgid "8-bit (top pins closed - required for XT-class 8-bit slots)"
+msgstr ""
+
+msgid "GPU raster backend (uses 1 render thread)"
+msgstr ""
+
+msgid "Off (CPU renderer)"
+msgstr ""
+
+msgid "Video capture"
+msgstr ""
+
+msgid "Direct V-Port input"
+msgstr ""
+
+msgid "Memory option"
+msgstr ""
+
+msgid "None (GB1024)"
+msgstr ""
+
+msgid "Onboard LCD bus"
+msgstr ""
+
+msgid "Wiring"
+msgstr ""
+
+msgid "4-bit"
+msgstr ""
+
+msgid "Columns"
+msgstr ""
+
+msgid "Rows"
+msgstr ""
+
+msgid "Blue"
+msgstr ""
+
+msgid "Dot spacing"
+msgstr ""
+
+msgid "Panel"
+msgstr ""
+
+msgid "Dark background, bright text"
+msgstr ""
+
+msgid "Bright background, dark text"
+msgstr ""
+
+msgid "Power Graphic window"
+msgstr ""
+
+msgid "PCB revision"
+msgstr ""
+
+msgid "Product ID low bits strap"
+msgstr ""
+
+msgid "Diagnostic log"
+msgstr ""
+
+msgid "Summary"
+msgstr ""
+
+msgid "Registers"
+msgstr ""
+
+msgid "Everything (slow)"
+msgstr ""
+
+msgid "Video BIOS"
+msgstr ""
+
+msgid "Board"
+msgstr ""
+
+msgid "Chip"
+msgstr ""
+
+msgid "PCX2 REVISION register"
+msgstr ""
+
+msgid "PCI revision ID"
+msgstr ""
+
+msgid "Subsystem vendor ID"
+msgstr ""
+
+msgid "Subsystem ID"
+msgstr ""
+
+msgid "Interrupt acknowledge"
+msgstr ""
+
+msgid "Reading INTSTATUS clears it (measured)"
+msgstr ""
+
+msgid "Writing 1 to INTSTATUS"
+msgstr ""
+
+msgid "SOFTRESET clears it"
+msgstr ""
+
+msgid "Render time (microseconds)"
+msgstr ""
+
+msgid "Debug: draw a marker tile at the frame origin"
+msgstr ""
+
+msgid "Logging"
+msgstr ""
+
+msgid "Summary and speed every 100 frames"
+msgstr ""
+
+msgid "Every render and interrupt"
+msgstr ""
+
+msgid "Every register access"
+msgstr ""
+
+msgid "Dump N frames to powervr_dumps"
+msgstr ""
+
+msgid "Start dumping at frame"
+msgstr ""
+
+msgid "S3 Scenic/MX2 MPEG decoder"
+msgstr ""
+
+msgid "Scenic/MX2 video digitizer"
+msgstr ""
+
+msgid "Direct LPB input"
+msgstr ""
+
+msgid "Video input digitizer"
+msgstr ""
+
+msgid "Graphics Card"
+msgstr ""
+
+msgid "Graphics Adapter"
+msgstr ""
+
+msgid "Color Graphics Option"
+msgstr ""
+
+msgid "Video input decoder"
+msgstr ""
+
+msgid "Model shared VRAM timing"
+msgstr ""
+
+msgid "Model native RISC cache timing"
+msgstr ""
+
+msgid "Keep DMA enabled across card soft reset"
+msgstr ""
+
+msgid "Allow packed RGB palette reads"
+msgstr ""
+
+msgid "Enable VPX 3225D video pixel decoder"
+msgstr ""
+
+msgid "16-bit (bottom pins closed - AT-class 16-bit slots only)"
+msgstr ""
+
+msgid "A00 (Japanese)"
+msgstr ""
+
+msgid "A02 (European)"
+msgstr ""
+
+msgid "FM radio"
+msgstr ""
+
+msgid "Odd raster brightness (200-line mode)"
+msgstr ""
+
+msgid "Linear interpolation (200-line graphics)"
+msgstr ""
+
+msgid "0% (black)"
+msgstr ""
+
+msgid "Hardware Monitor"
+msgstr ""
+
+msgid "Generic"
+msgstr ""
+
+msgid "RS-MIDI Sound Module"
+msgstr ""
+
+msgid "Computer interface"
+msgstr ""
+
+msgid "Any bit rate"
+msgstr ""
+
+msgid "PC-1 (31250 bps, NEC PC-9800)"
+msgstr ""
+
+msgid "PC-2 (38400 bps, IBM PC/AT)"
+msgstr ""
+
+msgid "NEC PC-9861K RS-232C Expansion Board"
+msgstr ""
+
+msgid "Channel 2 (COM2) interrupt"
+msgstr ""
+
+msgid "Channel 2 (COM2) bit rate (bps)"
+msgstr ""
+
+msgid "Channel 3 (COM3) interrupt"
+msgstr ""
+
+msgid "Channel 3 (COM3) bit rate (bps)"
+msgstr ""
+
+msgid "PC-98 Window Accelerator Board"
+msgstr ""
+
+msgid "[C-BUS] NEC Window Accelerator Board B (PC-9801-85, S3 86c928)"
+msgstr ""
+
+msgid "[C-BUS] NEC Window Accelerator Board B3 (PC-9801-96, Cirrus Logic GD5428)"
+msgstr ""
+
+msgid "[MATE Local] NEC Window Accelerator Board A2 (PC-9821A-E11, Matrox MGA-II)"
+msgstr ""
+
+msgid "B3 VRAM window address (SW1-1, SW1-2)"
+msgstr ""
+
+msgid "TFTP folder:"
+msgstr ""
+
+msgid "Boot file:"
+msgstr ""
+
+msgid "Select TFTP folder"
+msgstr ""
+
+msgid "Select boot file"
+msgstr ""
+
+msgid "Display output"
+msgstr ""
+
+msgid "VGA passthrough"
+msgstr ""
+
+msgid "Separate monitor"
+msgstr ""
+
+msgid "Send &underscore"
+msgstr ""
+
+msgid "Type an underscore (Shift+RO)"
+msgstr ""
+
+msgid "%1x"
+msgstr ""
+
+msgid "&Properties"
+msgstr ""
+
+msgid "Data file: %1"
+msgstr ""
+
+msgid "Parent: %1"
+msgstr ""
+
+msgid "Host disk"
+msgstr ""
+
+msgid "%1 RPM"
+msgstr ""
+
+msgid "File path: %1"
+msgstr ""
+
+msgid "Model: %1"
+msgstr ""
+
+msgid "Speed: %1"
+msgstr ""
+
+msgid "Image format: %1"
+msgstr ""
+
+msgid "Media"
+msgstr ""
+
+msgid "unlimited read"
+msgstr ""
+
+msgid "read"
+msgstr ""
+
+msgid "%1x read"
+msgstr ""
+
+msgid "%1x write"
+msgstr ""
+
+msgid "write"
+msgstr ""
+
+msgid "read/write"
+msgstr ""
+
+msgid "unlimited read/write"
+msgstr ""
+
+msgid "%1x read/write"
+msgstr ""
+
+msgid "CD-ROM drive properties"
+msgstr ""
+
+msgid "Floppy drive properties"
+msgstr ""
+
+msgid "Hard disk properties"
+msgstr ""
+
+msgid "MD DATA drive properties"
+msgstr ""
+
+msgid "Magneto-optical drive properties"
+msgstr ""
+
+msgid "Removable disk drive properties"
+msgstr ""
+
+msgid "Tape drive properties"
+msgstr ""
+
+msgid "FDC %1"
+msgstr ""
+
+msgid "Add a new CD-ROM drive"
+msgstr ""
+
+msgid "Add a new MD DATA drive"
+msgstr ""
+
+msgid "Add a new floppy drive"
+msgstr ""
+
+msgid "Add a new magneto-optical drive"
+msgstr ""
+
+msgid "Add a new removable disk drive"
+msgstr ""
+
+msgid "Add a new tape drive"
+msgstr ""
+
+msgid "No drives"
+msgstr ""
+
+msgid "No free channels"
+msgstr ""
+
+msgid "Parallel port"
+msgstr ""
+
+msgid "Mitsumi interface (hosted)"
+msgstr ""
+
+msgid "Mitsumi interface (Tandy VIS)"
+msgstr ""
+
+msgid "SONY CDU31A interface"
+msgstr ""
+
+msgid "SONY/Creative interface"
+msgstr ""
+
+msgid "TEAC CD-55A interface (8-bit)"
+msgstr ""
+
+msgid "TEAC CD-55A interface (16-bit)"
+msgstr ""
+
+msgid "Packet RAM"
+msgstr ""
+
+msgid "When \"None\" is selected, the network card will not be used."
+msgstr ""
+
+msgid "ECC"
+msgstr ""
+
+msgid "Correctable error rate:"
+msgstr ""
+
+msgid " per hour"
+msgstr ""
+
+msgid "Reported by the chipset; memory contents are not changed."
+msgstr ""
+
+msgid "Software &keyboard"
+msgstr ""
+
+msgid "Software Keyboard"
+msgstr ""
+
+msgid "Layout:"
+msgstr ""
+
+msgid "Auto (match machine)"
+msgstr ""
+
+msgid "Release All"
+msgstr ""
+
+msgid "Hold \"%1\" down"
+msgstr ""
+
+msgid "&Layout"
+msgstr ""
+
+msgid "&Release all held keys"
+msgstr ""
+
+msgid "PC-9801 (Classic / Katakana)"
+msgstr ""
+
+msgid "PC-9801-119 (Extended / Hiragana)"
+msgstr ""
+
+msgid "Plug and Play (SW1)"
+msgstr ""
+
+msgid "Machine group (SW2/SW3/SW11)"
+msgstr ""
+
+msgid "Group 1 (built-in FM and WSS)"
+msgstr ""
+
+msgid "Group 3 (built-in WSS)"
+msgstr ""
+
+msgid "Groups 2/4/5 (use all board functions)"
+msgstr ""
+
+msgid "PnP DMA channels (SW7)"
+msgstr ""
+
+msgid "One channel"
+msgstr ""
+
+msgid "Two channels"
+msgstr ""
+
+msgid "FM interrupt (SW5/SW6)"
+msgstr ""
+
+msgid "PCM interrupt (SW8/SW9)"
+msgstr ""
+
+msgid "Enable MIDI interrupt (SW10 off)"
+msgstr ""
+
+msgid "Joystick port at 1480h"
+msgstr ""
+
+msgid "Sound BIOS at CC000H (SW4 off)"
+msgstr ""
+
+msgid "PnP assigned"
+msgstr ""
+
+msgid "Not applicable (PnP off)"
+msgstr ""
+
+msgid "Not applicable (machine group)"
+msgstr ""
+
+msgid "Sparse"
+msgstr ""
+
+msgid "Preallocated"
+msgstr ""
+
+msgid "Create the image instantly; it takes disk space only as data is written. Needs a file system that supports sparse files."
+msgstr ""
+
+msgid "Reserve all of the disk space now without writing it. Where the file system cannot, the image is written with zeros."
+msgstr ""
+
+msgid "Write the whole image with zeros."
+msgstr ""
+
+msgid "Parent image not found"
+msgstr ""
+
+msgid "Select the parent image"
+msgstr ""
+
+msgid "The parent image of this QCOW2 image was not found:\n%1\n\nDo you want to locate it?"
+msgstr ""
+
+msgid "Could not change the parent image."
+msgstr ""
+
+msgid "QCOW2, VHD and raw images"
+msgstr ""
+
+msgid "Unsupported parent image"
+msgstr ""
+
+msgid "A differencing QCOW2 image needs a QCOW2, VHD or raw parent image."
+msgstr ""
+
+msgid "Failed to read the parent image."
+msgstr ""
+
+msgid "The parent image of this disk image cannot be read."
+msgstr ""
+
+msgid "SB IRQ"
+msgstr ""
+
+msgid "SCSI address"
+msgstr ""
+
+msgid "SCSI IRQ"
 msgstr ""

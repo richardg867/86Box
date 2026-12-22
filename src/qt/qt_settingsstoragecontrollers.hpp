@@ -15,6 +15,12 @@ public:
     ~SettingsStorageControllers();
 
     int  changed();
+    /* The SCSI card chosen in row i of the page, as the settings stand
+       now: what the EISA slot picker greys out against. */
+    int scsiCard(int i) const;
+    int hdcCard(int i) const;
+    /* The floppy disk controller chosen on the page, FDC_*. */
+    int fdcCard() const;
 
     void restore();
     void save(int soft);
@@ -60,6 +66,13 @@ private:
     SettingsCompleter *scHD[4];
     SettingsCompleter *scCDInterface;
     SettingsCompleter *scSCSI[4];
+
+    int hdcCurrent[4];
+    int scsiCardCurrent[4];
+    int fdcCurrent[2];
+    int cdromInterfaceCurrent;
+
+    bool inMachineChange;
 };
 
 #endif // QT_SETTINGSSTORAGECONTROLLERS_HPP

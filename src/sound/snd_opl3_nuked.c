@@ -18,7 +18,8 @@
  *            siliconpr0n.org(John McMaster, digshadow):
  *            YMF262 and VRC VII decaps and die shots.
  *
- *          Version: 1.8-fast.3 (Nuked-OPL3-fast fork)
+ *          Version: 1.8-fast.3 (Nuked-OPL3-fast fork), with the upstream
+ *          Nuked-OPL3 fixes up to 267ec68
  *
  *          Translation from C++ into C done by Miran Grca.
  *
@@ -53,6 +54,10 @@
 #include <86box/video.h>
 #include <86box/snd_opl.h>
 #include <86box/snd_opl3_nuked.h>
+#include <86box/snd_worker.h>
+
+/* How often the emulation thread lets the worker render up to now. */
+#define OPL3_ADVANCE_US 1000.0
 
 #if OPL3_WF_TABLE_RUNTIME
 
@@ -714,14 +719,12 @@ OPL3_ChannelUpdateRhythm(opl3_chip *chip, uint8_t data)
     }
 }
 
+/* The effective f_num/block feed the KSL, rate and phase increment caches,
+ * so every change to them goes through here. */
 static void
-OPL3_ChannelWriteA0(opl3_channel *channel, uint8_t data)
+OPL3_ChannelUpdateFrequency(opl3_channel *channel)
 {
-    if (channel->chip->newm && channel->chtype == ch_4op2) {
-        return;
-    }
-    channel->f_num = (channel->f_num & 0x300) | data;
-    channel->ksv   = (channel->block << 1)
+    channel->ksv = (channel->block << 1)
         | ((channel->f_num >> (0x09 - channel->chip->nts)) & 0x01);
     OPL3_EnvelopeUpdateKSL(channel->slotz[0]);
     OPL3_EnvelopeUpdateKSL(channel->slotz[1]);
@@ -729,44 +732,48 @@ OPL3_ChannelWriteA0(opl3_channel *channel, uint8_t data)
     OPL3_EnvelopeUpdateRate(channel->slotz[1]);
     OPL3_PhaseUpdateInc(channel->slotz[0]);
     OPL3_PhaseUpdateInc(channel->slotz[1]);
-    if (channel->chip->newm && channel->chtype == ch_4op) {
-        channel->pair->f_num = channel->f_num;
-        channel->pair->ksv   = channel->ksv;
-        OPL3_EnvelopeUpdateKSL(channel->pair->slotz[0]);
-        OPL3_EnvelopeUpdateKSL(channel->pair->slotz[1]);
-        OPL3_EnvelopeUpdateRate(channel->pair->slotz[0]);
-        OPL3_EnvelopeUpdateRate(channel->pair->slotz[1]);
-        OPL3_PhaseUpdateInc(channel->pair->slotz[0]);
-        OPL3_PhaseUpdateInc(channel->pair->slotz[1]);
+}
+
+static void
+OPL3_ChannelRestoreFrequency(opl3_channel *channel)
+{
+    channel->f_num = channel->f_num_reg;
+    channel->block = channel->block_reg;
+    OPL3_ChannelUpdateFrequency(channel);
+}
+
+static void
+OPL3_ChannelSync4Op(opl3_channel *channel)
+{
+    channel->pair->f_num = channel->f_num;
+    channel->pair->block = channel->block;
+    OPL3_ChannelUpdateFrequency(channel->pair);
+}
+
+static void
+OPL3_ChannelWriteA0(opl3_channel *channel, uint8_t data)
+{
+    channel->f_num_reg = (channel->f_num_reg & 0x300) | data;
+    if (channel->chtype == ch_4op2) {
+        return;
+    }
+    OPL3_ChannelRestoreFrequency(channel);
+    if (channel->chtype == ch_4op) {
+        OPL3_ChannelSync4Op(channel);
     }
 }
 
 static void
 OPL3_ChannelWriteB0(opl3_channel *channel, uint8_t data)
 {
-    if (channel->chip->newm && channel->chtype == ch_4op2) {
+    channel->f_num_reg = (channel->f_num_reg & 0xff) | ((data & 0x03) << 8);
+    channel->block_reg = (data >> 2) & 0x07;
+    if (channel->chtype == ch_4op2) {
         return;
     }
-    channel->f_num = (channel->f_num & 0xff) | ((data & 0x03) << 8);
-    channel->block = (data >> 2) & 0x07;
-    channel->ksv   = (channel->block << 1)
-        | ((channel->f_num >> (0x09 - channel->chip->nts)) & 0x01);
-    OPL3_EnvelopeUpdateKSL(channel->slotz[0]);
-    OPL3_EnvelopeUpdateKSL(channel->slotz[1]);
-    OPL3_EnvelopeUpdateRate(channel->slotz[0]);
-    OPL3_EnvelopeUpdateRate(channel->slotz[1]);
-    OPL3_PhaseUpdateInc(channel->slotz[0]);
-    OPL3_PhaseUpdateInc(channel->slotz[1]);
-    if (channel->chip->newm && channel->chtype == ch_4op) {
-        channel->pair->f_num = channel->f_num;
-        channel->pair->block = channel->block;
-        channel->pair->ksv   = channel->ksv;
-        OPL3_EnvelopeUpdateKSL(channel->pair->slotz[0]);
-        OPL3_EnvelopeUpdateKSL(channel->pair->slotz[1]);
-        OPL3_EnvelopeUpdateRate(channel->pair->slotz[0]);
-        OPL3_EnvelopeUpdateRate(channel->pair->slotz[1]);
-        OPL3_PhaseUpdateInc(channel->pair->slotz[0]);
-        OPL3_PhaseUpdateInc(channel->pair->slotz[1]);
+    OPL3_ChannelRestoreFrequency(channel);
+    if (channel->chtype == ch_4op) {
+        OPL3_ChannelSync4Op(channel);
     }
 }
 
@@ -872,7 +879,7 @@ OPL3_ChannelSetupAlgBody(opl3_channel *channel)
 
 #if OPL3_QUIRK_CHANNELSAMPLEDELAY
 /* Rebuild out_left/out_right from out[]: entries pointing at a delayed
- * slot's out (15-35 for the left mix, 33-35 for the right) are redirected to
+ * slot's out (15-35 for the right mix, 33-35 for the left) are redirected to
  * that slot's prout. zeromod entries, and the transient NULLs while
  * OPL3_Reset is wiring channels up, pass through unchanged. */
 static void
@@ -889,10 +896,10 @@ OPL3_ChannelUpdateDelayedOuts(opl3_channel *channel)
             opl3_slot *sp = (opl3_slot *) ((char *) p - offsetof(opl3_slot, out));
             uint8_t    sn = (uint8_t) (sp - &chip->slot[0]);
             if (sn >= 15) {
-                pl = &chip->slot[sn].prout;
+                pr = &chip->slot[sn].prout;
             }
             if (sn >= 33) {
-                pr = &chip->slot[sn].prout;
+                pl = &chip->slot[sn].prout;
             }
         }
         channel->out_left[k]  = pl;
@@ -958,18 +965,14 @@ static void
 OPL3_ChannelUpdateAlg(opl3_channel *channel)
 {
     channel->alg = channel->con;
-    if (channel->chip->newm) {
-        if (channel->chtype == ch_4op) {
-            channel->pair->alg = 0x04 | (channel->con << 1) | (channel->pair->con);
-            channel->alg       = 0x08;
-            OPL3_ChannelSetupAlg(channel->pair);
-        } else if (channel->chtype == ch_4op2) {
-            channel->alg       = 0x04 | (channel->pair->con << 1) | (channel->con);
-            channel->pair->alg = 0x08;
-            OPL3_ChannelSetupAlg(channel);
-        } else {
-            OPL3_ChannelSetupAlg(channel);
-        }
+    if (channel->chtype == ch_4op) {
+        channel->pair->alg = 0x04 | (channel->con << 1) | (channel->pair->con);
+        channel->alg       = 0x08;
+        OPL3_ChannelSetupAlg(channel->pair);
+    } else if (channel->chtype == ch_4op2) {
+        channel->alg       = 0x04 | (channel->pair->con << 1) | (channel->con);
+        channel->pair->alg = 0x08;
+        OPL3_ChannelSetupAlg(channel);
     } else {
         OPL3_ChannelSetupAlg(channel);
     }
@@ -988,7 +991,6 @@ OPL3_ChannelWriteC0(opl3_channel *channel, uint8_t data)
         channel->chd = ((data >> 7) & 0x01) ? ~0 : 0;
     } else {
         channel->cha = channel->chb = (uint16_t) ~0;
-        // TODO: Verify on real chip if DAC2 output is disabled in compat mode
         channel->chc = channel->chd = 0;
     }
 #if OPL3_ENABLE_STEREOEXT
@@ -1014,17 +1016,12 @@ OPL3_ChannelWriteD0(opl3_channel *channel, uint8_t data)
 static void
 OPL3_ChannelKeyOn(opl3_channel *channel)
 {
-    if (channel->chip->newm) {
-        if (channel->chtype == ch_4op) {
-            OPL3_EnvelopeKeyOn(channel->slotz[0], egk_norm);
-            OPL3_EnvelopeKeyOn(channel->slotz[1], egk_norm);
-            OPL3_EnvelopeKeyOn(channel->pair->slotz[0], egk_norm);
-            OPL3_EnvelopeKeyOn(channel->pair->slotz[1], egk_norm);
-        } else if (channel->chtype == ch_2op || channel->chtype == ch_drum) {
-            OPL3_EnvelopeKeyOn(channel->slotz[0], egk_norm);
-            OPL3_EnvelopeKeyOn(channel->slotz[1], egk_norm);
-        }
-    } else {
+    if (channel->chtype == ch_4op) {
+        OPL3_EnvelopeKeyOn(channel->slotz[0], egk_norm);
+        OPL3_EnvelopeKeyOn(channel->slotz[1], egk_norm);
+        OPL3_EnvelopeKeyOn(channel->pair->slotz[0], egk_norm);
+        OPL3_EnvelopeKeyOn(channel->pair->slotz[1], egk_norm);
+    } else if (channel->chtype == ch_2op || channel->chtype == ch_drum) {
         OPL3_EnvelopeKeyOn(channel->slotz[0], egk_norm);
         OPL3_EnvelopeKeyOn(channel->slotz[1], egk_norm);
     }
@@ -1033,17 +1030,12 @@ OPL3_ChannelKeyOn(opl3_channel *channel)
 static void
 OPL3_ChannelKeyOff(opl3_channel *channel)
 {
-    if (channel->chip->newm) {
-        if (channel->chtype == ch_4op) {
-            OPL3_EnvelopeKeyOff(channel->slotz[0], egk_norm);
-            OPL3_EnvelopeKeyOff(channel->slotz[1], egk_norm);
-            OPL3_EnvelopeKeyOff(channel->pair->slotz[0], egk_norm);
-            OPL3_EnvelopeKeyOff(channel->pair->slotz[1], egk_norm);
-        } else if (channel->chtype == ch_2op || channel->chtype == ch_drum) {
-            OPL3_EnvelopeKeyOff(channel->slotz[0], egk_norm);
-            OPL3_EnvelopeKeyOff(channel->slotz[1], egk_norm);
-        }
-    } else {
+    if (channel->chtype == ch_4op) {
+        OPL3_EnvelopeKeyOff(channel->slotz[0], egk_norm);
+        OPL3_EnvelopeKeyOff(channel->slotz[1], egk_norm);
+        OPL3_EnvelopeKeyOff(channel->pair->slotz[0], egk_norm);
+        OPL3_EnvelopeKeyOff(channel->pair->slotz[1], egk_norm);
+    } else if (channel->chtype == ch_2op || channel->chtype == ch_drum) {
         OPL3_EnvelopeKeyOff(channel->slotz[0], egk_norm);
         OPL3_EnvelopeKeyOff(channel->slotz[1], egk_norm);
     }
@@ -1062,12 +1054,14 @@ OPL3_ChannelSet4Op(opl3_chip *chip, uint8_t data)
         if ((data >> bit) & 0x01) {
             chip->channel[chnum].chtype      = ch_4op;
             chip->channel[chnum + 3u].chtype = ch_4op2;
+            OPL3_ChannelSync4Op(&chip->channel[chnum]);
 #if !OPL3_COMPAT_DEFERRED_4OP_ALG
             OPL3_ChannelUpdateAlg(&chip->channel[chnum]);
 #endif
         } else {
             chip->channel[chnum].chtype      = ch_2op;
             chip->channel[chnum + 3u].chtype = ch_2op;
+            OPL3_ChannelRestoreFrequency(&chip->channel[chnum + 3u]);
 #if !OPL3_COMPAT_DEFERRED_4OP_ALG
             OPL3_ChannelUpdateAlg(&chip->channel[chnum]);
             OPL3_ChannelUpdateAlg(&chip->channel[chnum + 3u]);
@@ -1225,20 +1219,20 @@ OPL3_ProcessChannelSlots(opl3_channel *channel, int maybe_rhythm, uint32_t write
     OPL3_ProcessSlotMaybeInline(channel->slotz[1], fb, maybe_rhythm, write_gen);
 }
 
-/* Right-channel mix over the out_right pointer lists, into mixbuff[1] and
- * mixbuff[3]. */
+/* Left-channel mix over the out_left pointer lists, into mixbuff[0] and
+ * mixbuff[2]. */
 static void
-OPL3_MixRight(opl3_chip *chip)
+OPL3_MixLeft(opl3_chip *chip)
 {
     int32_t mix0 = 0;
     int32_t mix1 = 0;
     uint8_t ii;
-    for (ii = 0; ii < chip->nmix_right; ii++) {
-        opl3_channel *channel = chip->mix_right[ii];
+    for (ii = 0; ii < chip->nmix_left; ii++) {
+        opl3_channel *channel = chip->mix_left[ii];
         int16_t     **out;
         int16_t       accm;
 #if OPL3_QUIRK_CHANNELSAMPLEDELAY
-        out = channel->out_right;
+        out = channel->out_left;
 #else
         out = channel->out;
 #endif
@@ -1253,14 +1247,14 @@ OPL3_MixRight(opl3_chip *chip)
             }
         }
 #if OPL3_ENABLE_STEREOEXT
-        mix0 += (int16_t) ((accm * channel->rightpan) >> 16);
+        mix0 += (int16_t) ((accm * channel->leftpan) >> 16);
 #else
-        mix0 += (int16_t) (accm & channel->chb);
+        mix0 += (int16_t) (accm & channel->cha);
 #endif
-        mix1 += (int16_t) (accm & channel->chd);
+        mix1 += (int16_t) (accm & channel->chc);
     }
-    chip->mixbuff[1] = mix0;
-    chip->mixbuff[3] = mix1;
+    chip->mixbuff[0] = mix0;
+    chip->mixbuff[2] = mix1;
 }
 
 static inline void
@@ -1276,8 +1270,8 @@ OPL3_Generate4Ch(void *priv, int32_t *buf4)
     uint8_t        shift = 0;
     uint8_t        update_tremolo;
 
-    buf4[1] = chip->mixbuff[1];
-    buf4[3] = chip->mixbuff[3];
+    buf4[0] = chip->mixbuff[0];
+    buf4[2] = chip->mixbuff[2];
 
     if (chip->mix_dirty) {
         OPL3_RebuildMixLists(chip);
@@ -1325,10 +1319,10 @@ OPL3_Generate4Ch(void *priv, int32_t *buf4)
     }
 
     mix[0] = mix[1] = 0;
-    for (ii = 0; ii < chip->nmix_left; ii++) {
-        channel = chip->mix_left[ii];
+    for (ii = 0; ii < chip->nmix_right; ii++) {
+        channel = chip->mix_right[ii];
 #if OPL3_QUIRK_CHANNELSAMPLEDELAY
-        out = channel->out_left;
+        out = channel->out_right;
 #else
         out = channel->out;
 #endif
@@ -1342,19 +1336,19 @@ OPL3_Generate4Ch(void *priv, int32_t *buf4)
             }
         }
 #if OPL3_ENABLE_STEREOEXT
-        mix[0] += (int16_t) ((accm * channel->leftpan) >> 16);
+        mix[0] += (int16_t) ((accm * channel->rightpan) >> 16);
 #else
-        mix[0] += (int16_t) (accm & channel->cha);
+        mix[0] += (int16_t) (accm & channel->chb);
 #endif
-        mix[1] += (int16_t) (accm & channel->chc);
+        mix[1] += (int16_t) (accm & channel->chd);
     }
-    chip->mixbuff[0] = mix[0];
-    chip->mixbuff[2] = mix[1];
+    chip->mixbuff[1] = mix[0];
+    chip->mixbuff[3] = mix[1];
 
-    buf4[0] = chip->mixbuff[0];
-    buf4[2] = chip->mixbuff[2];
+    buf4[1] = chip->mixbuff[1];
+    buf4[3] = chip->mixbuff[3];
 
-    /* The right mix (OPL3_MixRight) runs after the housekeeping below. */
+    /* The left mix (OPL3_MixLeft) runs after the housekeeping below. */
 
     update_tremolo = chip->tremolo_dirty;
     if ((chip->timer & 0x3f) == 0x3f) {
@@ -1430,9 +1424,9 @@ OPL3_Generate4Ch(void *priv, int32_t *buf4)
 
     chip->eg_state ^= 1;
 
-    /* The right mix reads channel state the register writes below may
+    /* The left mix reads channel state the register writes below may
      * mutate, so it must complete first. */
-    OPL3_MixRight(chip);
+    OPL3_MixLeft(chip);
 
     while ((writebuf = &chip->writebuf[chip->writebuf_cur]), writebuf->time <= chip->writebuf_samplecnt) {
         if (!(writebuf->reg & 0x200)) {
@@ -1847,6 +1841,14 @@ nuked_opl3_timer_2(void *priv)
 }
 
 static void
+nuked_opl3_drv_set_clock(void *priv, const int *clock)
+{
+    nuked_opl3_drv_t *dev = (nuked_opl3_drv_t *) priv;
+
+    dev->clock = clock;
+}
+
+static void
 nuked_opl3_drv_set_do_cycles(void *priv, int8_t do_cycles)
 {
     nuked_opl3_drv_t *dev = (nuked_opl3_drv_t *) priv;
@@ -1857,44 +1859,86 @@ nuked_opl3_drv_set_do_cycles(void *priv, int8_t do_cycles)
         dev->flags &= ~FLAG_CYCLES;
 }
 
+static int
+nuked_opl3_drv_clock(const nuked_opl3_drv_t *dev)
+{
+    if (dev->clock != NULL)
+        return *dev->clock;
+
+    return dev->is_48k ? sound_pos_global : music_pos_global;
+}
+
+/* Renders samples [from, to) of the block. */
+static void
+nuked_opl3_drv_render(void *priv, const int from, const int to)
+{
+    nuked_opl3_drv_t *dev = (nuked_opl3_drv_t *) priv;
+
+    if (dev->is_48k)
+        OPL3_GenerateResampledStream(&dev->opl, &dev->buffer[from * 2], to - from);
+    else
+        OPL3_GenerateStream(&dev->opl, &dev->buffer[from * 2], to - from);
+
+    for (int c = from; c < to; c++) {
+        dev->buffer[c * 2] /= 2;
+        dev->buffer[(c * 2) + 1] /= 2;
+    }
+}
+
+/* The register address an address port write selects, as
+   nuked_opl3_write_addr() and the write handler decode it, with a given NEW
+   bit. */
+static uint16_t
+nuked_opl3_drv_decode(const nuked_opl3_drv_t *dev, const uint16_t port, const uint8_t val, const uint8_t newm)
+{
+    uint16_t addr = val;
+
+    if ((port & 0x0002) && ((addr == 0x0005) || newm))
+        addr |= 0x0100;
+
+    return (dev->flags & FLAG_OPL3) ? (addr & 0x01ff) : (addr & 0x00ff);
+}
+
+/* Worker accesses: an address port write (the port), or a data write (the
+   value only, with this bit). */
+#define OPL3_APPLY_DATA 0x10000
+
+/* An access to the core, on the worker. */
+static void
+nuked_opl3_drv_apply(void *priv, const uint32_t addr, const uint8_t val)
+{
+    nuked_opl3_drv_t *dev = (nuked_opl3_drv_t *) priv;
+
+    if (addr & OPL3_APPLY_DATA) {
+        OPL3_WriteRegBuffered(&dev->opl, dev->worker_port, val);
+        if (dev->worker_port == 0x105)
+            dev->opl.newm = val & 0x01;
+    } else {
+        dev->worker_port = nuked_opl3_write_addr(&dev->opl, (uint16_t) addr, val) & 0x01ff;
+
+        if (!(dev->flags & FLAG_OPL3))
+            dev->worker_port &= 0x00ff;
+    }
+}
+
 static int32_t *
 nuked_opl3_drv_update(void *priv)
 {
     nuked_opl3_drv_t *dev = (nuked_opl3_drv_t *) priv;
 
-    if (dev->pos >= music_pos_global)
-        return dev->buffer;
-
-    OPL3_GenerateStream(&dev->opl,
-                        &dev->buffer[dev->pos * 2],
-                        music_pos_global - dev->pos);
-
-    for (; dev->pos < music_pos_global; dev->pos++) {
-        dev->buffer[dev->pos * 2] /= 2;
-        dev->buffer[(dev->pos * 2) + 1] /= 2;
-    }
+    snd_worker_sync(dev->worker, nuked_opl3_drv_clock(dev));
 
     return dev->buffer;
 }
 
-static int32_t *
-nuked_opl3_drv_update_48k(void *priv)
+/* Lets the worker render up to now while the guest doesn't touch the chip. */
+static void
+nuked_opl3_drv_advance(void *priv)
 {
     nuked_opl3_drv_t *dev = (nuked_opl3_drv_t *) priv;
 
-    if (dev->pos >= sound_pos_global)
-        return dev->buffer;
-
-    OPL3_GenerateResampledStream(&dev->opl,
-                                 &dev->buffer[dev->pos * 2],
-                                 sound_pos_global - dev->pos);
-
-    for (; dev->pos < sound_pos_global; dev->pos++) {
-        dev->buffer[dev->pos * 2] /= 2;
-        dev->buffer[(dev->pos * 2) + 1] /= 2;
-    }
-
-    return dev->buffer;
+    snd_worker_advance(dev->worker, nuked_opl3_drv_clock(dev));
+    timer_on_auto(&dev->advance_timer, OPL3_ADVANCE_US);
 }
 
 static uint8_t
@@ -1904,8 +1948,6 @@ nuked_opl3_drv_read(uint16_t port, void *priv)
 
     if (dev->flags & FLAG_CYCLES)
         cycles -= ((int) (isa_timing * 8));
-
-    dev->update(dev);
 
     uint8_t ret = 0xff;
 
@@ -1925,10 +1967,8 @@ nuked_opl3_drv_write(uint16_t port, uint8_t val, void *priv)
 {
     nuked_opl3_drv_t *dev = (nuked_opl3_drv_t *) priv;
 
-    dev->update(dev);
-
     if ((port & 0x0001) == 0x0001) {
-        OPL3_WriteRegBuffered(&dev->opl, dev->port, val);
+        snd_worker_write(dev->worker, nuked_opl3_drv_clock(dev), OPL3_APPLY_DATA, val);
 
         switch (dev->port) {
             case 0x002: // Timer 1
@@ -1954,17 +1994,17 @@ nuked_opl3_drv_write(uint16_t port, uint8_t val, void *priv)
                 break;
 
             case 0x105:
-                dev->opl.newm = val & 0x01;
+                dev->newm = val & 0x01;
                 break;
 
             default:
                 break;
         }
     } else {
-        dev->port = nuked_opl3_write_addr(&dev->opl, port, val) & 0x01ff;
-
-        if (!(dev->flags & FLAG_OPL3))
-            dev->port &= 0x00ff;
+        /* The emulation thread's decoding is for the timers; the worker
+           decodes for the core, with the core's NEW bit at that sample. */
+        dev->port = nuked_opl3_drv_decode(dev, port, val, dev->newm);
+        snd_worker_write(dev->worker, nuked_opl3_drv_clock(dev), port, val);
     }
 }
 
@@ -1973,7 +2013,7 @@ nuked_opl3_drv_reset_buffer(void *priv)
 {
     nuked_opl3_drv_t *dev = (nuked_opl3_drv_t *) priv;
 
-    dev->pos = 0;
+    snd_worker_reset(dev->worker);
 }
 
 static void
@@ -1981,6 +2021,7 @@ nuked_opl3_drv_close(void *priv)
 {
     nuked_opl3_drv_t *dev = (nuked_opl3_drv_t *) priv;
 
+    snd_worker_close(dev->worker);
     free(dev);
 }
 
@@ -1998,16 +2039,17 @@ nuked_opl3_drv_init(const device_t *info)
     dev->is_cs       = !!(info->local & FM_CRYSTAL);
 
     // Initialize the NukedOPL3 object.
-    if (dev->is_48k) {
-        dev->update      = nuked_opl3_drv_update_48k;
+    if (dev->is_48k)
         OPL3_Reset(&dev->opl, FREQ_48000);
-    } else {
-        dev->update      = nuked_opl3_drv_update;
+    else
         OPL3_Reset(&dev->opl, FREQ_49716);
-    }
 
     timer_add(&dev->timers[0], nuked_opl3_timer_1, dev, 0);
     timer_add(&dev->timers[1], nuked_opl3_timer_2, dev, 0);
+
+    dev->worker = snd_worker_create(dev, nuked_opl3_drv_render, nuked_opl3_drv_apply);
+    timer_add(&dev->advance_timer, nuked_opl3_drv_advance, dev, 0);
+    timer_on_auto(&dev->advance_timer, OPL3_ADVANCE_US);
 
     return dev;
 }
@@ -2060,6 +2102,7 @@ const fm_drv_t nuked_opl3_drv = {
     .update        = &nuked_opl3_drv_update,
     .reset_buffer  = &nuked_opl3_drv_reset_buffer,
     .set_do_cycles = &nuked_opl3_drv_set_do_cycles,
+    .set_clock     = &nuked_opl3_drv_set_clock,
     .priv          = NULL,
     .generate      = NULL,
 };
@@ -2067,9 +2110,10 @@ const fm_drv_t nuked_opl3_drv = {
 const fm_drv_t nuked_opl3_drv_48k = {
     .read          = &nuked_opl3_drv_read,
     .write         = &nuked_opl3_drv_write,
-    .update        = &nuked_opl3_drv_update_48k,
+    .update        = &nuked_opl3_drv_update,
     .reset_buffer  = &nuked_opl3_drv_reset_buffer,
     .set_do_cycles = &nuked_opl3_drv_set_do_cycles,
+    .set_clock     = &nuked_opl3_drv_set_clock,
     .priv          = NULL,
     .generate      = NULL,
 };

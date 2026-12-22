@@ -62,10 +62,10 @@ clap_host_instance_t *clap_host_load_plugin(const char *library_path,
                                             const char *plugin_id);
 
 /*
- * Activate the plugin at the given sample rate.
- * Must be called before the first process() call.
+ * Activate the plugin at the given sample rate and start processing.
+ * Must be called before the first process() call. Returns 0 on failure.
  */
-void clap_host_activate(clap_host_instance_t *inst, int sample_rate_hz);
+int clap_host_activate(clap_host_instance_t *inst, int sample_rate_hz);
 
 /*
  * Process audio: render num_frames of stereo float audio.
@@ -77,6 +77,25 @@ void clap_host_process(clap_host_instance_t *inst,
                        float *audio_left, float *audio_right,
                        int num_frames,
                        clap_event_list_t *event_list);
+
+/*
+ * Look up an extension of the plugin, e.g. a plugin-specific one.
+ * Returns NULL if the plugin doesn't offer it. *plugin receives the
+ * plugin pointer that the extension's functions take.
+ */
+const void *clap_host_get_extension(clap_host_instance_t *inst, const char *id,
+                                    const clap_plugin_t **plugin);
+
+/*
+ * Return the number of input note ports reported by the plugin.
+ */
+uint32_t clap_host_note_input_port_count(const clap_host_instance_t *inst);
+
+/*
+ * The first error the plugin reported through clap.log since the last
+ * clap_host_load_plugin() call, or an empty string.
+ */
+const char *clap_host_last_error(void);
 
 /*
  * Destroy the plugin instance and unload the library.

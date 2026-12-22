@@ -413,11 +413,13 @@ const device_t ide_w83769f_vlb_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Winbond W83769F",
+    .ide_boards    = ide_boards_pri_sec
 };
 
 const device_t ide_w83769f_vlb_34_device = {
-    .name          = "Winbond W83769F VLB (Port 34h)",
+    .name          = "Winbond W83769F VLB (port 34h)",
     .internal_name = "ide_w83769f_vlb_34",
     .flags         = DEVICE_VLB,
     .local         = 0x60034,
@@ -427,7 +429,9 @@ const device_t ide_w83769f_vlb_34_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Winbond W83769F",
+    .ide_boards    = ide_boards_pri_sec
 };
 
 const device_t ide_w83769f_pci_device = {
@@ -441,11 +445,13 @@ const device_t ide_w83769f_pci_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Winbond W83769F",
+    .ide_boards    = ide_boards_pri_sec
 };
 
 const device_t ide_w83769f_pci_34_device = {
-    .name          = "Winbond W83769F PCI (Port 34h)",
+    .name          = "Winbond W83769F PCI (port 34h)",
     .internal_name = "ide_w83769f_pci_34",
     .flags         = DEVICE_PCI,
     .local         = 0x60034,
@@ -455,11 +461,13 @@ const device_t ide_w83769f_pci_34_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Winbond W83769F",
+    .ide_boards    = ide_boards_pri_sec
 };
 
 const device_t ide_w83769f_pci_single_channel_device = {
-    .name          = "Winbond W83769F PCI (Single Channel)",
+    .name          = "Winbond W83769F PCI (single channel)",
     .internal_name = "ide_w83769f_pci_single_channel",
     .flags         = DEVICE_PCI,
     .local         = 0x200b4,
@@ -469,5 +477,7 @@ const device_t ide_w83769f_pci_single_channel_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Winbond W83769F",
+    .ide_boards    = ide_boards_pri_sec
 };

@@ -43,7 +43,7 @@
       <layout class="QVBoxLayout" name="verticalLayoutFloppy">
 
        <item>
-        <widget class="QTreeView" name="treeViewFloppy">
+        <widget class="DriveTreeView" name="treeViewFloppy">
          <property name="editTriggers">
           <set>QAbstractItemView::NoEditTriggers</set>
          </property>
@@ -138,7 +138,7 @@
       <layout class="QVBoxLayout" name="verticalLayoutCDROM">
 
        <item>
-        <widget class="QTreeView" name="treeViewCDROM">
+        <widget class="DriveTreeView" name="treeViewCDROM">
          <property name="editTriggers">
           <set>QAbstractItemView::NoEditTriggers</set>
          </property>
@@ -170,7 +170,13 @@
            </widget>
           </item>
           <item row="0" column="1">
-           <widget class="QComboBox" name="comboBoxBus">
+           <widget class="ElidingComboBox" name="comboBoxBus">
+            <property name="sizeAdjustPolicy">
+             <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+            </property>
+            <property name="minimumContentsLength">
+             <number>10</number>
+            </property>
             <property name="maxVisibleItems">
              <number>30</number>
             </property>
@@ -189,28 +195,14 @@
             </property>
            </widget>
           </item>
-          <item row="0" column="3">
-           <widget class="QComboBox" name="comboBoxChannel">
-            <property name="maxVisibleItems">
-             <number>30</number>
+          <item row="0" column="3" colspan="2">
+           <widget class="ElidingComboBox" name="comboBoxChannel">
+            <property name="sizeAdjustPolicy">
+             <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
             </property>
-            <property name="sizePolicy">
-             <sizepolicy hsizetype="MinimumExpanding" vsizetype="Preferred">
-              <horstretch>0</horstretch>
-              <verstretch>0</verstretch>
-             </sizepolicy>
+            <property name="minimumContentsLength">
+             <number>10</number>
             </property>
-           </widget>
-          </item>
-          <item row="0" column="4">
-           <widget class="QLabel" name="labelSpeed">
-            <property name="text">
-             <string>Speed:</string>
-            </property>
-           </widget>
-          </item>
-          <item row="0" column="5">
-           <widget class="QComboBox" name="comboBoxSpeed">
             <property name="maxVisibleItems">
              <number>30</number>
             </property>
@@ -229,8 +221,14 @@
             </property>
            </widget>
           </item>
-          <item row="1" column="1" colspan="3">
-           <widget class="QComboBox" name="comboBoxCDROMType">
+          <item row="1" column="1" colspan="4">
+           <widget class="EditableElidingComboBox" name="comboBoxCDROMType">
+            <property name="sizeAdjustPolicy">
+             <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+            </property>
+            <property name="minimumContentsLength">
+             <number>20</number>
+            </property>
             <property name="maxVisibleItems">
              <number>30</number>
             </property>
@@ -242,7 +240,17 @@
             </property>
            </widget>
           </item>
-          <item row="1" column="4" colspan="2">
+          <item row="2" column="0" colspan="5">
+           <layout class="QFormLayout" name="opticalSpeeds"/>
+          </item>
+          <item row="3" column="0" colspan="5">
+           <widget class="QCheckBox" name="checkBoxUnlimitedCapacity">
+            <property name="text">
+             <string>Unlimited capacity</string>
+            </property>
+           </widget>
+          </item>
+          <item row="4" column="0" colspan="5">
            <widget class="QCheckBox" name="checkBoxErrorCheck">
             <property name="text">
              <string>Use EDC/ECC emulation</string>
@@ -269,9 +277,25 @@
   <tabstop>treeViewCDROM</tabstop>
   <tabstop>comboBoxBus</tabstop>
   <tabstop>comboBoxChannel</tabstop>
-  <tabstop>comboBoxSpeed</tabstop>
   <tabstop>comboBoxCDROMType</tabstop>
  </tabstops>
+ <customwidgets>
+  <customwidget>
+   <class>DriveTreeView</class>
+   <extends>QTreeView</extends>
+   <header>qt_drivetreeview.hpp</header>
+  </customwidget>
+  <customwidget>
+   <class>EditableElidingComboBox</class>
+   <extends>QComboBox</extends>
+   <header>qt_elidingcombobox.hpp</header>
+  </customwidget>
+  <customwidget>
+   <class>ElidingComboBox</class>
+   <extends>QComboBox</extends>
+   <header>qt_elidingcombobox.hpp</header>
+  </customwidget>
+ </customwidgets>
  <resources/>
  <connections/>
 </ui>

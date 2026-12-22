@@ -25,6 +25,7 @@
 #include <86box/io.h>
 #include <86box/device.h>
 #include <86box/chipset.h>
+#include <86box/eisa.h>
 #include <86box/keyboard.h>
 #include <86box/mem.h>
 #include <86box/nvr.h>
@@ -43,6 +44,7 @@
 #include <86box/port_92.h>
 #include <86box/video.h>
 #include <86box/flash.h>
+#include <86box/scsi.h>
 #include <86box/scsi_ncr53c8xx.h>
 #include <86box/hwm.h>
 #include <86box/machine.h>
@@ -186,7 +188,7 @@ machine_at_acera1g_init(const machine_t *model)
     device_add_params(machine_get_kbc_device(machine), (void *) model->kbc_params);
 
     device_add_params(&pc87310_device, (void *) (PC87310_ALI));
-    device_add(&ide_ali5213_device);
+    device_add(machine_get_ide_device(machine));
 
     return ret;
 }
@@ -236,7 +238,8 @@ machine_at_pci400ca_init(const machine_t *model)
     device_add(&intel_flash_bxt_ami_device);
 
     device_add(&i420tx_device);
-    device_add(&ncr53c810_onboard_pci_device);
+    if ((scsi_card_current[0] == SCSI_CARD_INTERNAL) && machine_get_scsi_device(machine))
+        device_add(machine_get_scsi_device(machine));
 
     if (fdc_current[0] == FDC_INTERNAL)
         device_add(&fdc_at_device);
@@ -291,6 +294,34 @@ machine_at_cougar_init(const machine_t *model)
 
     device_add(&opti499_device);
     device_add_params(&fdc37c6xx_device, (void *) (FDC37C665 | FDC37C6XX_IDE_PRI));
+
+    device_add_params(machine_get_kbc_device(machine), (void *) model->kbc_params);
+
+    return ret;
+}
+
+/* SiS 411 */
+int
+machine_at_s1437_init(const machine_t *model)
+{
+    int ret;
+
+    ret = bios_load_linear("roms/machines/s1437/tyan_vl_eisa_v20.bin",
+                           0x000f0000, 65536, 0);
+
+    if (bios_only || !ret)
+        return ret;
+
+    machine_at_common_init(model);
+
+    /* Eight slots. The board's own configuration file calls the last
+       two ISA, which is about bus mastering rather than the connector:
+       all eight are the long kind. */
+    eisa_init(8);
+
+    device_add(&sis_85c411_device);
+    /* "TYN0001", from the configuration file the board shipped with. */
+    sis_85c411_set_board_id("TYN", 0x0001, 0);
 
     device_add_params(machine_get_kbc_device(machine), (void *) model->kbc_params);
 
@@ -430,9 +461,6 @@ machine_at_valuepoint433_init(const machine_t *model) // hangs without the PS/2 
 
     device_add_params(machine_get_kbc_device(machine), (void *) model->kbc_params);
 
-    if (fdc_current[0] == FDC_INTERNAL)
-        device_add(&fdc_at_device);
-
     video_reset(gfxcard[0]);
 
     if (gfxcard[0] != VID_INTERNAL) {
@@ -451,8 +479,8 @@ machine_at_monsoon_init(const machine_t *model)
 {
     int ret;
 
-    ret = bios_load_linear_combined("roms/machines/monsoon/1009AC0_.BIO",
-                                    "roms/machines/monsoon/1009AC0_.BI1", 0x1c000, 128);
+    ret = bios_load_intel("roms/machines/monsoon/1009AC0_.BIO", NULL,
+                          131072, 1);
 
     if (bios_only || !ret)
         return ret;
@@ -465,7 +493,7 @@ machine_at_monsoon_init(const machine_t *model)
     device_add(&ide_vlb_device);
     device_add_params(&fdc37c6xx_device, (void *) (FDC37C651 | FDC37C6XX_IDE_PRI));
 
-    device_add(&intel_flash_bxt_device);
+    device_add(&intel_flash_bxt_ami_device);
     device_add(&phoenix_486_jumper_monsoon_device);
 
     if (gfxcard[0] == VID_INTERNAL)
@@ -498,6 +526,137 @@ machine_at_martin_init(const machine_t *model)
     return ret;
 }
 
+int
+machine_at_martin_scsi_init(const machine_t *model)
+{
+    int ret;
+
+    ret = bios_load_linear("roms/machines/martin/SCSI.ROM",
+                           0x000e0000, 131072, 0);
+
+    if (bios_only || !ret)
+        return ret;
+
+    machine_at_common_init(model);
+
+    device_add(&vl82c480_device);
+    device_add(&vl82c113_device);
+
+    device_add(&ide_vlb_device);
+    device_add_params(&fdc37c6xx_device, (void *) (FDC37C651 | FDC37C6XX_IDE_PRI));
+
+    device_add(&intel_flash_bxt_device);
+
+    if ((scsi_card_current[0] == SCSI_CARD_INTERNAL) && machine_get_scsi_device(machine))
+        device_add(machine_get_scsi_device(machine));
+
+    return ret;
+}
+
+/* VLSI 82C481 */
+static rom_t prolineamt_vid_rom;
+
+static const device_config_t prolineamt_config[] = {
+    // clang-format off
+    {
+        .name           = "bios",
+        .description    = "BIOS Version",
+        .type           = CONFIG_BIOS,
+        .default_string = "prolineamt_940502",
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = {
+            {
+                .name          = "Compaq BIOS - Revision 09/29/93",
+                .internal_name = "prolineamt_930929",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/prolineamt/bios93.9.29.bin", "" }
+            },
+            {
+                .name          = "Compaq BIOS - Revision 10/27/93",
+                .internal_name = "prolineamt_931027",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/prolineamt/bios93.10.27.bin", "" }
+            },
+            {
+                .name          = "Compaq BIOS - Revision 05/02/94",
+                .internal_name = "prolineamt_940502",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/prolineamt/COMPAQ_PROLINEA_MT_05-02-94.BIN", "" }
+            },
+            { .files_no = 0 }
+        },
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
+const device_t prolineamt_device = {
+    .name          = "Compaq ProLinea MT",
+    .internal_name = "prolineamt",
+    .flags         = 0,
+    .local         = 0,
+    .init          = NULL,
+    .close         = NULL,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = prolineamt_config
+};
+
+int
+machine_at_prolineamt_init(const machine_t *model)
+{
+    int         ret = 0;
+    const char *fn;
+
+    /* No ROMs available */
+    if (!device_available(model->device))
+        return ret;
+
+    device_context(model->device);
+    fn  = device_get_bios_file(machine_get_device(machine), device_get_config_bios("bios"), 0);
+    ret = bios_load_linear(fn, 0x000e0000, 131072, 0);
+    device_context_restore();
+
+    if (bios_only || !ret)
+        return ret;
+
+    machine_at_common_init(model);
+
+    /* The video BIOS is the first 32 kB of the system BIOS image. */
+    if (gfxcard[0] == VID_INTERNAL)
+        rom_init(&prolineamt_vid_rom, fn, 0x000c0000, 0x8000, 0x7fff, 0, MEM_MAPPING_EXTERNAL);
+
+    device_add(&vl82c480_device);
+
+    /*
+       Technically, it should be the VL82C114 but we do not have
+       a proper datasheet of it that tells us the registers.
+     */
+    device_add(&vl82c113_device);
+
+    device_add(&ide_isa_device);
+    device_add_params(&fdc37c6xx_device, (void *) (FDC37C661 | FDC37C6XX_IDE_PRI));
+
+    if (gfxcard[0] == VID_INTERNAL)
+        device_add(machine_get_vid_device(machine));
+
+    return ret;
+}
+
 /* VLSI 82C486 */
 int
 machine_at_sensation2_init(const machine_t *model)
@@ -515,7 +674,7 @@ machine_at_sensation2_init(const machine_t *model)
     device_add(&vl82c486_device);
     device_add(&vl82c113_device);
 
-    device_add_params(&fdc37c6xx_device, (void *) (FDC37C651 | FDC37C6XX_IDE_PRI));
+    device_add_params(&fdc37c6xx_device, (void *) (FDC37C651 | FDC37C6XX_IDE_PRI | CT721));
 
     if (gfxcard[0] == VID_INTERNAL)
         device_add(machine_get_vid_device(machine));

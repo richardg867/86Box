@@ -83,7 +83,7 @@ row_write(uint32_t addr, uint8_t val, void *priv)
     const row_t *dev = (row_t *) priv;
     uint32_t     new_addr = ((addr - dev->host_base) & dev->ram_mask) + dev->ram_base;
 
-    addwritelookup(mem_logical_addr, new_addr);
+    addwritelookup_remapped(mem_logical_addr, addr, new_addr);
     mem_write_ramb_page(new_addr, val, &pages[addr >> 12]);
 }
 
@@ -94,7 +94,7 @@ row_writew(uint32_t addr, uint16_t val, void *priv)
     const row_t *dev = (row_t *) priv;
     uint32_t     new_addr = ((addr - dev->host_base) & dev->ram_mask) + dev->ram_base;
 
-    addwritelookup(mem_logical_addr, new_addr);
+    addwritelookup_remapped(mem_logical_addr, addr, new_addr);
     mem_write_ramw_page(new_addr, val, &pages[addr >> 12]);
 }
 
@@ -105,7 +105,7 @@ row_writel(uint32_t addr, uint32_t val, void *priv)
     const row_t *dev = (row_t *) priv;
     uint32_t     new_addr = ((addr - dev->host_base) & dev->ram_mask) + dev->ram_base;
 
-    addwritelookup(mem_logical_addr, new_addr);
+    addwritelookup_remapped(mem_logical_addr, addr, new_addr);
     mem_write_raml_page(new_addr, val, &pages[addr >> 12]);
 }
 
@@ -125,19 +125,16 @@ row_allocate(uint8_t row_id, uint8_t set)
     for (uint32_t c = (rows[row_id].host_base >> 12); c < ((rows[row_id].host_base + rows[row_id].host_size) >> 12); c++) {
         offset = c - (rows[row_id].host_base >> 12);
 
+        mem_set_page_byte_masks(&pages[c], offset);
         pages[c].mem = set ? (rows[row_id].buf + rows[row_id].ram_base + ((offset << 12) & rows[row_id].ram_mask)) : page_ff;
         pages[c].write_b = set ? mem_write_ramb_page : NULL;
         pages[c].write_w = set ? mem_write_ramw_page : NULL;
         pages[c].write_l = set ? mem_write_raml_page : NULL;
-#ifdef USE_NEW_DYNAREC
         pages[c].evict_prev = EVICT_NOT_IN_LIST;
-        pages[c].byte_dirty_mask = &byte_dirty_mask[offset * 64];
-        pages[c].byte_code_present_mask = &byte_code_present_mask[offset * 64];
-#endif
     }
 
     if (rows[row_id].host_base >= 0x00100000) {
-        mem_set_mem_state_both(rows[row_id].host_base, rows[row_id].host_base + rows[row_id].host_size,
+        mem_set_mem_state_both(rows[row_id].host_base, rows[row_id].host_size,
                                set ? (MEM_READ_INTERNAL | MEM_WRITE_INTERNAL) : (MEM_READ_EXTERNAL | MEM_WRITE_EXTERNAL));
     } else {
         if (0x000a0000 > rows[row_id].host_base) {
@@ -261,15 +258,12 @@ row_init(const device_t *info)
     mem_mapping_disable(&ram_high_mapping);
 
     for (uint32_t c = 0; c < pages_sz; c++) {
+        mem_set_page_byte_masks(&pages[c], c);
         pages[c].mem = page_ff;
         pages[c].write_b = NULL;
         pages[c].write_w = NULL;
         pages[c].write_l = NULL;
-#ifdef USE_NEW_DYNAREC
-    pages[c].evict_prev = EVICT_NOT_IN_LIST;
-    pages[c].byte_dirty_mask = &byte_dirty_mask[c * 64];
-    pages[c].byte_code_present_mask = &byte_code_present_mask[c * 64];
-#endif
+        pages[c].evict_prev = EVICT_NOT_IN_LIST;
     }
 
     /* Set all memory space above the default allocated area to external. */

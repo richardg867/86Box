@@ -12,11 +12,13 @@
  *          Cacodemon345
  *          Teemu Korhonen
  *          dob205
+ *          Marcos Alves
  *
  *          Copyright 2021 Joakim L. Gilje
  *          Copyright 2021-2022 Cacodemon345
  *          Copyright 2021-2022 Teemu Korhonen
  *          Copyright 2022 dob205
+ *          Copyright 2026 Marcos Alves
  */
 #include <QDebug>
 
@@ -25,8 +27,14 @@
 
 #include "qt_specifydimensions.h"
 #include "qt_soundgain.hpp"
+#include "qt_midilcd.hpp"
+#include "qt_softkeyboard.hpp"
 #include "qt_preferences.hpp"
-#include "qt_mcadevicelist.hpp"
+#include "qt_models_common.hpp"
+#include "qt_busdevicelist.hpp"
+#include "qt_memoryviewer.hpp"
+
+#include <QPointer>
 
 #include "qt_rendererstack.hpp"
 #include "qt_renderercommon.hpp"
@@ -37,15 +45,15 @@
 
 extern "C" {
 #include <86box/86box.h>
+#include <86box/ini.h>
 #include <86box/config.h>
+#include <86box/device.h>
 #include <86box/keyboard.h>
 #include <86box/plat.h>
 #include <86box/ui.h>
-#ifdef DISCORD
-#    include <86box/discord.h>
-#endif
-#include <86box/device.h>
+#include <86box/runctl.h>
 #include <86box/video.h>
+#include <86box/vid_video_input.h>
 #include <86box/mouse.h>
 #include <86box/machine.h>
 #include <86box/vid_ega.h>
@@ -53,8 +61,12 @@ extern "C" {
 #include <86box/timer.h>
 #include <86box/apm.h>
 #include <86box/nvr.h>
-#include <86box/acpi.h>
 #include <86box/renderdefs.h>
+#include <86box/midi.h>
+#include <86box/midi_lcd.h>
+#ifdef USE_RTMIDI
+#    include <86box/midi_rtmidi.h>
+#endif
 
 #ifdef USE_VNC
 #    include <86box/vnc.h>
@@ -68,9 +80,11 @@ extern int qt_nvr_save(void);
 
 /* to avoid including the entire cpu.h */
 extern void nmi_raise(void);
+extern int  cpu_turbo_button_available(void);
+extern int  cpu_turbo_button_get(void);
+extern void cpu_turbo_button_set(int turbo);
 
 extern bool cpu_thread_running;
-extern bool fast_forward;
 };
 
 #include <QGuiApplication>
@@ -87,6 +101,13 @@ extern bool fast_forward;
 #include <QUrl>
 #include <QMenuBar>
 #include <QCheckBox>
+#ifdef RDV2X_DEBUG_MENU
+#    include <QDialogButtonBox>
+#    include <QDoubleSpinBox>
+#    include <QFormLayout>
+#    include <QSpinBox>
+#    include <86box/vid_rdv2x_debug.h>
+#endif
 #include <QActionGroup>
 #include <QOpenGLContext>
 #include <QScreen>
@@ -102,11 +123,13 @@ extern bool fast_forward;
 void qt_set_sequence_auto_mnemonic(bool b);
 
 #include <array>
+#include <utility>
 #include <memory>
 #include <unordered_map>
 
 #include "qt_settings.hpp"
 #include "qt_about.hpp"
+#include "qt_pccard_menu.hpp"
 #include "qt_machinestatus.hpp"
 #include "qt_mediamenu.hpp"
 #include "qt_util.hpp"
@@ -172,10 +195,12 @@ keyb_filter(BMessage *message, BHandler **target, BMessageFilter *filter)
 static BMessageFilter *filter;
 #endif
 
-extern int cpu_force_interpreter;
+#include <86box/cpu_events.h>
 
 extern void     qt_mouse_capture(int);
-extern "C" void qt_blit(int x, int y, int w, int h, int monitor_index);
+extern "C" int  startblit_timeout(int timeout_ms);
+extern void     qt_update_tablet_cursor();
+extern "C" void qt_blit(int x, int y, int w, int h, monitor_t *monitor);
 
 extern MainWindow *main_window;
 
@@ -202,7 +227,9 @@ processEventsOnlyWhenPausedOrModal()
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
+    , renderers(1)
     , ui(new Ui::MainWindow)
+    , appliedVideoInputFfmpegPath(video_input_ffmpeg)
 {
     mm             = std::make_shared<MediaMenu>(this);
     MediaMenu::ptr = mm;
@@ -216,10 +243,165 @@ MainWindow::MainWindow(QWidget *parent)
     extern MainWindow *main_window;
     main_window = this;
     ui->setupUi(this);
+    ui->stackedWidget->monitor()->ui_data = ui->stackedWidget;
+    connect(qApp, &QGuiApplication::screenAdded, this, [this] {
+        if (video_fullscreen)
+            updateSecondaryFullscreen();
+    });
+    connect(qApp, &QGuiApplication::screenRemoved, this, [this] {
+        if (video_fullscreen)
+            QTimer::singleShot(0, this, &MainWindow::updateSecondaryFullscreen);
+    });
+    mainMonitorActions = new QActionGroup(this);
+    connect(mainMonitorActions, &QActionGroup::triggered, this, [this](QAction *action) {
+        setMainWindowMonitor(action->data().toInt());
+    });
+    updateMainMonitorMenu();
+    updateSecondaryMonitorsMenu();
+    /* Devices name their monitors after the windows exist, so label on opening. */
+    connect(ui->menuMain_monitor, &QMenu::aboutToShow, this, &MainWindow::updateMainMonitorMenu);
+    connect(ui->menuSecondary_monitors, &QMenu::aboutToShow, this, &MainWindow::updateSecondaryMonitorsMenu);
+    connect(ui->menuSecondary_monitors, &QMenu::triggered, this, [this](QAction *action) {
+        const int slot = action->data().toInt();
+        if (slot > 0 && slot < static_cast<int>(renderers.size()) && renderers[slot])
+            setSecondaryWindowHidden(renderers[slot].get(), !action->isChecked());
+    });
+#ifdef RDV2X_DEBUG_MENU
+    auto *veriteDebugMenu = ui->menuTools->addMenu(tr("Vérité Debug"));
+    auto *veriteConfigure = veriteDebugMenu->addAction(tr("Dynarec Settings…"));
+    connect(veriteConfigure, &QAction::triggered, this, [this] {
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Vérité Dynarec Settings"));
+        QFormLayout form(&dialog);
+        const unsigned options = rdv86_debug_get_options();
+        QCheckBox interpret(&dialog), chaining(&dialog), loops(&dialog), fold(&dialog);
+        interpret.setChecked(options & RDV86_DEBUG_INTERPRET);
+        chaining.setChecked(options & RDV86_DEBUG_CHAIN);
+        loops.setChecked(options & RDV86_DEBUG_LOOPS);
+        fold.setChecked(options & RDV86_DEBUG_FOLD);
+        QSpinBox blockLimit(&dialog);
+        blockLimit.setRange(2, RDV86_DEBUG_MAX_BLOCK);
+        blockLimit.setValue(static_cast<int>(options >> RDV86_DEBUG_SHIFT));
+        form.addRow(tr("Force interpreter"), &interpret);
+        form.addRow(tr("Direct block chaining"), &chaining);
+        form.addRow(tr("Compile self-loops"), &loops);
+        form.addRow(tr("Optimize intermediate code"), &fold);
+        form.addRow(tr("Maximum instructions per block"), &blockLimit);
+        QDialogButtonBox actions(QDialogButtonBox::Ok | QDialogButtonBox::Cancel |
+                                 QDialogButtonBox::RestoreDefaults, &dialog);
+        connect(&actions, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(&actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(actions.button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked,
+                &dialog, [&] {
+                    interpret.setChecked(false);
+                    chaining.setChecked(true);
+                    loops.setChecked(true);
+                    fold.setChecked(true);
+                    blockLimit.setValue(RDV86_DEBUG_MAX_BLOCK);
+                });
+        form.addRow(&actions);
+        if (dialog.exec() == QDialog::Accepted) {
+            unsigned updated = rdv86_debug_get_options() & RDV86_DEBUG_MULTIPASS_Z;
+            updated |= static_cast<unsigned>(blockLimit.value()) << RDV86_DEBUG_SHIFT;
+            if (interpret.isChecked()) updated |= RDV86_DEBUG_INTERPRET;
+            if (chaining.isChecked()) updated |= RDV86_DEBUG_CHAIN;
+            if (loops.isChecked()) updated |= RDV86_DEBUG_LOOPS;
+            if (fold.isChecked()) updated |= RDV86_DEBUG_FOLD;
+            rdv86_debug_set_options(updated);
+        }
+    });
+    auto *veriteDepth = veriteDebugMenu->addAction(tr("Allow one depth step in multipass blending"));
+    veriteDepth->setCheckable(true);
+    connect(veriteDebugMenu, &QMenu::aboutToShow, this, [veriteDepth] {
+        veriteDepth->setChecked((rdv86_debug_get_options() & RDV86_DEBUG_MULTIPASS_Z) != 0);
+    });
+    connect(veriteDepth, &QAction::triggered, this, [](bool enabled) {
+        unsigned options = rdv86_debug_get_options() & ~RDV86_DEBUG_MULTIPASS_Z;
+        if (enabled)
+            options |= RDV86_DEBUG_MULTIPASS_Z;
+        rdv86_debug_set_options(options);
+    });
+    auto *veriteClocks = veriteDebugMenu->addAction(tr("Clock Overrides…"));
+    connect(veriteClocks, &QAction::triggered, this, [this] {
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Vérité Clock Overrides"));
+        QFormLayout form(&dialog);
+        const rdv86_debug_clocks clocks = rdv86_debug_get_clocks();
+        QDoubleSpinBox system(&dialog), memory(&dialog), pixel(&dialog);
+        const auto configureClock = [](QDoubleSpinBox &input, unsigned khz) {
+            input.setDecimals(1);
+            input.setRange(0.0, RDV86_CLOCK_MAX_KHZ / 1000.0);
+            input.setSingleStep(RDV86_CLOCK_MIN_KHZ / 1000.0);
+            input.setSuffix(tr(" MHz"));
+            input.setSpecialValueText(tr("Guest PLL"));
+            input.setValue(khz / 1000.0);
+        };
+        configureClock(system, clocks.system_khz);
+        configureClock(memory, clocks.memory_khz);
+        configureClock(pixel, clocks.pixel_khz);
+        form.addRow(tr("RISC clock (SClk)"), &system);
+        form.addRow(tr("Memory clock (MClk)"), &memory);
+        form.addRow(tr("Native pixel clock (PClk)"), &pixel);
+        QDialogButtonBox actions(QDialogButtonBox::Ok | QDialogButtonBox::Cancel |
+                                 QDialogButtonBox::RestoreDefaults, &dialog);
+        connect(&actions, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(&actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(actions.button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked,
+                &dialog, [&] {
+                    system.setValue(0.0);
+                    memory.setValue(0.0);
+                    pixel.setValue(0.0);
+                });
+        form.addRow(&actions);
+        if (dialog.exec() == QDialog::Accepted) {
+            rdv86_debug_set_clocks({static_cast<unsigned>(qRound(system.value() * 1000.0)),
+                                    static_cast<unsigned>(qRound(memory.value() * 1000.0)),
+                                    static_cast<unsigned>(qRound(pixel.value() * 1000.0))});
+        }
+    });
+    auto *veriteProfile = veriteDebugMenu->addAction(tr("Log Dynarec Statistics"));
+    connect(veriteProfile, &QAction::triggered, this, &rdv86_debug_request_profile);
+#endif
+    updateMenuKeyboardState();
     status->setSoundMenu(ui->menuSound);
+    midiOutGroup = new QActionGroup(this);
+    midiOutGroup->setExclusive(true);
+    connect(ui->menuMIDI, &QMenu::aboutToShow, this, &MainWindow::refreshMidiOutMenu);
+    connect(ui->menuSound, &QMenu::aboutToShow, this, [this] {
+        midi_lcd_t lcd;
+
+        ui->menuMIDI_command->setEnabled(midi_out_device_is_open());
+        midi_lcd_get(&lcd);
+        ui->actionMIDI_LCD->setEnabled((lcd.type != MIDI_LCD_NONE) || ui->actionMIDI_LCD->isChecked());
+    });
+    connect(ui->actionMIDI_LCD, &QAction::triggered, this, &MainWindow::showMidiLcd);
+    if (config_get_int("MIDI LCD", "visible", 0))
+        QTimer::singleShot(0, this, [this] { showMidiLcd(true); });
+    connect(ui->actionSoftware_keyboard, &QAction::triggered, this, &MainWindow::showSoftKeyboard);
+    if (config_get_int("Software Keyboard", "visible", 0))
+        QTimer::singleShot(0, this, [this] { showSoftKeyboard(true); });
+    const std::pair<QAction *, int> midiCommands[] = {
+        { ui->actionMIDI_reset_GM,      MIDI_CMD_GM_ON         },
+        { ui->actionMIDI_reset_GS,      MIDI_CMD_GS_RESET      },
+        { ui->actionMIDI_reset_XG,      MIDI_CMD_XG_ON         },
+        { ui->actionMIDI_reset_MT32,    MIDI_CMD_MT32_RESET    },
+        { ui->actionMIDI_all_notes_off, MIDI_CMD_ALL_NOTES_OFF }
+    };
+    for (const auto &[action, cmd] : midiCommands) {
+        connect(action, &QAction::triggered, this, [cmd = cmd] {
+            runctl_sync_pause();
+            midi_out_send_command(cmd);
+            runctl_sync_resume();
+        });
+    }
+    connect(ui->actionMIDI_restart_device, &QAction::triggered, this, [this] {
+        switchMidiOut(midi_output_device_current);
+    });
     dynarecMenu = new QMenu(this);
     dynarecMenu->addAction(ui->actionForce_interpretation);
     status->setDynarecMenu(dynarecMenu);
+    pcCardMenu = new PcCardMenu(this);
+    status->setPcCardMenu(pcCardMenu);
     ui->actionMute_Unmute->setText(sound_muted ? tr("&Unmute") : tr("&Mute"));
     ui->stackedWidget->setMouseTracking(true);
     statusBar()->setVisible(!hide_status_bar);
@@ -228,18 +410,15 @@ MainWindow::MainWindow(QWidget *parent)
     QTimer *frameRateTimer = new QTimer(this);
     frameRateTimer->setInterval(1000);
     frameRateTimer->setSingleShot(false);
-    connect(frameRateTimer, &QTimer::timeout, [hertz_label] {
-        if (monitors[0].mon_dpms) {
-            hertz_label->setText(tr("Monitor in sleep mode"));
-            hertz_label->setToolTip(tr("Monitor in sleep mode"));
-        } else {
-            auto hz = monitors[0].mon_actualrenderedframes.load();
-#ifdef SCREENSHOT_MODE
-            hz = ((hz + 2) / 5) * 5;
-#endif
-            hertz_label->setText(tr("%1 Hz").arg(QString::number(hz) + (monitors[0].mon_interlace ? "i" : "")));
-            hertz_label->setToolTip(tr("Refresh rate"));
-        }
+    connect(frameRateTimer, &QTimer::timeout, this, [this, hertz_label] {
+        const auto *monitor = ui->stackedWidget->monitor();
+        if (!monitor)
+            return;
+
+        const QString status = RendererStack::monitorStatus(monitor);
+        hertz_label->setText(status);
+        hertz_label->setToolTip(monitor->mon_dpms ? status : tr("Refresh rate"));
+        hertz_label->setVisible(!status.isEmpty());
     });
     statusBar()->addPermanentWidget(hertz_label);
     frameRateTimer->start(1000);
@@ -304,10 +483,6 @@ MainWindow::MainWindow(QWidget *parent)
     statusBar()->setStyleSheet("QStatusBar::item {border: None; } QStatusBar QLabel { margin-right: 2px; margin-bottom: 1px; }");
     this->centralWidget()->setStyleSheet("background-color: black;");
     ui->toolBar->setVisible(!hide_tool_bar);
-#ifdef _WIN32
-    ui->toolBar->setBackgroundRole(QPalette::Light);
-#endif
-    renderers[0].reset(nullptr);
 
     auto toolbar_label_widget = new QWidget();
     auto toolbar_label_layout = new QHBoxLayout(toolbar_label_widget);
@@ -347,15 +522,17 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(this, &MainWindow::hardResetCompleted, this, [this]() {
         refreshDisplayRatioActions();
-        ui->actionMCA_devices->setVisible(machine_has_bus(machine, MACHINE_BUS_MCA));
+        ui->actionBus_devices->setVisible(machine_has_bus(machine, MACHINE_BUS_PCI | MACHINE_BUS_MCA | MACHINE_BUS_EISA));
+        ui->actionHard_reset_into_setup->setVisible(machine_pc98_has_setup_menu(machine));
+        ui->actionTurbo->setVisible(cpu_turbo_button_available());
+        ui->actionTurbo->setChecked(cpu_turbo_button_get());
+        if (softKeyboard)
+            softKeyboard->syncMachine();
         ui_update_force_interpreter();
-        updateMouseStrings();
-        num_label->setVisible(machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD));
+        num_label->setVisible(hasLockLeds());
         scroll_label->setVisible(machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD));
-        caps_label->setVisible(machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD));
-        int ext_ax_kbd = machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD) && (keyboard_type == KEYBOARD_TYPE_AX);
-        int int_ax_kbd = machine_has_flags(machine, MACHINE_KEYBOARD_JIS) && !machine_has_bus(machine, MACHINE_BUS_PS2_PORTS);
-        kana_label->setVisible(ext_ax_kbd || int_ax_kbd);
+        caps_label->setVisible(hasLockLeds());
+        kana_label->setVisible(hasKanaLock());
 
         ui->actionMouse->setEnabled(true);
         ui->actionTablet->setEnabled(true);
@@ -374,25 +551,18 @@ MainWindow::MainWindow(QWidget *parent)
                     mouse_input_mode = 0;
             }
         }
+        updateMouseStrings();
 
         ui->menuInput_device->menuAction()->setVisible(tablet_type);
 
-        if (mouse_input_mode >= 1 && QApplication::overrideCursor())
-            while (QApplication::overrideCursor())
-                QApplication::restoreOverrideCursor();
-#ifdef USE_WACOM
+        qt_update_tablet_cursor();
         ui->menuTablet_tool->menuAction()->setVisible(tablet_type && (strstr(tablet_get_internal_name(tablet_type), "wacom") != NULL));
-#else
-        ui->menuTablet_tool->menuAction()->setVisible(false);
-#endif
 
         bool enable_comp_option = false;
-        for (int i = 0; i < MONITORS_NUM; i++) {
-            if (monitors[i].mon_composite) {
-                enable_comp_option = true;
-                break;
-            }
-        }
+        video_monitor_for_each([](monitor_t *monitor, void *priv) {
+            if (monitor->mon_composite)
+                *static_cast<bool *>(priv) = true;
+        }, &enable_comp_option);
 
         ui->actionCGA_composite_settings->setEnabled(enable_comp_option);
 
@@ -435,15 +605,24 @@ MainWindow::MainWindow(QWidget *parent)
 
         qt_mouse_capture(mouse_capture);
         if (mouse_capture) {
+            /* Capture into the window that asked for it: a secondary monitor
+               window that accepts input must hold the pointer itself, or the
+               pointer is locked to (Wayland) or kept warping into (X11) the
+               main window while the user works in the other one. */
+            auto *target    = inputRendererForCapture();
+            captureRenderer = target;
             if (hook_enabled)
                 this->grabKeyboard();
             if (ui->stackedWidget->mouse_capture_func) {
+                QWindow *win = nullptr;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-                auto *win = ui->stackedWidget->captureWindow();
-                ui->stackedWidget->mouse_capture_func(win ? win : this->windowHandle());
-#else
-                ui->stackedWidget->mouse_capture_func(this->windowHandle());
+                win = target->captureWindow();
 #endif
+                if (!win) {
+                    target->window()->createWinId();
+                    win = target->window()->windowHandle();
+                }
+                ui->stackedWidget->mouse_capture_func(win);
             }
         } else {
             this->releaseKeyboard();
@@ -451,36 +630,34 @@ MainWindow::MainWindow(QWidget *parent)
                 ui->stackedWidget->mouse_uncapture_func();
             }
             ui->stackedWidget->unsetCursor();
+            if (captureRenderer)
+                captureRenderer->unsetCursor();
+            captureRenderer = nullptr;
         }
-#ifndef Q_OS_MACOS
-        if (kbd_req_capture) {
-            qt_set_sequence_auto_mnemonic(!mouse_capture);
-            /* Hack to get the menubar to update the internal Alt+shortcut table */
-            if (!video_fullscreen) {
-                ui->menubar->hide();
-                ui->menubar->show();
-            }
-        }
-#endif
+        updateMenuKeyboardState();
     });
 
     connect(qApp, &QGuiApplication::applicationStateChanged, [this](Qt::ApplicationState state) {
         if (state == Qt::ApplicationState::ApplicationActive) {
-            if (auto_paused) {
-                plat_pause(0);
-                auto_paused = 0;
-            }
+            runctl_resume(RUN_PAUSE_FOCUS);
         } else {
             if (mouse_capture)
                 emit setMouseCapture(false);
 
             keyboard_all_up();
 
-            if (do_auto_pause && !dopause) {
-                auto_paused = 1;
-                plat_pause(1);
-            }
+            if (do_auto_pause)
+                runctl_pause(RUN_PAUSE_FOCUS);
         }
+    });
+
+    /* Keys go to the guest only while the main window or a renderer is
+       active (keyReleaseEvent), so one held down as another of our windows
+       takes over, such as the memory viewer stopping at a breakpoint, would
+       never be released. Leaving the application is handled above. */
+    connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow *window) {
+        if (window && !isMainWindowOrRendererActive())
+            keyboard_all_up();
     });
 
     connect(this, &MainWindow::resizeContents, this, [this](int w, int h) {
@@ -498,28 +675,53 @@ MainWindow::MainWindow(QWidget *parent)
             ui->toolBar->show();
         }
         if (!QApplication::platformName().contains("eglfs") && vid_resize != 1) {
-            w = static_cast<int>(w / (!dpi_scale ? util::screenOfWidget(this)->devicePixelRatio() : 1.));
+            /* Without HiDPI scaling the size is in device pixels. The window may come out
+               a pixel larger than that, and the renderer then draws the picture without
+               stretching it to fill the extra pixel. */
+            if (!dpi_scale) {
+                const qreal dpr = util::screenOfWidget(this)->devicePixelRatio();
+                w = util::logicalSizeForPixels(w, dpr);
+                h = util::logicalSizeForPixels(h, dpr);
+            }
 
-            const int modifiedHeight = static_cast<int>(h / (!dpi_scale ? util::screenOfWidget(this)->devicePixelRatio() : 1.))
+            const int modifiedHeight = h
                 + menuBar()->height()
                 + (statusBar()->height() * !hide_status_bar)
                 + (ui->toolBar->height() * !hide_tool_bar);
 
-            ui->stackedWidget->resize(w, static_cast<int>(h / (!dpi_scale ? util::screenOfWidget(this)->devicePixelRatio() : 1.)));
+            ui->stackedWidget->resize(w, h);
             setFixedSize(w, modifiedHeight);
         }
     });
 
-    connect(this, &MainWindow::resizeContentsMonitor, this, [this](int w, int h, int monitor_index) {
+    connect(this, &MainWindow::resizeContentsMonitor, this, [this](int w, int h, int id) {
+        const auto *mainMonitor = ui->stackedWidget->monitor();
+        if (!mainMonitor)
+            return;
+        const int mainId = video_monitor_id(mainMonitor);
+        if (id == mainId) {
+            emit resizeContents(w, h);
+            return;
+        }
+
+        // When a secondary output is in the main window, its window shows monitor 1.
+        const int window = id == 0 ? mainId : id;
+        if (window < 0 || window >= static_cast<int>(renderers.size()) || !renderers[window])
+            return;
+        auto *renderer = renderers[window].get();
+        const auto *monitor = renderer->monitor();
+        if (!monitor || video_monitor_id(monitor) != id)
+            return;
+
+        if (renderer->isHostFullscreen())
+            return;
         if (!QApplication::platformName().contains("eglfs") && vid_resize != 1) {
-#ifdef QT_RESIZE_DEBUG
-            qDebug() << "Resize";
-#endif
-            w = static_cast<int>(w / (!dpi_scale ? util::screenOfWidget(renderers[monitor_index].get())->devicePixelRatio() : 1.));
-
-            int modifiedHeight = static_cast<int>(h / (!dpi_scale ? util::screenOfWidget(renderers[monitor_index].get())->devicePixelRatio() : 1.));
-
-            renderers[monitor_index]->setFixedSize(w, modifiedHeight);
+            if (!dpi_scale) {
+                const qreal dpr = util::screenOfWidget(renderer)->devicePixelRatio();
+                w = util::logicalSizeForPixels(w, dpr);
+                h = util::logicalSizeForPixels(h, dpr);
+            }
+            renderer->setFixedSize(w, h);
         }
     });
 
@@ -530,9 +732,6 @@ MainWindow::MainWindow(QWidget *parent)
         }
     });
 
-    connect(this, &MainWindow::updateStatusBarPanes, this, [this] {
-        refreshMediaMenu();
-    });
     connect(this, &MainWindow::updateStatusBarPanes, this, &MainWindow::refreshMediaMenu);
     connect(this, &MainWindow::updateStatusBarTip, status.get(), &MachineStatus::updateTip);
     connect(this, &MainWindow::statusBarMessage, status.get(), &MachineStatus::message, Qt::QueuedConnection);
@@ -547,17 +746,15 @@ MainWindow::MainWindow(QWidget *parent)
     ui->actionHide_tool_bar->setChecked(hide_tool_bar);
     ui->actionShow_non_primary_monitors->setChecked(show_second_monitors);
     ui->actionUpdate_status_bar_icons->setChecked(update_icons);
-    ui->actionEnable_Discord_integration->setChecked(enable_discord);
+    ui->actionShow_USB_activity->setChecked(usb_activity);
     ui->actionApply_fullscreen_stretch_mode_when_maximized->setChecked(video_fullscreen_scale_maximized);
 
 #ifdef Q_OS_MACOS
     ui->actionApply_fullscreen_stretch_mode_when_maximized->setVisible(false);
-#endif
-
-#ifndef DISCORD
-    ui->actionEnable_Discord_integration->setVisible(false);
 #else
-    ui->actionEnable_Discord_integration->setEnabled(discord_loaded);
+    /* Hard power off is the same as exiting. Only macOS needs it, since Qt
+       moves Exit out of the Action menu into the application menu there. */
+    ui->actionPower_off->setVisible(false);
 #endif
 
     if ((QApplication::platformName().contains("eglfs") || QApplication::platformName() == "haiku")) {
@@ -636,19 +833,22 @@ MainWindow::MainWindow(QWidget *parent)
                 }
 #endif
         }
+        if (vid_api == RENDERER_VNC)
+            setMainWindowMonitor(0);
+        updateMainMonitorMenu();
+        updateSecondaryMonitorsMenu();
         ui->stackedWidget->switchRenderer(newVidApi);
         ui->menuOpenGL_input_scale->setEnabled(newVidApi == RendererStack::Renderer::OpenGL3);
         ui->menuOpenGL_input_stretch_mode->setEnabled(newVidApi == RendererStack::Renderer::OpenGL3);
-        if (!show_second_monitors)
-            return;
-        for (int i = 1; i < MONITORS_NUM; i++) {
-            if (renderers[i])
+        for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
+            if (renderers[i] && renderers[i]->wantsWindowShown())
                 renderers[i]->switchRenderer(newVidApi);
         }
     });
 
     connect(ui->stackedWidget, &RendererStack::rendererChanged, [this]() {
         ui->actionRenderer_options->setEnabled(ui->stackedWidget->hasOptions());
+        repaintPausedMonitor(ui->stackedWidget);
     });
 
     /* Trigger initial renderer switch */
@@ -780,6 +980,15 @@ MainWindow::MainWindow(QWidget *parent)
         case FULLSCR_SCALE_INT43:
             ui->actionFullScreen_int43->setChecked(true);
             break;
+        case FULLSCR_SCALE_CENTER:
+            ui->actionFullScreen_center->setChecked(true);
+            break;
+        case FULLSCR_SCALE_CENTER43:
+            ui->actionFullScreen_center43->setChecked(true);
+            break;
+        case FULLSCR_SCALE_INT43_VERT:
+            ui->actionFullScreen_int43_vert->setChecked(true);
+            break;
     }
 
     actGroup = new QActionGroup(this);
@@ -789,14 +998,13 @@ MainWindow::MainWindow(QWidget *parent)
     actGroup->setExclusive(true);
 
     connect(actGroup, &QActionGroup::triggered, this, [this](QAction *action) {
-        while (QApplication::overrideCursor())
-            QApplication::restoreOverrideCursor();
         if (action == ui->actionMouse)
             mouse_input_mode = 0;
         if (action == ui->actionTablet)
             mouse_input_mode = 1;
         if (action == ui->actionTablet_Crosshair)
             mouse_input_mode = 2;
+        qt_update_tablet_cursor();
     });
 
     auto orig_mouse_input_mode_initial = mouse_input_mode_initial;
@@ -816,6 +1024,9 @@ MainWindow::MainWindow(QWidget *parent)
     actGroup->addAction(ui->actionFullScreen_keepRatio);
     actGroup->addAction(ui->actionFullScreen_int);
     actGroup->addAction(ui->actionFullScreen_int43);
+    actGroup->addAction(ui->actionFullScreen_center);
+    actGroup->addAction(ui->actionFullScreen_center43);
+    actGroup->addAction(ui->actionFullScreen_int43_vert);
     switch (video_gl_input_scale_mode) {
         default:
             break;
@@ -906,13 +1117,8 @@ MainWindow::MainWindow(QWidget *parent)
 #endif
 
     setContextMenuPolicy(Qt::PreventContextMenu);
-    /* Remove default Shift+F10 handler, which unfocuses keyboard input even with no context menu. */
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    connect(new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F10), this), &QShortcut::activated, this, []() { });
-#else
-    connect(new QShortcut(QKeySequence(Qt::SHIFT + Qt::Key_F10), this), &QShortcut::activated, this, []() { });
-#endif
 
+    qRegisterMetaType<monitor_t *>("monitor_t *");
     connect(this, &MainWindow::initRendererMonitor, this, &MainWindow::initRendererMonitorSlot);
     connect(this, &MainWindow::initRendererMonitorForNonQtThread, this, &MainWindow::initRendererMonitorSlot, Qt::BlockingQueuedConnection);
     connect(this, &MainWindow::destroyRendererMonitor, this, &MainWindow::destroyRendererMonitorSlot);
@@ -1020,6 +1226,8 @@ MainWindow::closeEvent(QCloseEvent *event)
             event->ignore();
             return;
         }
+        if (!confirm_exit)
+            config_save_global_setting("Emulator", "confirm_exit");
     }
     if (window_remember && !video_fullscreen) {
         window_w = ui->stackedWidget->width();
@@ -1028,14 +1236,15 @@ MainWindow::closeEvent(QCloseEvent *event)
             window_x = this->geometry().x();
             window_y = this->geometry().y();
         }
-        for (int i = 1; i < MONITORS_NUM; i++) {
+        for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
             if (renderers[i]) {
-                monitor_settings[i].mon_window_w = renderers[i]->geometry().width();
-                monitor_settings[i].mon_window_h = renderers[i]->geometry().height();
+                auto &settings = *renderers[i]->windowSettings();
+                settings.mon_window_w = renderers[i]->windowedGeometry().width();
+                settings.mon_window_h = renderers[i]->windowedGeometry().height();
                 if (QApplication::platformName().contains("wayland"))
                     continue;
-                monitor_settings[i].mon_window_x = renderers[i]->geometry().x();
-                monitor_settings[i].mon_window_y = renderers[i]->geometry().y();
+                settings.mon_window_x = renderers[i]->windowedGeometry().x();
+                settings.mon_window_y = renderers[i]->windowedGeometry().y();
             }
         }
     }
@@ -1043,16 +1252,37 @@ MainWindow::closeEvent(QCloseEvent *event)
     if (ui->stackedWidget->mouse_exit_func)
         ui->stackedWidget->mouse_exit_func();
 
+    if (mouse_capture)
+        emit setMouseCapture(false);
+
+    /* Tear down every hardware renderer while the event loop still runs;
+       the windows themselves are destroyed by pc_close() after it ends.
+       Visible secondary windows need this as much as hidden ones. */
     ui->stackedWidget->switchRenderer(RendererStack::Renderer::Software);
-    for (int i = 1; i < MONITORS_NUM; i++) {
-        if (renderers[i] && renderers[i]->isHidden()) {
+    for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
+        if (!renderers[i])
+            continue;
+        if (renderers[i]->isHidden())
             renderers[i]->show();
-            renderers[i]->switchRenderer(RendererStack::Renderer::Software);
-        }
+        renderers[i]->switchRenderer(RendererStack::Renderer::Software);
+    }
+
+    /* Keep "visible" as it is now: the window closing with the main window
+       must not count as the user closing it. */
+    if (midiLcd) {
+        disconnect(midiLcd, nullptr, this, nullptr);
+        midiLcd->saveSettings();
+        config_save();
+    }
+    if (softKeyboard) {
+        disconnect(softKeyboard, nullptr, this, nullptr);
+        softKeyboard->saveSettings();
+        softKeyboard->releaseAllKeys();
+        config_save();
     }
 
     qt_nvr_save();
-    cpu_thread_run = 0;
+    runctl_request_stop();
     event->accept();
 }
 
@@ -1163,11 +1393,13 @@ MainWindow::updateMouseStrings()
     if (release_buttons & MOUSE_RELEASE_MIDDLE)
         mouseStringCaptured = tr("Press %1 or middle button to release mouse").arg(seq);
     else if (release_buttons & MOUSE_RELEASE_THUMB)
-        mouseStringCaptured = tr("Press %1 or thumb button to release mouse").arg(seq);
+        mouseStringCaptured = tr("Press %1 or side button to release mouse").arg(seq);
     else
         mouseStringCaptured = tr("Press %1 to release mouse").arg(seq);
 
     mouseStringUncaptured = tr("Click to capture mouse");
+    inputStringCaptured   = tr("Press %1 to release input").arg(seq);
+    inputStringUncaptured = tr("Click to capture input");
 }
 
 void
@@ -1201,21 +1433,154 @@ MainWindow::resizeEvent(QResizeEvent *event)
 }
 
 void
-MainWindow::initRendererMonitorSlot(int monitor_index)
+MainWindow::updateMainMonitorMenu()
 {
-    auto &secondaryRenderer = this->renderers[monitor_index];
-    secondaryRenderer       = std::make_unique<RendererStack>(nullptr, monitor_index);
+    auto *menu = ui->menuMain_monitor;
+    menu->clear();
+    auto *monitor = ui->stackedWidget->monitor();
+    if (!monitor) {
+        menu->setEnabled(false);
+        return;
+    }
+
+    const int selected = video_monitor_id(monitor);
+    for (int id = 0; id < static_cast<int>(renderers.size()); id++) {
+        if (id != 0 && !renderers[id])
+            continue;
+        const auto *named  = video_monitor_by_id(id);
+        auto       *action = menu->addAction(named ? RendererStack::monitorName(named) : tr("Monitor #%1").arg(id + 1));
+        action->setData(id);
+        action->setCheckable(true);
+        mainMonitorActions->addAction(action);
+        action->setChecked(id == selected);
+    }
+    menu->setEnabled(menu->actions().size() > 1 && !vnc_enabled);
+}
+
+void
+MainWindow::updateSecondaryInput(RendererStack *renderer)
+{
+    const bool acceptsInput = renderer->acceptsGuestInput();
+    if (acceptsInput) {
+        renderer->addActions(actions());
+    } else {
+        for (auto *action : actions())
+            renderer->removeAction(action);
+    }
+    renderer->setWindowFlag(Qt::WindowDoesNotAcceptFocus, !acceptsInput);
+    renderer->setFocusPolicy(acceptsInput ? Qt::StrongFocus : Qt::NoFocus);
+}
+
+void
+MainWindow::repaintPausedMonitor(RendererStack *renderer)
+{
+    if (dopause && !is_quit && renderer->monitor() && startblit_timeout(1)) {
+        video_reblit_monitor(renderer->monitor());
+        endblit();
+    }
+}
+
+void
+MainWindow::setMainWindowMonitor(int id, int closingId)
+{
+    auto *mainRenderer = ui->stackedWidget;
+    auto *previous = mainRenderer->monitor();
+    if (!previous || id < 0 || id >= static_cast<int>(renderers.size()) ||
+        (id != 0 && !renderers[id]))
+        return;
+
+    const int previousId = video_monitor_id(previous);
+    if (id == previousId)
+        return;
+
+    auto *previousWindow = previousId == 0 ? nullptr : renderers[previousId].get();
+    auto *selectedWindow = id == 0 ? nullptr : renderers[id].get();
+    auto *selected = selectedWindow ? selectedWindow->monitor() : video_primary_monitor;
+    if (!selected)
+        return;
+    const auto rendererType = vid_api == RENDERER_VNC ? RendererStack::Renderer::Software
+                                                     : static_cast<RendererStack::Renderer>(vid_api);
+
+    if (mouse_capture)
+        plat_mouse_capture(0);
+
+    {
+        const std::lock_guard lock(monitorRoutingMutex);
+        const auto bind = [](RendererStack *window, monitor_t *monitor) {
+            window->bindMonitor(monitor);
+            if (monitor)
+                monitor->ui_data = window;
+        };
+
+        if (previousWindow) {
+            previous->ui_data = nullptr;
+            bind(previousWindow, previousId == closingId ? nullptr : previous);
+        }
+        if (selectedWindow)
+            bind(selectedWindow, video_primary_monitor);
+        bind(mainRenderer, selected);
+    }
+
+    /* Shutting down (pc_close() destroying the monitor shown here, after the
+       event loop has ended): the windows are only rebound so that none refers
+       to a freed monitor. Do not bring renderers back up or show windows. */
+    if (is_quit) {
+        for (auto *action : mainMonitorActions->actions())
+            action->setChecked(action->data().toInt() == id);
+        return;
+    }
+
+    for (auto *window : { previousWindow, selectedWindow }) {
+        if (!window || !window->monitor())
+            continue;
+        updateSecondaryInput(window);
+        if (!video_fullscreen)
+            plat_resize_request(window->monitor()->mon_scrnsz_x, window->monitor()->mon_scrnsz_y, window->monitor());
+        if (window->wantsWindowShown())
+            window->switchRenderer(rendererType);
+    }
+    for (auto *action : mainMonitorActions->actions())
+        action->setChecked(action->data().toInt() == id);
+    refreshDisplayRatioActions();
+    if (!video_fullscreen)
+        plat_resize_request(selected->mon_scrnsz_x, selected->mon_scrnsz_y, selected);
+    mainRenderer->switchRenderer(rendererType);
+
+    for (auto *window : { previousWindow, selectedWindow }) {
+        if (window && window->monitor() && window->wantsWindowShown())
+            window->show();
+    }
+    /* The windows now show other monitors, so other host screens. */
+    if (video_fullscreen)
+        updateSecondaryFullscreen();
+}
+
+void
+MainWindow::initRendererMonitorSlot(monitor_t *monitor)
+{
+    const int monitor_index = video_monitor_id(monitor);
+    if (monitor_index >= static_cast<int>(renderers.size()))
+        renderers.resize(monitor_index + 1);
+
+    auto &secondaryRenderer = renderers[monitor_index];
+    secondaryRenderer = std::make_unique<RendererStack>(nullptr, monitor);
+    auto &settings = *secondaryRenderer->windowSettings();
+    monitor->ui_data = secondaryRenderer.get();
     if (secondaryRenderer) {
-        connect(secondaryRenderer.get(), &RendererStack::rendererChanged, this, [this, monitor_index] {
-            this->renderers[monitor_index]->show();
+        auto *renderer = secondaryRenderer.get();
+        connect(renderer, &RendererStack::rendererChanged, this, [this, renderer] {
+            if (renderer->wantsWindowShown()) {
+                renderer->show();
+                repaintPausedMonitor(renderer);
+            }
         });
         secondaryRenderer->setWindowFlags(Qt::CustomizeWindowHint | Qt::WindowTitleHint | Qt::WindowCloseButtonHint);
-        secondaryRenderer->setWindowTitle(QObject::tr("86Box Monitor #%1").arg(monitor_index + 1));
+        /* Without a maximize button, Windows maximizes the window over the taskbar. */
+        secondaryRenderer->setWindowFlag(Qt::WindowMaximizeButtonHint, vid_resize == 1);
+        secondaryRenderer->updateWindowTitle();
         secondaryRenderer->setContextMenuPolicy(Qt::PreventContextMenu);
 
-        for (int i = 0; i < this->actions().size(); i++) {
-            secondaryRenderer->addAction(this->actions()[i]);
-        }
+        updateSecondaryInput(secondaryRenderer.get());
 
         if (vid_resize == 2)
             secondaryRenderer->setFixedSize(fixed_size_x, fixed_size_y);
@@ -1223,20 +1588,21 @@ MainWindow::initRendererMonitorSlot(int monitor_index)
 #ifdef Q_OS_WINDOWS
         util::setWin11RoundedCorners(secondaryRenderer->winId(), false);
 #endif
-        if (show_second_monitors) {
+        if (secondaryRenderer->wantsWindowShown()) {
             secondaryRenderer->show();
-            if (window_remember) {
-                secondaryRenderer->setGeometry(monitor_settings[monitor_index].mon_window_x < 120 ? 120 : monitor_settings[monitor_index].mon_window_x,
-                                               monitor_settings[monitor_index].mon_window_y < 120 ? 120 : monitor_settings[monitor_index].mon_window_y,
-                                               monitor_settings[monitor_index].mon_window_w > 2048 ? 2048 : monitor_settings[monitor_index].mon_window_w,
-                                               monitor_settings[monitor_index].mon_window_h > 2048 ? 2048 : monitor_settings[monitor_index].mon_window_h);
+            /* A display seen for the first time under its name has no size yet. */
+            if (window_remember && (settings.mon_window_w > 0) && (settings.mon_window_h > 0)) {
+                secondaryRenderer->setGeometry(settings.mon_window_x < 120 ? 120 : settings.mon_window_x,
+                                               settings.mon_window_y < 120 ? 120 : settings.mon_window_y,
+                                               settings.mon_window_w > 2048 ? 2048 : settings.mon_window_w,
+                                               settings.mon_window_h > 2048 ? 2048 : settings.mon_window_h);
             }
-            if (monitor_settings[monitor_index].mon_window_maximized)
+            if (settings.mon_window_maximized)
                 secondaryRenderer->showMaximized();
             secondaryRenderer->switchRenderer((RendererStack::Renderer) vid_api);
             secondaryRenderer->setMouseTracking(true);
 
-            if (monitor_settings[monitor_index].mon_window_maximized) {
+            if (settings.mon_window_maximized) {
                 if (renderers[monitor_index])
                     renderers[monitor_index]->onResize(renderers[monitor_index]->width(),
                                                        renderers[monitor_index]->height());
@@ -1245,21 +1611,49 @@ MainWindow::initRendererMonitorSlot(int monitor_index)
             }
         }
     }
+    updateMainMonitorMenu();
+    updateSecondaryMonitorsMenu();
+    if (video_fullscreen)
+        QTimer::singleShot(0, this, &MainWindow::updateSecondaryFullscreen);
 }
 
 void
 MainWindow::destroyRendererMonitorSlot(int monitor_index)
 {
-    if (this->renderers[monitor_index]) {
+    if (monitor_index == 0) {
+        const std::lock_guard lock(monitorRoutingMutex);
+        if (auto *monitor = ui->stackedWidget->monitor())
+            monitor->ui_data = nullptr;
+        ui->stackedWidget->stopRenderer();
+        return;
+    }
+
+    if (auto *monitor = ui->stackedWidget->monitor(); monitor && video_monitor_id(monitor) == monitor_index)
+        setMainWindowMonitor(0, monitor_index);
+
+    if (monitor_index < static_cast<int>(renderers.size()) && renderers[monitor_index]) {
+        auto &settings = *renderers[monitor_index]->windowSettings();
         if (window_remember) {
-            monitor_settings[monitor_index].mon_window_w = renderers[monitor_index]->geometry().width();
-            monitor_settings[monitor_index].mon_window_h = renderers[monitor_index]->geometry().height();
-            monitor_settings[monitor_index].mon_window_x = renderers[monitor_index]->geometry().x();
-            monitor_settings[monitor_index].mon_window_y = renderers[monitor_index]->geometry().y();
+            settings.mon_window_w = renderers[monitor_index]->windowedGeometry().width();
+            settings.mon_window_h = renderers[monitor_index]->windowedGeometry().height();
+            settings.mon_window_x = renderers[monitor_index]->windowedGeometry().x();
+            settings.mon_window_y = renderers[monitor_index]->windowedGeometry().y();
         }
         config_save();
-        this->renderers[monitor_index].release()->deleteLater();
-        ui->stackedWidget->switchRenderer((RendererStack::Renderer) vid_api);
+        /* Do not leave the pointer captured by a window about to go away. */
+        if (mouse_capture && captureRenderer == renderers[monitor_index].get())
+            emit setMouseCapture(false);
+        {
+            const std::lock_guard lock(monitorRoutingMutex);
+            auto renderer = std::move(renderers[monitor_index]);
+            if (auto *monitor = renderer->monitor())
+                monitor->ui_data = nullptr;
+            renderer.reset();
+        }
+        while (renderers.size() > 1 && !renderers.back())
+            renderers.pop_back();
+        updateMainMonitorMenu();
+        updateSecondaryMonitorsMenu();
     }
 }
 
@@ -1287,8 +1681,8 @@ MainWindow::showEvent(QShowEvent *event)
     if (vid_resize == 2) {
         setFixedSize(fixed_size_x, fixed_size_y + menuBar()->height() + (hide_status_bar ? 0 : statusBar()->height()) + (hide_tool_bar ? 0 : ui->toolBar->height()));
 
-        monitors[0].mon_scrnsz_x = fixed_size_x;
-        monitors[0].mon_scrnsz_y = fixed_size_y;
+        ui->stackedWidget->monitor()->mon_scrnsz_x = fixed_size_x;
+        ui->stackedWidget->monitor()->mon_scrnsz_y = fixed_size_y;
     }
     if (window_remember && vid_resize == 1) {
         ui->stackedWidget->setFixedSize(window_w, window_h);
@@ -1297,17 +1691,29 @@ MainWindow::showEvent(QShowEvent *event)
 }
 
 void
-MainWindow::on_actionKeyboard_requires_capture_triggered()
+MainWindow::updateMenuKeyboardState()
 {
-    kbd_req_capture ^= 1;
 #ifndef Q_OS_MACOS
-    qt_set_sequence_auto_mnemonic(!!kbd_req_capture);
-    /* Hack to get the menubar to update the internal Alt+shortcut table */
-    if (!video_fullscreen) {
+    const bool enabled = dopause || (kbd_req_capture && !mouse_capture);
+    if (menu_keyboard_state == enabled)
+        return;
+
+    menu_keyboard_state = enabled;
+    qt_set_sequence_auto_mnemonic(enabled);
+    /* Changing mnemonic generation does not rebuild QMenuBar's shortcut table.
+       Refresh it only when visible, without revealing a hidden fullscreen menu. */
+    if (ui->menubar->isVisible()) {
         ui->menubar->hide();
         ui->menubar->show();
     }
 #endif
+}
+
+void
+MainWindow::on_actionKeyboard_requires_capture_triggered()
+{
+    kbd_req_capture ^= 1;
+    updateMenuKeyboardState();
 }
 
 void
@@ -1316,8 +1722,8 @@ MainWindow::on_actionRight_CTRL_is_left_ALT_triggered()
     rctrl_is_lalt ^= 1;
 }
 
-void
-MainWindow::on_actionHard_Reset_triggered()
+bool
+MainWindow::confirmHardReset()
 {
     if (confirm_reset) {
         QMessageBox questionbox(QMessageBox::Icon::Question, EMU_NAME, tr("Are you sure you want to hard reset the emulated machine?"), QMessageBox::Yes | QMessageBox::No, this);
@@ -1331,11 +1737,29 @@ MainWindow::on_actionHard_Reset_triggered()
         questionbox.exec();
         if (questionbox.result() == QMessageBox::No) {
             confirm_reset = true;
-            return;
+            return false;
         }
+        if (!confirm_reset)
+            config_save_global_setting("Emulator", "confirm_reset");
     }
     config_changed = 2;
-    pc_reset_hard();
+    return true;
+}
+
+void
+MainWindow::on_actionHard_Reset_triggered()
+{
+    if (confirmHardReset())
+        pc_reset_hard();
+}
+
+/* PC-98 boards with software DIP switches enter their setup menu only when
+   HELP is held at power-on, which a host key cannot do through a hard reset. */
+void
+MainWindow::on_actionHard_reset_into_setup_triggered()
+{
+    if (confirmHardReset())
+        machine_pc98_hard_reset_setup();
 }
 
 void
@@ -1351,6 +1775,12 @@ MainWindow::on_actionCtrl_Alt_Esc_triggered()
 }
 
 void
+MainWindow::on_actionSend_underscore_triggered()
+{
+    pc_send_underscore();
+}
+
+void
 MainWindow::on_actionNon_maskable_interrupt_triggered()
 {
     nmi_raise();
@@ -1359,7 +1789,7 @@ MainWindow::on_actionNon_maskable_interrupt_triggered()
 void
 MainWindow::on_actionPause_triggered()
 {
-    plat_pause(dopause ^ 1);
+    runctl_toggle_pause();
 }
 
 void
@@ -1382,10 +1812,15 @@ MainWindow::emitVmmSignal()
 }
 
 void
+MainWindow::setVmmSupervised(bool supervised)
+{
+    vmm_supervised = supervised;
+}
+
+void
 MainWindow::on_actionSettings_triggered()
 {
-    const int currentPause = dopause;
-    plat_pause(1);
+    runctl_sync_pause();
     Settings settings(this);
     settings.setModal(true);
     settings.setWindowModality(Qt::WindowModal);
@@ -1406,15 +1841,12 @@ MainWindow::on_actionSettings_triggered()
             config_save();
             reset_screen_size();
             device_force_redraw();
-            for (int i = 0; i < MONITORS_NUM; i++) {
-                if (monitors[i].target_buffer)
-                    video_force_resize_set_monitor(1, i);
-            }
+            video_monitor_for_each([](monitor_t *monitor, void *) { video_force_resize_set_monitor(1, monitor); }, nullptr);
             break;
         case QDialog::Rejected:
             break;
     }
-    plat_pause(currentPause);
+    runctl_sync_resume();
 }
 
 void
@@ -1443,6 +1875,14 @@ MainWindow::processKeyboardInput(bool down, uint32_t keycode)
 
     if (skip)
         return;
+
+    /* The PC-98 has its own serial keyboard and scan-code set. Pass the host
+     * scan through unchanged so Print Screen/Pause and keypad keys reach the
+     * PC-98 translator instead of the IBM keyboard-sequence emulation below. */
+    if (machine_has_bus(machine, MACHINE_PC98) > 0) {
+        keyboard_input(down, keycode);
+        return;
+    }
 
     /* Apply special cases. */
     switch (keycode) {
@@ -1632,8 +2072,9 @@ MainWindow::on_actionFullscreen_triggered()
             ui->toolBar->show();
         fullscreen_ui_visible = 0;
         if (vid_resize != 1) {
-            emit resizeContents(vid_resize == 2 ? fixed_size_x : monitors[0].mon_scrnsz_x, vid_resize == 2 ? fixed_size_y : monitors[0].mon_scrnsz_y);
+            emit resizeContents(vid_resize == 2 ? fixed_size_x : ui->stackedWidget->monitor()->mon_scrnsz_x, vid_resize == 2 ? fixed_size_y : ui->stackedWidget->monitor()->mon_scrnsz_y);
         }
+        updateSecondaryFullscreen();
     } else {
         if ((mouse_type != MOUSE_TYPE_NONE) || machine_has_mouse())
             emit setMouseCapture(true);
@@ -1645,6 +2086,8 @@ MainWindow::on_actionFullscreen_triggered()
         ui->toolBar->hide();
         ui->stackedWidget->setFixedSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
         showFullScreen();
+        /* After the main window, whose screen the monitor windows must leave free. */
+        QTimer::singleShot(0, this, &MainWindow::updateSecondaryFullscreen);
     }
     fs_on_signal  = false;
     fs_off_signal = false;
@@ -1669,11 +2112,46 @@ MainWindow::FindAcceleratorSeq(const char *name)
     return (QKeySequence::fromString(acc_keys[accID].seq));
 }
 
+// Check whether a key event triggers an accelerator
+bool
+MainWindow::keyMatchesAccelerator(const QKeyEvent *ke, const char *name)
+{
+    const QKeySequence seq = FindAcceleratorSeq(name);
+
+    /* An unbound accelerator never matches. Some key events carry no key code
+       (such as the second character from a doubled dead key on Windows), and
+       those would otherwise compare equal to every empty sequence. */
+    if (seq.isEmpty())
+        return false;
+
+    return ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == seq)
+        || ((QKeySequence) (ke->key() | ke->modifiers()) == seq);
+}
+
 #include <iostream>
 
 bool
 MainWindow::eventFilter(QObject *receiver, QEvent *event)
 {
+    /* Keys typed into the memory viewer are its own, not the guest's. */
+    if ((event->type() == QEvent::KeyPress) || (event->type() == QEvent::KeyRelease) || (event->type() == QEvent::ShortcutOverride)) {
+        auto *widget = qobject_cast<QWidget *>(receiver);
+        if (widget && qobject_cast<MemoryViewer *>(widget->window()))
+            return QMainWindow::eventFilter(receiver, event);
+    }
+
+    /* Suppress Qt's default Shift-F10 so the combination still
+       reaches the guest. */
+    if (event->type() == QEvent::ShortcutOverride) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        if (ke->key() == Qt::Key_F10
+            && (ke->modifiers() & Qt::ShiftModifier)
+            && !(ke->modifiers() & ~Qt::ShiftModifier)) {
+            event->accept();
+            return true;
+        }
+    }
+
     if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
         auto      *ke   = static_cast<QKeyEvent *>(event);
         const bool down = event->type() == QEvent::KeyPress;
@@ -1705,8 +2183,7 @@ MainWindow::eventFilter(QObject *receiver, QEvent *event)
         // because it's not a menu accelerator.
         QKeyEvent *ke = (QKeyEvent *) event;
         if (mouse_capture) {
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("release_mouse")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("release_mouse")) {
+            if (keyMatchesAccelerator(ke, "release_mouse")) {
                 /* Prevent an Alt-based shortcut from looking like a standalone
                  * Alt press to the guest when the held modifiers are released. */
                 this->keyReleaseEvent(ke);
@@ -1720,64 +2197,49 @@ MainWindow::eventFilter(QObject *receiver, QEvent *event)
         this->keyPressEvent(ke);
 
         if (event->type() == QEvent::KeyPress && video_fullscreen != 0) {
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("screenshot")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("screenshot")) {
+            if (keyMatchesAccelerator(ke, "screenshot")) {
                 ui->actionTake_screenshot->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("raw_screenshot")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("raw_screenshot")) {
+            if (keyMatchesAccelerator(ke, "raw_screenshot")) {
                 ui->actionTake_raw_screenshot->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("copy_screenshot")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("copy_screenshot")) {
+            if (keyMatchesAccelerator(ke, "copy_screenshot")) {
                 ui->actionCopy_screenshot->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("copy_raw_screenshot")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("copy_raw_screenshot")) {
+            if (keyMatchesAccelerator(ke, "copy_raw_screenshot")) {
                 ui->actionCopy_raw_screenshot->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("fullscreen")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("fullscreen")) {
+            if (keyMatchesAccelerator(ke, "fullscreen")) {
                 ui->actionFullscreen->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("toggle_osd")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("toggle_osd")) {
+            if (keyMatchesAccelerator(ke, "toggle_osd")) {
                 ui->actionToggle_OSD->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("hard_reset")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("hard_reset")) {
+            if (keyMatchesAccelerator(ke, "hard_reset")) {
                 ui->actionHard_Reset->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("fast_forward")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("fast_forward")) {
+            if (keyMatchesAccelerator(ke, "fast_forward")) {
                 ui->actionFast_forward->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("send_ctrl_alt_del")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("send_ctrl_alt_del")) {
+            if (keyMatchesAccelerator(ke, "send_ctrl_alt_del")) {
                 ui->actionCtrl_Alt_Del->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("send_ctrl_alt_esc")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("send_ctrl_alt_esc")) {
+            if (keyMatchesAccelerator(ke, "send_ctrl_alt_esc")) {
                 ui->actionCtrl_Alt_Esc->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("nmi")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("nmi")) {
+            if (keyMatchesAccelerator(ke, "nmi")) {
                 ui->actionNon_maskable_interrupt->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("pause")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("pause")) {
+            if (keyMatchesAccelerator(ke, "pause")) {
                 ui->actionPause->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("mute")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("mute")) {
+            if (keyMatchesAccelerator(ke, "mute")) {
                 ui->actionMute_Unmute->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("exit")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("exit")) {
+            if (keyMatchesAccelerator(ke, "exit")) {
                 ui->actionExit->trigger();
             }
-            if ((QKeySequence) (ke->key() | (ke->modifiers() & ~Qt::KeypadModifier)) == FindAcceleratorSeq("toggle_ui_fullscreen")
-                || (QKeySequence) (ke->key() | ke->modifiers()) == FindAcceleratorSeq("toggle_ui_fullscreen")) {
+            if (keyMatchesAccelerator(ke, "toggle_ui_fullscreen")) {
                 toggleFullscreenUI();
             }
 
@@ -1785,7 +2247,7 @@ MainWindow::eventFilter(QObject *receiver, QEvent *event)
         }
     }
 
-    if (!main_window_blocked && !dopause && (!kbd_req_capture || mouse_capture)) {
+    if (!main_window_blocked && !dopause && (!kbd_req_capture || mouse_capture) && isMainWindowOrRendererActive()) {
 #if 0
         if (event->type() == QEvent::Shortcut) {
             auto shortcutEvent = (QShortcutEvent *) event;
@@ -1808,24 +2270,20 @@ MainWindow::eventFilter(QObject *receiver, QEvent *event)
     }
 
     if (receiver == this) {
-        static auto curdopause = dopause;
         if (event->type() == QEvent::WindowBlocked) {
             if (qt_osd_is_visible())
                 qt_osd_toggle();
             window_blocked     = true;
             mouse_was_captured = (mouse_capture != 0);
-            if (do_auto_dialog_pause > 0) {
-                curdopause = dopause;
-                plat_pause(isNonPause ? dopause : (isShowMessage ? 2 : 1));
-            }
+            if ((do_auto_dialog_pause > 0) && !isNonPause)
+                runctl_pause(RUN_PAUSE_DIALOG);
             if (mouse_was_captured)
                 plat_mouse_capture(0);
             releaseKeyboard();
             main_window_blocked = 1;
         } else if (event->type() == QEvent::WindowUnblocked) {
             window_blocked = false;
-            if (do_auto_dialog_pause > 0)
-                plat_pause(curdopause);
+            runctl_resume(RUN_PAUSE_DIALOG);
             if (mouse_was_captured) {
                 plat_mouse_capture(1);
             }
@@ -1845,40 +2303,74 @@ MainWindow::refreshMediaMenu()
     mm->refresh(ui->menuMedia);
     status->setSoundMenu(ui->menuSound);
     status->setDynarecMenu(dynarecMenu);
+    status->setPcCardMenu(pcCardMenu);
     status->refresh(ui->statusbar);
-    ui->actionMCA_devices->setVisible(machine_has_bus(machine, MACHINE_BUS_MCA));
-    const bool has_power_button = device_has_power_button();
-    if (acpi_enabled || has_power_button) {
-        ui->actionACPI_Shutdown->setText(tr("Power &off (soft)"));
-        ui->actionACPI_Shutdown->setToolTip(tr("Power off (soft)"));
-    } else {
-        ui->actionACPI_Shutdown->setText((confirm_exit && confirm_exit_cmdl) ? tr("Power &off…") : tr("Power &off"));
-        ui->actionACPI_Shutdown->setToolTip(tr("Power off"));
-    }
-    ui->actionACPI_Shutdown->setEnabled(true);
+    ui->actionBus_devices->setVisible(machine_has_bus(machine, MACHINE_BUS_PCI | MACHINE_BUS_MCA | MACHINE_BUS_EISA));
+    ui->actionHard_reset_into_setup->setVisible(machine_pc98_has_setup_menu(machine));
+    if (softKeyboard)
+        softKeyboard->syncMachine();
+    /* The PC-98 has no underscore without the RO key, which most host
+       keyboards lack. */
+    ui->actionSend_underscore->setVisible(machine_has_bus(machine, MACHINE_PC98) > 0);
+    updatePowerOffAction();
     ui_update_force_interpreter();
 
     num_label->setToolTip(QShortcut::tr("Num Lock"));
-    num_label->setVisible(machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD));
+    num_label->setVisible(hasLockLeds());
     scroll_label->setToolTip(QShortcut::tr("Scroll Lock"));
     scroll_label->setVisible(machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD));
     caps_label->setToolTip(QShortcut::tr("Caps Lock"));
-    caps_label->setVisible(machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD));
+    caps_label->setVisible(hasLockLeds());
     kana_label->setToolTip(QShortcut::tr("Kana Lock"));
-    int ext_ax_kbd = machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD) && (keyboard_type == KEYBOARD_TYPE_AX);
-    int int_ax_kbd = machine_has_flags(machine, MACHINE_KEYBOARD_JIS) && !machine_has_bus(machine, MACHINE_BUS_PS2_PORTS);
-    kana_label->setVisible(ext_ax_kbd || int_ax_kbd);
+    kana_label->setVisible(hasKanaLock());
 
     bool enable_comp_option = false;
-    for (int i = 0; i < MONITORS_NUM; i++) {
-        if (monitors[i].mon_composite) {
-            enable_comp_option = true;
-            break;
-        }
-    }
+    video_monitor_for_each([](monitor_t *monitor, void *priv) {
+        if (monitor->mon_composite)
+            *static_cast<bool *>(priv) = true;
+    }, &enable_comp_option);
 
     ui->actionCGA_composite_settings->setEnabled(enable_comp_option);
     refreshDisplayRatioActions();
+}
+
+/* Num Lock and Caps Lock: any keyboard port, and the PC-98 keyboards whose
+   LEDs the host drives (Num Lock there is a guest-set LED, not a key). */
+bool
+MainWindow::hasLockLeds()
+{
+    return machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD) ||
+           machine_pc98_has_kbd_leds(machine);
+}
+
+/* Only the AX keyboard and the PC-98 keyboard have a Kana Lock key. A machine
+   that ships one has the indicator whatever the bus (on PC-98, the boards
+   whose keyboard LEDs the host drives), any other machine has it while an AX
+   keyboard is selected on a keyboard port. */
+bool
+MainWindow::hasKanaLock()
+{
+    if ((machine_get_kbd_device(machine) == &keyboard_ax_device) || machine_pc98_has_kbd_leds(machine))
+        return true;
+
+    return machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD) && (keyboard_type == KEYBOARD_TYPE_AX);
+}
+
+/* Labels the soft power off action after the machine's power button: an ACPI
+   power button event, or the PC Convertible's suspend. Machines without one
+   can only be powered off hard. */
+void
+MainWindow::updatePowerOffAction()
+{
+    const int type = machine_power_button_type();
+    if (type == POWER_BUTTON_CONVERTIBLE_SUSPEND) {
+        ui->actionACPI_Shutdown->setText(tr("Suspen&d"));
+        ui->actionACPI_Shutdown->setToolTip(tr("Suspend"));
+    } else {
+        ui->actionACPI_Shutdown->setText(tr("&ACPI shutdown"));
+        ui->actionACPI_Shutdown->setToolTip(tr("ACPI shutdown"));
+    }
+    ui->actionACPI_Shutdown->setEnabled(type >= 0);
 }
 
 void
@@ -1887,8 +2379,8 @@ MainWindow::refreshDisplayRatioActions()
     ui->actionForce_4_3_display_ratio->setChecked(force_43 > 0);
     ui->actionForce_device_aspect_ratio->setChecked(force_device_aspect > 0);
 
-    const int dev_x = monitors[0].mon_device_aspect_x;
-    const int dev_y = monitors[0].mon_device_aspect_y;
+    const int dev_x = ui->stackedWidget->monitor()->mon_device_aspect_x;
+    const int dev_y = ui->stackedWidget->monitor()->mon_device_aspect_y;
     const bool has_device_aspect = dev_x > 0 && dev_y > 0;
     ui->actionForce_device_aspect_ratio->setVisible(has_device_aspect);
     if (has_device_aspect) {
@@ -1920,7 +2412,6 @@ MainWindow::showMessage_(int flags, const QString &header, const QString &messag
     if (done) {
         *done = false;
     }
-    isShowMessage = true;
 
     auto defaultheader = QString();
     if (header.isEmpty()) {
@@ -1944,7 +2435,6 @@ MainWindow::showMessage_(int flags, const QString &header, const QString &messag
     if (done) {
         *done = true;
     }
-    isShowMessage = false;
     if (cpu_thread_run == 0)
         QApplication::exit(-1);
 }
@@ -1952,6 +2442,8 @@ MainWindow::showMessage_(int flags, const QString &header, const QString &messag
 void
 MainWindow::keyPressEvent(QKeyEvent *event)
 {
+    if (!isMainWindowOrRendererActive())
+        return;
     if (send_keyboard_input) {
 #ifdef Q_OS_MACOS
         processMacKeyboardInput(true, event);
@@ -1963,24 +2455,53 @@ MainWindow::keyPressEvent(QKeyEvent *event)
     event->accept();
 }
 
-void
-MainWindow::blitToWidget(int x, int y, int w, int h, int monitor_index)
+RendererStack *
+MainWindow::inputRendererForCapture() const
 {
-    if (monitor_index >= 1) {
-        if (renderers[monitor_index] && renderers[monitor_index]->isVisible())
-            renderers[monitor_index]->blit(x, y, w, h);
-        else
-            video_blit_complete_monitor(monitor_index);
-    } else
-        ui->stackedWidget->blit(x, y, w, h);
+    for (size_t i = 1; i < renderers.size(); i++) {
+        const auto &renderer = renderers[i];
+        if (renderer && renderer->isVisible() && renderer->acceptsGuestInput() && renderer->isActiveWindow())
+            return renderer.get();
+    }
+    return ui->stackedWidget;
+}
+
+bool
+MainWindow::isMainWindowOrRendererActive() const
+{
+    if (QMainWindow::isActiveWindow())
+        return true;
+
+    if (softKeyboard && softKeyboard->isActiveWindow())
+        return true;
+
+    for (const auto &renderer : renderers) {
+        if (renderer && renderer->acceptsGuestInput() && renderer->isActiveWindow())
+            return true;
+    }
+
+    return false;
+}
+
+void
+MainWindow::blitToWidget(int x, int y, int w, int h, monitor_t *monitor)
+{
+    const std::shared_lock lock(monitorRoutingMutex);
+    auto *renderer = static_cast<RendererStack *>(monitor->ui_data);
+    if (renderer && (renderer == ui->stackedWidget || renderer->isVisible()))
+        renderer->blit(x, y, w, h);
+    else
+        video_blit_complete_monitor(monitor);
 }
 
 void
 MainWindow::keyReleaseEvent(QKeyEvent *event)
 {
+    if (!isMainWindowOrRendererActive())
+        return;
     if (event->key() == Qt::Key_Pause) {
         if (keyboard_recv_ui(0x38) && keyboard_recv_ui(0x138)) {
-            plat_pause(dopause ^ 1);
+            runctl_toggle_pause();
         }
     }
 
@@ -2021,8 +2542,8 @@ MainWindow::on_actionResizable_window_triggered(bool checked)
         setWindowFlag(Qt::MSWindowsFixedSizeDialogHint, false);
         setWindowFlag(Qt::WindowMaximizeButtonHint, true);
         setWindowFlag(Qt::WindowFullscreenButtonHint, true);
-        for (int i = 1; i < MONITORS_NUM; i++) {
-            if (monitors[i].target_buffer) {
+        for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
+            if (renderers[i]) {
                 renderers[i]->setWindowFlag(Qt::WindowMaximizeButtonHint, true);
                 renderers[i]->setFixedSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
             }
@@ -2032,20 +2553,20 @@ MainWindow::on_actionResizable_window_triggered(bool checked)
         setWindowFlag(Qt::WindowFullscreenButtonHint, false);
         setWindowFlag(Qt::WindowMaximizeButtonHint, false);
         setWindowFlag(Qt::MSWindowsFixedSizeDialogHint);
-        for (int i = 1; i < MONITORS_NUM; i++) {
-            if (monitors[i].target_buffer) {
+        for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
+            if (renderers[i]) {
                 renderers[i]->setWindowFlag(Qt::WindowMaximizeButtonHint, false);
                 renderers[i]->setWindowFlag(Qt::WindowFullscreenButtonHint, false);
-                emit resizeContentsMonitor(monitors[i].mon_scrnsz_x, monitors[i].mon_scrnsz_y, i);
+                emit resizeContentsMonitor(renderers[i]->monitor()->mon_scrnsz_x, renderers[i]->monitor()->mon_scrnsz_y, video_monitor_id(renderers[i]->monitor()));
             }
         }
     }
     show();
     ui->menuWindow_scale_factor->setEnabled(!checked);
-    emit resizeContents(monitors[0].mon_scrnsz_x, monitors[0].mon_scrnsz_y);
+    emit resizeContents(ui->stackedWidget->monitor()->mon_scrnsz_x, ui->stackedWidget->monitor()->mon_scrnsz_y);
     ui->stackedWidget->switchRenderer((RendererStack::Renderer) vid_api);
-    for (int i = 1; i < MONITORS_NUM; i++) {
-        if (monitors[i].target_buffer && show_second_monitors) {
+    for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
+        if (renderers[i] && renderers[i]->wantsWindowShown()) {
             renderers[i]->show();
             renderers[i]->switchRenderer((RendererStack::Renderer) vid_api);
         }
@@ -2063,10 +2584,7 @@ video_toggle_option(QAction *action, int *val)
     config_save();
     reset_screen_size();
     device_force_redraw();
-    for (int i = 0; i < MONITORS_NUM; i++) {
-        if (monitors[i].target_buffer)
-            video_force_resize_set_monitor(1, i);
-    }
+    video_monitor_for_each([](monitor_t *monitor, void *) { video_force_resize_set_monitor(1, monitor); }, nullptr);
 }
 
 void
@@ -2092,10 +2610,7 @@ update_scaled_checkboxes(Ui::MainWindow *ui, QAction *selected)
 
     reset_screen_size();
     device_force_redraw();
-    for (int i = 0; i < MONITORS_NUM; i++) {
-        if (monitors[i].target_buffer)
-            video_force_resize_set_monitor(1, i);
-    }
+    video_monitor_for_each([](monitor_t *monitor, void *) { video_force_resize_set_monitor(1, monitor); }, nullptr);
     config_save();
 }
 
@@ -2191,13 +2706,16 @@ update_fullscreen_scale_checkboxes(Ui::MainWindow *ui, QAction *selected)
     ui->actionFullScreen_keepRatio->setChecked(selected == ui->actionFullScreen_keepRatio);
     ui->actionFullScreen_int->setChecked(selected == ui->actionFullScreen_int);
     ui->actionFullScreen_int43->setChecked(selected == ui->actionFullScreen_int43);
+    ui->actionFullScreen_center->setChecked(selected == ui->actionFullScreen_center);
+    ui->actionFullScreen_center43->setChecked(selected == ui->actionFullScreen_center43);
+    ui->actionFullScreen_int43_vert->setChecked(selected == ui->actionFullScreen_int43_vert);
 
     {
         auto widget = ui->stackedWidget->currentWidget();
         ui->stackedWidget->onResize(widget->width(), widget->height());
     }
 
-    for (int i = 1; i < MONITORS_NUM; i++) {
+    for (int i = 1; i < static_cast<int>(main_window->renderers.size()); i++) {
         if (main_window->renderers[i])
             main_window->renderers[i]->onResize(main_window->renderers[i]->width(),
                                                 main_window->renderers[i]->height());
@@ -2243,6 +2761,27 @@ MainWindow::on_actionFullScreen_int43_triggered()
 }
 
 void
+MainWindow::on_actionFullScreen_center_triggered()
+{
+    video_fullscreen_scale = FULLSCR_SCALE_CENTER;
+    update_fullscreen_scale_checkboxes(ui, ui->actionFullScreen_center);
+}
+
+void
+MainWindow::on_actionFullScreen_center43_triggered()
+{
+    video_fullscreen_scale = FULLSCR_SCALE_CENTER43;
+    update_fullscreen_scale_checkboxes(ui, ui->actionFullScreen_center43);
+}
+
+void
+MainWindow::on_actionFullScreen_int43_vert_triggered()
+{
+    video_fullscreen_scale = FULLSCR_SCALE_INT43_VERT;
+    update_fullscreen_scale_checkboxes(ui, ui->actionFullScreen_int43_vert);
+}
+
+void
 MainWindow::on_actionAbout_Qt_triggered()
 {
     QApplication::aboutQt();
@@ -2273,7 +2812,7 @@ MainWindow::on_actionForce_4_3_display_ratio_triggered()
         const auto widget = ui->stackedWidget->currentWidget();
         ui->stackedWidget->onResize(widget->width(), widget->height());
 
-        for (int i = 1; i < MONITORS_NUM; i++) {
+        for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
             if (renderers[i])
                 renderers[i]->onResize(renderers[i]->width(), renderers[i]->height());
         }
@@ -2293,7 +2832,7 @@ MainWindow::on_actionForce_device_aspect_ratio_triggered()
         const auto widget = ui->stackedWidget->currentWidget();
         ui->stackedWidget->onResize(widget->width(), widget->height());
 
-        for (int i = 1; i < MONITORS_NUM; i++) {
+        for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
             if (renderers[i])
                 renderers[i]->onResize(renderers[i]->width(), renderers[i]->height());
         }
@@ -2311,9 +2850,15 @@ MainWindow::on_actionUpdate_mouse_every_CPU_frame_triggered()
 }
 
 void
+MainWindow::on_actionTurbo_triggered(bool checked)
+{
+    cpu_turbo_button_set(checked);
+}
+
+void
 MainWindow::on_actionFast_forward_triggered()
 {
-    fast_forward ^= 1;
+    runctl_toggle_fast_forward();
 }
 
 void
@@ -2327,12 +2872,13 @@ MainWindow::on_actionRemember_size_and_position_triggered()
             window_x = geometry().x();
             window_y = geometry().y();
         }
-        for (int i = 1; i < MONITORS_NUM; i++) {
+        for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
             if (window_remember && renderers[i]) {
-                monitor_settings[i].mon_window_w = renderers[i]->geometry().width();
-                monitor_settings[i].mon_window_h = renderers[i]->geometry().height();
-                monitor_settings[i].mon_window_x = renderers[i]->geometry().x();
-                monitor_settings[i].mon_window_y = renderers[i]->geometry().y();
+                auto &settings = *renderers[i]->windowSettings();
+                settings.mon_window_w = renderers[i]->windowedGeometry().width();
+                settings.mon_window_h = renderers[i]->windowedGeometry().height();
+                settings.mon_window_x = renderers[i]->windowedGeometry().x();
+                settings.mon_window_y = renderers[i]->windowedGeometry().y();
             }
         }
     }
@@ -2353,10 +2899,10 @@ MainWindow::on_actionHiDPI_scaling_triggered()
 {
     dpi_scale ^= 1;
     ui->actionHiDPI_scaling->setChecked(dpi_scale);
-    emit resizeContents(monitors[0].mon_scrnsz_x, monitors[0].mon_scrnsz_y);
-    for (int i = 1; i < MONITORS_NUM; i++) {
+    emit resizeContents(ui->stackedWidget->monitor()->mon_scrnsz_x, ui->stackedWidget->monitor()->mon_scrnsz_y);
+    for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
         if (renderers[i])
-            emit resizeContentsMonitor(monitors[i].mon_scrnsz_x, monitors[i].mon_scrnsz_y, i);
+            emit resizeContentsMonitor(renderers[i]->monitor()->mon_scrnsz_x, renderers[i]->monitor()->mon_scrnsz_y, video_monitor_id(renderers[i]->monitor()));
     }
     config_save();
 }
@@ -2378,7 +2924,7 @@ MainWindow::on_actionHide_status_bar_triggered()
     } else {
         int vid_resize_orig = vid_resize;
         vid_resize          = 0;
-        emit resizeContents(vid_resize_orig ? w : monitors[0].mon_scrnsz_x, vid_resize_orig ? h : monitors[0].mon_scrnsz_y);
+        emit resizeContents(vid_resize_orig ? w : ui->stackedWidget->monitor()->mon_scrnsz_x, vid_resize_orig ? h : ui->stackedWidget->monitor()->mon_scrnsz_y);
         vid_resize = vid_resize_orig;
         if (vid_resize == 1)
             setFixedSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
@@ -2400,7 +2946,7 @@ MainWindow::on_actionHide_tool_bar_triggered()
     } else {
         int vid_resize_orig = vid_resize;
         vid_resize          = 0;
-        emit resizeContents(vid_resize_orig ? w : monitors[0].mon_scrnsz_x, vid_resize_orig ? h : monitors[0].mon_scrnsz_y);
+        emit resizeContents(vid_resize_orig ? w : ui->stackedWidget->monitor()->mon_scrnsz_x, vid_resize_orig ? h : ui->stackedWidget->monitor()->mon_scrnsz_y);
         vid_resize = vid_resize_orig;
         if (vid_resize == 1)
             setFixedSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
@@ -2415,6 +2961,18 @@ MainWindow::on_actionUpdate_status_bar_icons_triggered()
     ui->actionUpdate_status_bar_icons->setChecked(update_icons);
 
     /* Prevent icons staying when disabled during activity. */
+    status->clearActivity();
+
+    config_save();
+}
+
+void
+MainWindow::on_actionShow_USB_activity_triggered()
+{
+    usb_activity ^= 1;
+    ui->actionShow_USB_activity->setChecked(usb_activity);
+
+    /* Prevent the USB icon staying lit when disabled during activity. */
     status->clearActivity();
 
     config_save();
@@ -2450,8 +3008,10 @@ void
 MainWindow::on_actionTake_screenshot_triggered()
 {
     startblit();
-    for (auto &monitor : monitors)
-        ++monitor.mon_screenshots;
+    video_monitor_for_each([](monitor_t *monitor, void *) {
+        if (monitor->flags & VIDEO_MONITOR_SCREENSHOT)
+            ++monitor->mon_screenshots;
+    }, nullptr);
     endblit();
     device_force_redraw();
 }
@@ -2460,8 +3020,10 @@ void
 MainWindow::on_actionTake_raw_screenshot_triggered()
 {
     startblit();
-    for (auto &monitor : monitors)
-        ++monitor.mon_screenshots_raw;
+    video_monitor_for_each([](monitor_t *monitor, void *) {
+        if (monitor->flags & VIDEO_MONITOR_SCREENSHOT)
+            ++monitor->mon_screenshots_raw;
+    }, nullptr);
     endblit();
     device_force_redraw();
 }
@@ -2470,8 +3032,10 @@ void
 MainWindow::on_actionCopy_screenshot_triggered()
 {
     startblit();
-    for (auto &monitor : monitors)
-        ++monitor.mon_screenshots_clipboard;
+    video_monitor_for_each([](monitor_t *monitor, void *) {
+        if (monitor->flags & VIDEO_MONITOR_SCREENSHOT)
+            ++monitor->mon_screenshots_clipboard;
+    }, nullptr);
     endblit();
     device_force_redraw();
 }
@@ -2480,8 +3044,10 @@ void
 MainWindow::on_actionCopy_raw_screenshot_triggered()
 {
     startblit();
-    for (auto &monitor : monitors)
-        ++monitor.mon_screenshots_raw_clipboard;
+    video_monitor_for_each([](monitor_t *monitor, void *) {
+        if (monitor->flags & VIDEO_MONITOR_SCREENSHOT)
+            ++monitor->mon_screenshots_raw_clipboard;
+    }, nullptr);
     endblit();
     device_force_redraw();
 }
@@ -2503,6 +3069,145 @@ MainWindow::on_actionSound_gain_triggered()
 }
 
 void
+MainWindow::showMidiLcd(bool show)
+{
+    if (!midiLcd) {
+        if (!show)
+            return;
+        midiLcd = new MidiLcdWindow(this);
+        connect(midiLcd, &MidiLcdWindow::visibilityChanged, this, [this](bool visible) {
+            ui->actionMIDI_LCD->setChecked(visible);
+            midiLcd->saveSettings();
+            config_save();
+        });
+    }
+    midiLcd->setVisible(show);
+}
+
+void
+MainWindow::showSoftKeyboard(bool show)
+{
+    if (!softKeyboard) {
+        if (!show)
+            return;
+        softKeyboard = new SoftKeyboardWindow(this);
+        connect(softKeyboard, &SoftKeyboardWindow::visibilityChanged, this, [this](bool visible) {
+            ui->actionSoftware_keyboard->setChecked(visible);
+            softKeyboard->saveSettings();
+            config_save();
+        });
+    }
+    softKeyboard->setVisible(show);
+    if (show)
+        softKeyboard->raise();
+}
+
+/* The list is built each time the menu opens, as the settings may have
+   changed the device. Models::Devices() keeps the table until the settings
+   dialog closes, so the devices that have to look for files (ROMs, CLAP
+   plugins) are not checked again on every opening. */
+void
+MainWindow::refreshMidiOutMenu()
+{
+    for (QAction *action : midiOutGroup->actions())
+        delete action;
+
+    /* The devices go above the separator and "Restart device" from the .ui. */
+    QAction   *first      = ui->menuMIDI->actions().value(0);
+    const bool systemMidi = !strcmp(midi_out_device_get_internal_name(midi_output_device_current),
+                                    SYSTEM_MIDI_INTERNAL_NAME);
+    QAction   *none       = nullptr;
+    bool       listed     = false;
+
+    const auto addEntry = [&](const QString &name, int device, int port, bool current) {
+        auto *action = new QAction(name, ui->menuMIDI);
+        ui->menuMIDI->insertAction(first, action);
+        action->setCheckable(true);
+        action->setChecked(current);
+        midiOutGroup->addAction(action);
+        connect(action, &QAction::triggered, this, [this, device, port, current] {
+            if (!current)
+                switchMidiOut(device, port);
+        });
+        listed |= current;
+        return action;
+    };
+
+    /* The emulation sends to an open System MIDI port from its own thread,
+       through the RtMidi object that also lists the host's ports. */
+    if (systemMidi)
+        runctl_sync_pause();
+
+    for (const auto &midi : Models::Devices(midi_out_device_getdevice, midi_out_device_get_internal_name,
+                                            midi_out_device_available, 0)) {
+        if (!midi.available)
+            continue;
+
+        const bool current = (midi.id == midi_output_device_current);
+#ifdef USE_RTMIDI
+        /* One entry for each port of the host, as the device's settings
+           list them. RtMidi opens the first port when the configured one
+           is gone. */
+        if (!strcmp(midi_out_device_get_internal_name(midi.id), SYSTEM_MIDI_INTERNAL_NAME)) {
+            const int ports = rtmidi_out_get_num_devs();
+            int       port  = config_get_int(SYSTEM_MIDI_NAME, "midi", 0);
+
+            if ((port < 0) || (port >= ports))
+                port = 0;
+            for (int i = 0; i < ports; i++) {
+                char name[512] = { 0 };
+
+                rtmidi_out_get_dev_name(i, name);
+                addEntry(QString("%1: %2").arg(midi.name, QString::fromUtf8(name).simplified()),
+                         midi.id, i, current && (i == port));
+            }
+            continue;
+        }
+#endif
+        QAction *action = addEntry(midi.name, midi.id, -1, current);
+        if (midi.id == 0)
+            none = action;
+    }
+
+    if (systemMidi)
+        runctl_sync_resume();
+
+    /* As in the settings, a configured device that can't be used, for
+       example with its plugin missing, shows as None. */
+    if (!listed && none)
+        none->setChecked(true);
+
+    /* System MIDI only reopens the host's port: a module on the other end
+       doesn't restart. */
+    ui->actionMIDI_restart_device->setEnabled(listed && (midi_output_device_current > 0) && !systemMidi);
+}
+
+/* Like plugging a module into the MIDI port, or switching it off and on
+   again when it's the same device: it starts from its power-on state, while
+   the rest of the machine keeps running. A System MIDI port is chosen with
+   port 0 and up. */
+void
+MainWindow::switchMidiOut(int device, int port)
+{
+    bool changed = (device != midi_output_device_current);
+
+    if (port >= 0)
+        changed |= (port != config_get_int(SYSTEM_MIDI_NAME, "midi", 0));
+
+    runctl_sync_pause();
+    midi_output_device_current = device;
+    if (port >= 0)
+        config_set_int(SYSTEM_MIDI_NAME, "midi", port);
+    midi_config_changed();
+    if (changed)
+        config_save();
+    runctl_sync_resume();
+
+    if (changed)
+        emitVmmSignal();
+}
+
+void
 MainWindow::setSendKeyboardInput(bool enabled)
 {
     send_keyboard_input = enabled;
@@ -2511,6 +3216,11 @@ MainWindow::setSendKeyboardInput(bool enabled)
 void
 MainWindow::updateUiPauseState()
 {
+    updateMenuKeyboardState();
+    run_status_t st;
+    runctl_status(&st);
+    /* Locked while automation has the controls or a blocking reason (debugger, sync, fatal) is set. */
+    ui->actionPause->setEnabled(runctl_can_toggle_pause(&st));
     const auto pause_icon   = dopause ? QIcon(":/menuicons/qt/icons/run.ico") : QIcon(":/menuicons/qt/icons/pause.ico");
     const auto tooltip_text = dopause ? QString(tr("Resume execution")) : QString(tr("Pause execution"));
     const auto menu_text    = dopause ? QString(tr("Re&sume")) : QString(tr("&Pause"));
@@ -2518,6 +3228,19 @@ MainWindow::updateUiPauseState()
     ui->actionPause->setToolTip(tooltip_text);
     ui->actionPause->setText(menu_text);
     emit vmmRunningStateChanged(static_cast<VMManagerProtocol::RunningState>(window_blocked ? (dopause ? VMManagerProtocol::RunningState::PausedWaiting : VMManagerProtocol::RunningState::RunningWaiting) : (VMManagerProtocol::RunningState) dopause));
+}
+
+/* Fast forward can be set from the menu, the accelerator or automation;
+   the check, the lock and the muted sound icon follow runctl. */
+void
+MainWindow::updateUiFastForwardState()
+{
+    run_status_t st;
+    runctl_status(&st);
+    ui->actionFast_forward->setEnabled(runctl_can_toggle_fast_forward(&st));
+    ui->actionFast_forward->setChecked(st.mode == RUN_MODE_FAST);
+    if (status)
+        status->updateSoundIcon();
 }
 
 void
@@ -2530,7 +3253,12 @@ MainWindow::updateStatusEmptyIcons()
 void
 MainWindow::on_actionPreferences_triggered()
 {
-    Preferences preferences(this);
+    /* Another instance may have changed the preferences since they were loaded. */
+    config_load_global();
+
+    /* The manager page is only shown under the built-in VM manager. This machine
+       is running, so the manager's system directory cannot be changed. */
+    Preferences preferences(vmm_supervised && !vmm_disabled, true, this);
     preferences.setModal(true);
     preferences.setWindowModality(Qt::WindowModal);
     preferences.setWindowFlag(Qt::CustomizeWindowHint, true);
@@ -2542,29 +3270,73 @@ MainWindow::on_actionPreferences_triggered()
         default:
             break;
         case QDialog::Accepted:
-            updateShortcuts();
+            applyGlobalPreferences();
             emit vmmGlobalConfigurationChanged();
             break;
         case QDialog::Rejected:
+            /* They were still reloaded. */
+            applyGlobalPreferences();
             break;
     }
 }
 
+/* Applies the global preferences once they were saved or reloaded. */
 void
-MainWindow::on_actionEnable_Discord_integration_triggered(bool checked)
+MainWindow::applyGlobalPreferences()
 {
-    enable_discord = checked;
-#ifdef DISCORD
-    if (enable_discord) {
-        discord_init();
-        discord_update_activity(dopause);
-        discordupdate.start(1000);
-    } else {
-        discord_close();
-        discordupdate.stop();
+    const QByteArray ffmpegPath(video_input_ffmpeg);
+    if (appliedVideoInputFfmpegPath != ffmpegPath) {
+        appliedVideoInputFfmpegPath = ffmpegPath;
+        if (cpu_thread_running && (video_input_mode == VIDEO_INPUT_FILE || video_input_mode == VIDEO_INPUT_STREAM))
+            runctl_call_wait([](void *) { video_input_apply(); }, nullptr);
     }
+
+    const auto size = centralWidget()->size();
+#ifdef HAS_COLOR_SCHEME_HINT
+    util::applyColorScheme();
 #endif
-    config_save();
+    /* After the color scheme, which the default style may depend on */
+    util::applyStyle();
+
+    Preferences::loadTranslators(QCoreApplication::instance());
+    Preferences::reloadStrings();
+    ui->retranslateUi(this);
+    QString vmname(vm_name);
+    if (vmname.at(vmname.size() - 1) == '"' || vmname.at(vmname.size() - 1) == '\'')
+        vmname.truncate(vmname.size() - 1);
+    setWindowTitle(QString("%1 - %2 %3").arg(vmname, EMU_NAME, EMU_VERSION_FULL));
+    QString msg = status->getMessage();
+    status.reset(new MachineStatus(this));
+    refreshMediaMenu();
+    status->message(msg);
+    connect(this, &MainWindow::updateStatusBarTip, status.get(), &MachineStatus::updateTip);
+    connect(this, &MainWindow::statusBarMessage, status.get(), &MachineStatus::message, Qt::QueuedConnection);
+
+    /* Keep the size of the screen while the menus and the status bar change. */
+    QTimer::singleShot(200, this, [this, size] () {
+        if (video_fullscreen || isMaximized())
+            return;
+        centralWidget()->setFixedSize(size);
+        QApplication::processEvents();
+        /* Only preserve the viewport while relaying out the translated UI.
+           The outer window constrains fixed modes; the viewport must still
+           be able to follow the guest's next resolution change. */
+        centralWidget()->setFixedSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+        /* A style can change the menu and tool bar heights. Resize the
+           outer window to keep the display size unchanged. */
+        if (vid_resize != 1) {
+            emit resizeContents(vid_resize == 2 ? fixed_size_x : ui->stackedWidget->monitor()->mon_scrnsz_x,
+                                vid_resize == 2 ? fixed_size_y : ui->stackedWidget->monitor()->mon_scrnsz_y);
+        } else {
+            const int barsHeight = menuBar()->height()
+                + (statusBar()->height() * !hide_status_bar)
+                + (ui->toolBar->height() * !hide_tool_bar);
+            resize(size.width(), size.height() + barsHeight);
+        }
+    });
+
+    updateShortcuts();
+    updateMouseStrings();
 }
 
 void
@@ -2594,17 +3366,24 @@ MainWindow::changeEvent(QEvent *event)
         auto size = this->centralWidget()->size();
         QApplication::setFont(Preferences::getUIFont());
         processEventsOnlyWhenPausedOrModal();
-        main_window->centralWidget()->setFixedSize(size);
-        processEventsOnlyWhenPausedOrModal();
-        if (vid_resize == 1) {
+        if (!isFullScreen() && !isMaximized()) {
+            main_window->centralWidget()->setFixedSize(size);
+            processEventsOnlyWhenPausedOrModal();
             main_window->centralWidget()->setFixedSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
         }
     }
 #endif
     QWidget::changeEvent(event);
     if (isVisible()) {
-        monitor_settings[0].mon_window_maximized = isMaximized();
+        monitor_primary_settings.mon_window_maximized = isMaximized();
         config_save();
+    }
+    /* The renderer can get its resize event before the window reports being
+       maximized, so redo the stretch mode once the state is known. */
+    if (event->type() == QEvent::WindowStateChange) {
+        const auto widget = ui->stackedWidget->currentWidget();
+        if (widget)
+            ui->stackedWidget->onResize(widget->width(), widget->height());
     }
 }
 
@@ -2621,15 +3400,15 @@ MainWindow::on_actionRenderer_options_triggered()
         if (dlg->exec() == QDialog::Accepted) {
             if (ui->stackedWidget->reloadRendererOption()) {
                 ui->stackedWidget->switchRenderer(static_cast<RendererStack::Renderer>(vid_api));
-                if (show_second_monitors) {
-                    for (int i = 1; i < MONITORS_NUM; i++) {
-                        if (renderers[i] && renderers[i]->reloadRendererOption() && renderers[i]->hasOptions()) {
+                {
+                    for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
+                        if (renderers[i] && renderers[i]->wantsWindowShown() && renderers[i]->reloadRendererOption() && renderers[i]->hasOptions()) {
                             ui->stackedWidget->switchRenderer(static_cast<RendererStack::Renderer>(vid_api));
                         }
                     }
                 }
             } else
-                for (int i = 1; i < MONITORS_NUM; i++) {
+                for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
                     if (renderers[i] && renderers[i]->hasOptions())
                         renderers[i]->reloadOptions();
                 }
@@ -2637,9 +3416,9 @@ MainWindow::on_actionRenderer_options_triggered()
         } else if (reload_renderers && ui->stackedWidget->reloadRendererOption()) {
             reload_renderers = false;
             ui->stackedWidget->switchRenderer(static_cast<RendererStack::Renderer>(vid_api));
-            if (show_second_monitors) {
-                for (int i = 1; i < MONITORS_NUM; i++) {
-                    if (renderers[i]) {
+            {
+                for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
+                    if (renderers[i] && renderers[i]->wantsWindowShown()) {
                         renderers[i]->switchRenderer(static_cast<RendererStack::Renderer>(vid_api));
                     }
                 }
@@ -2649,10 +3428,139 @@ MainWindow::on_actionRenderer_options_triggered()
 }
 
 void
-MainWindow::on_actionMCA_devices_triggered()
+MainWindow::on_actionBus_devices_triggered()
 {
-    if (const auto dlg = new MCADeviceList(this))
-        dlg->exec();
+    BusDeviceList dialog(this);
+    dialog.exec();
+}
+
+void
+MainWindow::on_actionMemory_viewer_triggered()
+{
+    /* One viewer at a time: it owns the debugger while it is open. */
+    static QPointer<MemoryViewer> viewer;
+
+    if (!viewer) {
+        viewer = new MemoryViewer(this);
+        viewer->show();
+    }
+    viewer->raise();
+    viewer->activateWindow();
+}
+
+QScreen *
+MainWindow::hostScreenForMonitor(int id) const
+{
+    const auto screens = QGuiApplication::screens();
+#ifdef Q_OS_WINDOWS
+    /* Windows numbers its displays in their device names, "\\.\DISPLAYn",
+       which need not follow the order Qt lists them in. */
+    for (auto *screen : screens) {
+        const QString name   = screen->name();
+        const int     at     = name.lastIndexOf(QStringLiteral("DISPLAY"), -1, Qt::CaseInsensitive);
+        bool          number = false;
+        if (at >= 0 && name.mid(at + 7).toInt(&number) == id + 1 && number)
+            return screen;
+    }
+#endif
+    return (id >= 0 && id < screens.size()) ? screens[id] : nullptr;
+}
+
+void
+MainWindow::updateSecondaryFullscreen()
+{
+    const bool fullscreen = video_fullscreen && isFullScreen();
+    auto      *mainScreen = util::screenOfWidget(this);
+
+    for (int slot = 1; slot < static_cast<int>(renderers.size()); slot++) {
+        auto *window = renderers[slot].get();
+        if (!window)
+            continue;
+
+        /* Monitor n goes to host screen n, unless that is the main window's
+           screen or the host has fewer screens: then it stays a window. */
+        QScreen *screen = nullptr;
+        if (fullscreen && window->wantsWindowShown() && window->monitor() && !window->isHidden())
+            screen = hostScreenForMonitor(video_monitor_id(window->monitor()));
+        if (screen == mainScreen)
+            screen = nullptr;
+
+        if (screen) {
+            window->enterHostFullscreen(screen);
+        } else if (window->isHostFullscreen()) {
+            window->leaveHostFullscreen();
+            if (auto *monitor = window->monitor(); monitor && vid_resize == 0)
+                emit resizeContentsMonitor(monitor->mon_scrnsz_x, monitor->mon_scrnsz_y, video_monitor_id(monitor));
+        }
+    }
+}
+
+void
+MainWindow::showSecondaryWindow(RendererStack *window, bool shown)
+{
+    if (!window)
+        return;
+
+    if (shown) {
+        if (window->isVisible())
+            return;
+        window->show();
+        const auto &settings = *window->windowSettings();
+        if (window_remember && (settings.mon_window_w > 0) && (settings.mon_window_h > 0)) {
+            window->setGeometry(settings.mon_window_x < 120 ? 120 : settings.mon_window_x,
+                                settings.mon_window_y < 120 ? 120 : settings.mon_window_y,
+                                settings.mon_window_w > 2048 ? 2048 : settings.mon_window_w,
+                                settings.mon_window_h > 2048 ? 2048 : settings.mon_window_h);
+        }
+        window->switchRenderer(static_cast<RendererStack::Renderer>(vid_api));
+        window->setMouseTracking(true);
+        window->show();
+        return;
+    }
+
+    /* A window going away cannot keep the pointer. */
+    if (mouse_capture && captureRenderer == window)
+        emit setMouseCapture(false);
+    if (window->isVisible() && window_remember) {
+        auto &settings        = *window->windowSettings();
+        settings.mon_window_w = window->windowedGeometry().width();
+        settings.mon_window_h = window->windowedGeometry().height();
+        settings.mon_window_x = window->windowedGeometry().x();
+        settings.mon_window_y = window->windowedGeometry().y();
+    }
+    window->hide();
+}
+
+void
+MainWindow::setSecondaryWindowHidden(RendererStack *window, bool hidden)
+{
+    if (!window || !window->windowSettings())
+        return;
+
+    window->windowSettings()->mon_window_hidden = hidden ? 1 : 0;
+    showSecondaryWindow(window, window->wantsWindowShown());
+    if (video_fullscreen)
+        updateSecondaryFullscreen();
+    config_save();
+}
+
+void
+MainWindow::updateSecondaryMonitorsMenu()
+{
+    auto *menu = ui->menuSecondary_monitors;
+    menu->clear();
+    for (int slot = 1; slot < static_cast<int>(renderers.size()); slot++) {
+        const auto *window = renderers[slot].get();
+        if (!window || !window->monitor() || !window->windowSettings())
+            continue;
+        /* Named after what the window shows now: with the main window
+           showing this monitor, its window shows the primary one. */
+        auto *action = menu->addAction(RendererStack::monitorName(window->monitor()));
+        action->setData(slot);
+        action->setCheckable(true);
+        action->setChecked(!window->windowSettings()->mon_window_hidden);
+    }
+    menu->setEnabled(show_second_monitors && !menu->isEmpty());
 }
 
 void
@@ -2660,36 +3568,13 @@ MainWindow::on_actionShow_non_primary_monitors_triggered()
 {
     show_second_monitors = static_cast<int>(ui->actionShow_non_primary_monitors->isChecked());
 
-    if (show_second_monitors) {
-        for (int monitor_index = 1; monitor_index < MONITORS_NUM; monitor_index++) {
-            const auto &secondaryRenderer = renderers[monitor_index];
-            if (!renderers[monitor_index])
-                continue;
-            secondaryRenderer->show();
-            if (window_remember) {
-                secondaryRenderer->setGeometry(monitor_settings[monitor_index].mon_window_x < 120 ? 120 : monitor_settings[monitor_index].mon_window_x,
-                                               monitor_settings[monitor_index].mon_window_y < 120 ? 120 : monitor_settings[monitor_index].mon_window_y,
-                                               monitor_settings[monitor_index].mon_window_w > 2048 ? 2048 : monitor_settings[monitor_index].mon_window_w,
-                                               monitor_settings[monitor_index].mon_window_h > 2048 ? 2048 : monitor_settings[monitor_index].mon_window_h);
-            }
-            ui->stackedWidget->switchRenderer(static_cast<RendererStack::Renderer>(vid_api));
-            secondaryRenderer->switchRenderer(static_cast<RendererStack::Renderer>(vid_api));
-            secondaryRenderer->show();
-        }
-    } else {
-        for (int monitor_index = 1; monitor_index < MONITORS_NUM; monitor_index++) {
-            auto &secondaryRenderer = renderers[monitor_index];
-            if (!renderers[monitor_index])
-                continue;
-            secondaryRenderer->hide();
-            if (window_remember && renderers[monitor_index]) {
-                monitor_settings[monitor_index].mon_window_w = renderers[monitor_index]->geometry().width();
-                monitor_settings[monitor_index].mon_window_h = renderers[monitor_index]->geometry().height();
-                monitor_settings[monitor_index].mon_window_x = renderers[monitor_index]->geometry().x();
-                monitor_settings[monitor_index].mon_window_y = renderers[monitor_index]->geometry().y();
-            }
-        }
+    for (int slot = 1; slot < static_cast<int>(renderers.size()); slot++) {
+        if (renderers[slot])
+            showSecondaryWindow(renderers[slot].get(), renderers[slot]->wantsWindowShown());
     }
+    updateSecondaryMonitorsMenu();
+    if (video_fullscreen)
+        updateSecondaryFullscreen();
     config_save();
 }
 
@@ -2715,7 +3600,7 @@ MainWindow::on_actionApply_fullscreen_stretch_mode_when_maximized_triggered(bool
     const auto widget = ui->stackedWidget->currentWidget();
     ui->stackedWidget->onResize(widget->width(), widget->height());
 
-    for (int i = 1; i < MONITORS_NUM; i++) {
+    for (int i = 1; i < static_cast<int>(renderers.size()); i++) {
         if (renderers[i])
             renderers[i]->onResize(renderers[i]->width(), renderers[i]->height());
     }
@@ -2736,6 +3621,7 @@ MainWindow::on_actionMouse_triggered()
 {
     mouse_input_mode         = 0;
     mouse_input_mode_initial = 0;
+    updateMouseStrings();
     config_save();
 }
 
@@ -2744,6 +3630,7 @@ MainWindow::on_actionTablet_triggered()
 {
     mouse_input_mode         = 1;
     mouse_input_mode_initial = 1;
+    updateMouseStrings();
     config_save();
 }
 
@@ -2752,6 +3639,7 @@ MainWindow::on_actionTablet_Crosshair_triggered()
 {
     mouse_input_mode         = 2;
     mouse_input_mode_initial = 2;
+    updateMouseStrings();
     config_save();
 }
 
@@ -2765,21 +3653,13 @@ MainWindow::on_actionPen_triggered()
 void
 MainWindow::on_actionACPI_Shutdown_triggered()
 {
-    if (acpi_enabled) {
-        acpi_pwrbut_pressed = 1;
-        return;
-    }
+    runctl_call_wait([](void *) { machine_power_button_press(); }, nullptr);
+}
 
-    if (device_has_power_button()) {
-        const int was_paused = dopause;
-        plat_pause(1); /* Wait for CPU acknowledgement before changing device state. */
-        device_power_button();
-        plat_pause(was_paused);
-        return;
-    }
-
-    /* Without a soft-power method the only way to power the machine off is to
-     * stop the emulator: a hard power off is equivalent to exiting 86Box. */
+/* A hard power off is equivalent to exiting 86Box. */
+void
+MainWindow::on_actionPower_off_triggered()
+{
     if (confirm_exit && confirm_exit_cmdl) {
         QMessageBox questionbox(QMessageBox::Icon::Warning, EMU_NAME, tr("Powering off the emulated machine may cause data loss. Are you sure you want to continue?"), QMessageBox::Yes | QMessageBox::No, this);
         questionbox.setDefaultButton(QMessageBox::No);

@@ -1,6 +1,8 @@
 #ifndef SOUND_SND_SB_DSP_H
 #define SOUND_SND_SB_DSP_H
 
+#include <86box/midi.h>
+
 #include <86box/fifo.h>
 
 /*Sound Blaster Clones, for quirks*/
@@ -32,10 +34,6 @@
 #define IS_AZTECH(dsp)     ((dsp)->sb_subtype == SB_SUBTYPE_CLONE_AZT2320_0X13 || (dsp)->sb_subtype == SB_SUBTYPE_CLONE_AZT2316R_0X12 || (dsp)->sb_subtype == SB_SUBTYPE_CLONE_AZT2316A_0X11 || (dsp)->sb_subtype == SB_SUBTYPE_CLONE_AZT1605_0X0C || (dsp)->sb_subtype == SB_SUBTYPE_CLONE_AZTPR16_0X09) /* check for future AZT cards here */
 #define AZTECH_EEPROM_SIZE 36
 
-/* MediaVision related */
-#define IS_MV201(dsp)  ((dsp)->sb_subtype == SB_SUBTYPE_MVD201)
-#define IS_MV1216(dsp) ((dsp)->sb_subtype == SB_SUBTYPE_MVD1216)
-
 typedef struct sb_dsp_t {
     int   sb_type;
     int   sb_subtype; /* which clone */
@@ -64,6 +62,8 @@ typedef struct sb_dsp_t {
     int sb_16_dma_supported;
     int sb_16_dma_translate;
     int jazz16_16bit;
+    uint8_t jazz16_dma_cfg;
+    uint8_t jazz16_irq_cfg;
     int sb_pausetime;
     int (*dma_readb)(void *priv);
     int (*dma_readw)(void *priv);
@@ -116,6 +116,7 @@ typedef struct sb_dsp_t {
 
     int sbleftright;
     int sbleftright_default;
+    int sbleftrighti;
 
     int     sbreset;
     uint8_t sbreaddat;
@@ -134,6 +135,7 @@ typedef struct sb_dsp_t {
 
     uint8_t sb_has_real_opl;
 
+    uint8_t asp_disabled; /* Optional socket unpopulated; old devices default to present. */
     uint8_t sb_asp_regs[256];
     uint8_t sb_asp_mode;
 
@@ -150,15 +152,23 @@ typedef struct sb_dsp_t {
     pc_timer_t output_timer;
     pc_timer_t input_timer;
 
+    /* Output before the current output transfer, and its samples so far. */
+    int16_t out_prev;
+    int16_t out_prev_l;
+    int16_t out_prev_r;
+    int     out_count;
+
     double sblatcho;
     double sblatchi;
 
     uint16_t sb_addr;
 
     int stereo;
+    int stereoi;
 
     int asp_data_len;
 
+    midi_tx_t  midi_tx;
     pc_timer_t wb_timer;
     int        wb_full;
 
@@ -169,9 +179,27 @@ typedef struct sb_dsp_t {
 
     int     record_pos_read;
     int     record_pos_write;
-    int16_t record_buffer[0xFFFF];
+    int     record_pos_write_mic;
+    int     record_phase_mic;
+    int     record_denom_mic;
+    int     record_rate_mic;
+    int32_t record_prev_l_mic;
+    int32_t record_prev_r_mic;
+    int     record_prev_valid_mic;
+    int     record_aa_active_mic;
+    double  record_aa_b0_mic;
+    double  record_aa_b1_mic;
+    double  record_aa_b2_mic;
+    double  record_aa_a1_mic;
+    double  record_aa_a2_mic;
+    double  record_aa_z1_mic[2];
+    double  record_aa_z2_mic[2];
+    int16_t record_buffer[0x10000];
     int16_t buffer[SOUNDBUFLEN * 2];
     int     pos;
+
+    const int *clock; /* NULL: the shared stream clock */
+    double     rate_latch; /* Output period last passed on to the host source */
 
     uint8_t azt_eeprom[AZTECH_EEPROM_SIZE]; /* the eeprom in the Aztech cards is attached to the DSP */
 
@@ -181,10 +209,27 @@ typedef struct sb_dsp_t {
     uint8_t  ess_reload_len;
     uint32_t ess_dma_counter;
     uint8_t  ess_input_gain;
+    uint8_t  ess_input_gain_l;
+    uint8_t  ess_input_gain_r;
 
     /* IRQ status flags (0x22C) */
     uint8_t  ess_irq_generic;
     uint8_t  ess_irq_dmactr;
+    uint8_t  ess_irq_fifohe;
+
+    /* the Audio 1 FIFO as seen by Extended mode programmed I/O (Audio_Base+Fh). While
+       it is in use the DMA hooks point at it, the card's own ones saved here. */
+    uint8_t  ess_fifo[256];
+    uint8_t  ess_fifo_rp;
+    uint8_t  ess_fifo_wp;
+    uint16_t ess_fifo_count;
+    uint8_t  ess_fifo_he;
+    uint8_t  ess_pio;
+    int    (*ess_pio_saved_readb)(void *priv);
+    int    (*ess_pio_saved_readw)(void *priv);
+    int    (*ess_pio_saved_writeb)(void *priv, uint8_t val);
+    int    (*ess_pio_saved_writew)(void *priv, uint16_t val);
+    void    *ess_pio_saved_priv;
 
     /* ESPCM */
     fifo64_t *espcm_fifo;
@@ -221,6 +266,18 @@ typedef struct sb_dsp_t {
     mpu_t *mpu;
 } sb_dsp_t;
 
+static inline int
+IS_MV201(const sb_dsp_t *dsp)
+{
+    return dsp->sb_subtype == SB_SUBTYPE_MVD201;
+}
+
+static inline int
+IS_MV1216(const sb_dsp_t *dsp)
+{
+    return dsp->sb_subtype == SB_SUBTYPE_MVD1216;
+}
+
 extern void sb_dsp_input_msg(void *priv, uint8_t *msg, uint32_t len);
 
 extern int  sb_dsp_input_sysex(void *priv, uint8_t *buffer, uint32_t len, int abort);
@@ -231,6 +288,7 @@ extern void sb_dsp_set_mpu(sb_dsp_t *dsp, mpu_t *src_mpu);
 
 extern void sb_dsp_init(sb_dsp_t *dsp, int type, int subtype, void *parent);
 extern void sb_dsp_close(sb_dsp_t *dsp);
+extern void sb_doreset(sb_dsp_t *dsp);
 
 extern void sb_dsp_setirq(sb_dsp_t *dsp, int irq);
 extern void sb_dsp_setdma8(sb_dsp_t *dsp, int dma);
@@ -240,6 +298,8 @@ extern void sb_dsp_setdma16_enabled(sb_dsp_t *dsp, int enabled);
 extern void sb_dsp_setdma16_supported(sb_dsp_t *dsp, int supported);
 extern void sb_dsp_setdma16_translate(sb_dsp_t *dsp, int translate);
 extern void sb_dsp_setaddr(sb_dsp_t *dsp, uint16_t addr);
+extern uint8_t sb_read(uint16_t addr, void *priv);
+extern void    sb_write(uint16_t addr, uint8_t val, void *priv);
 
 extern void sb_dsp_speed_changed(sb_dsp_t *dsp);
 

@@ -16,13 +16,20 @@
 #
 
 add_library(hdd OBJECT
+    fat_image.c
     hdd.c
+    hdd_file_io.c
     hdd_image.c
     hdd_table.c
+    qcow2.c
+    qcow2_bitmap.c
+    qcow2_meta.c
+    qcow2_open.c
     hdc.c
     hdc_st506_xt.c
     hdc_st506_at.c
     hdc_st506_mca.c
+    hdc_st506_wd10.c
     hdc_xta.c
     hdc_xta_ps1.c
     hdc_esdi_at.c
@@ -31,8 +38,10 @@ add_library(hdd OBJECT
     hdc_ide.c
     hdc_ide_ali5213.c
     hdc_ide_opti611.c
+    hdc_ide_qd6500.c
     hdc_ide_cmd640.c
     hdc_ide_cmd646.c
+    hdc_ide_pdc202xx.c
     hdc_ide_hpt366.c
     hdc_ide_pc87410.c
     hdc_ide_rz1000.c
@@ -40,11 +49,32 @@ add_library(hdd OBJECT
     hdc_ide_um8673f.c
     hdc_ide_w83769f.c
     hdd_audio.c
+    # NEC PC-9801-27 SASI & PC-98 onboard IDE interfaces
+    pc98_sasi.c
+    pc98_hdi_import.c
+    hdc_pc98_sasi.c
+    hdc_ide_pc9821ap.c
+    # Mindset hard disk module
+    hdc_mindset_sasi.c
 )
+
+# QCOW2 compressed clusters use deflate or zstd. Both libraries are already
+# required by the CD-ROM image code (libchdr).
+find_package(ZLIB REQUIRED)
+target_link_libraries(hdd ZLIB::ZLIB)
+if(NOT TARGET zstd::zstd)
+    list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../cdrom/libchdr/cmake")
+    find_package(zstd MODULE QUIET)
+endif()
+if(TARGET zstd::zstd)
+    target_compile_definitions(hdd PRIVATE QCOW2_HAVE_ZSTD)
+    target_link_libraries(hdd zstd::zstd)
+endif()
 
 add_library(rdisk OBJECT rdisk.c)
 
 add_library(mo OBJECT mo.c)
+add_library(md OBJECT md.c)
 
 add_subdirectory(minivhd)
 target_link_libraries(86Box minivhd)

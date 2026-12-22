@@ -40,6 +40,7 @@ extern const device_config_t cga_config[]; /* defined in vid_cga.c */
 #include <86box/vid_cga_comp.h>
 #include <86box/cli.h>
 #include <86box/plat_unused.h>
+#include "xtce_86box.h"
 
 /*
  * Current bugs:
@@ -52,6 +53,23 @@ extern const device_config_t cga_config[]; /* defined in vid_cga.c */
 
 #define COMPOSITE_OLD 0
 #define COMPOSITE_NEW 1
+
+/*
+ * Display Enhancement Board (GO329, the AT&T PC 6300 DEB), from the AT&T PC 6300 PLUS
+ * Hardware Reference Manual pp. 4-76..4-110 and AT&T's DEDRIVER.DEV. Three more 32K
+ * bit planes at A0000-B7FFF; with the VDC's own plane at B8000 they address a 256 x
+ * 4-bit look-up table. 3DDh selects what a write to 3DFh reaches.
+ */
+#define DEB_ADDR_MODE       0x01 /* 3DFh writes the mode control register */
+#define DEB_ADDR_LUT        0x02 /* 3DFh writes the LUT or its address counter */
+
+#define DEB_MODE_LUTOUT     0x01 /* LUT drives the monitor; clear = transparent */
+#define DEB_MODE_COUNT_RUN  0x02 /* -LUTCOUNTLD: clear = a LUT-port write loads the counter */
+#define DEB_MODE_LITTLE     0x08 /* LITTLEBIT: only the low 4 LUT address bits */
+#define DEB_MODE_16COLOR    0x10 /* LUTSEL: 16-colour graphics; clear = overlay */
+#define DEB_MODE_400LINE    0x20 /* OLIB: no line pairing */
+#define DEB_MODE_ENHANID    0x40 /* EXPID bits report the DEB's display */
+#define DEB_MODE_VIDEO      0x80 /* EVIDE: clear = LUT output forced to black */
 
 static video_timings_t timing_ogc = { .type = VIDEO_ISA, .write_b = 8, .write_w = 16, .write_l = 32, .read_b = 8, .read_w = 16, .read_l = 32 };
 
@@ -107,6 +125,26 @@ ogc_out(uint16_t addr, uint8_t val, void *priv)
             }
             break;
 
+        /* bit 2 (the DEB's own 6845 at 3DBh/3DCh) is ignored; the driver programs
+           it like the VDC's, and the scanout assumes that. */
+        case 0x3dd:
+            if (ogc->deb_vram)
+                ogc->deb_addr = val & 0x07;
+            break;
+
+        case 0x3df:
+            if (!ogc->deb_vram)
+                break;
+            if (ogc->deb_addr & DEB_ADDR_MODE)
+                ogc->deb_mode = val;
+            if (ogc->deb_addr & DEB_ADDR_LUT) {
+                if (ogc->deb_mode & DEB_MODE_COUNT_RUN)
+                    ogc->deb_lut[ogc->deb_lut_ptr++] = val & 0x0f;
+                else
+                    ogc->deb_lut_ptr = val;
+            }
+            break;
+
         default:
             break;
     }
@@ -129,7 +167,8 @@ ogc_in(uint16_t addr, void *priv)
         case 0x3d5:
         case 0x3da:
             /*
-             * bits 6-7: 3 = no DEB expansion board installed
+             * bits 6-7: 3 = no DEB expansion board installed, 0 = DEB
+             *           (with ENHANID set, the DEB display's ID instead)
              * bits 4-5: 2 color, 3 mono
              * bit 3: high during 1st half of vertical retrace in character mode (CCA standard)
              * bit 2: lightpen switch (CGA standard)
@@ -138,9 +177,13 @@ ogc_in(uint16_t addr, void *priv)
              */
             ret = cga_in(addr, &ogc->cga);
             if (addr == 0x3da) {
-                ret = ret | 0xe0;
+                ret = (ret & 0x1f) | 0x20;
                 if (ogc->mono_display)
                     ret = ret | 0x10;
+                if (!ogc->deb_vram)
+                    ret = ret | 0xc0;
+                else if (ogc->deb_mode & DEB_MODE_ENHANID)
+                    ret = ret | (ogc->mono_display ? 0xc0 : 0x80);
             }
             break;
 
@@ -159,7 +202,7 @@ ogc_waitstates(UNUSED(void *priv))
 
     ws = ws_array[cycles & 0xf];
 
-    if (is_nec)
+    if (is_nec && !xtce_active())
         sub_cycles_vx0(ws);
     else
         sub_cycles(ws);
@@ -200,6 +243,69 @@ ogc_read(uint32_t addr, void *priv)
     return (ogc->cga.vram[addr & 0x7FFF]);
 }
 
+/* Planes 0, 1, 2 at A0000, A8000, B0000; the VDC's B8000 plane is plane 3. */
+static void
+deb_write(uint32_t addr, uint8_t val, void *priv)
+{
+    ogc_t *ogc = (ogc_t *) priv;
+
+    ogc->deb_vram[addr - 0xa0000] = val;
+    ogc_waitstates(ogc);
+}
+
+static uint8_t
+deb_read(uint32_t addr, void *priv)
+{
+    ogc_t *ogc = (ogc_t *) priv;
+
+    ogc_waitstates(ogc);
+    return ogc->deb_vram[addr - 0xa0000];
+}
+
+/*
+ * Pass one drawn VDC line through the LUT (pp. 4-100..4-104). y counts raster lines
+ * from the top: the 6845 line doubled by lineff, which is also how mode 40h banks its
+ * 4 x 8K, so the DEB planes line up with the VDC plane in the 16-colour mode.
+ */
+static void
+deb_line(ogc_t *ogc, int width)
+{
+    uint32_t     *p      = &ogc->cga.monitor->target_buffer->line[ogc->cga.displine][8];
+    const int     n      = (ogc->cga.vc * (ogc->cga.crtc[CGA_CRTC_MAX_SCANLINE_ADDR] + 1)) + ogc->cga.scanline;
+    const int     y      = (n << 1) | ogc->lineff;
+    const int     blink1 = (ogc->cga.cgablink >> 3) & 1; /* period 16 frames */
+    const int     blink2 = (ogc->cga.cgablink >> 4) & 1; /* twice that */
+    const uint8_t mode   = ogc->deb_mode;
+    uint32_t      base;
+
+    if (mode & DEB_MODE_400LINE)
+        base = ((y & 3) << 13) + ((y >> 2) * 80);
+    else /* line pairing; PAGESEL picks the second 16K */
+        base = (((y >> 1) & 1) << 13) + ((y >> 2) * 80) + ((ogc->ctrl_3de & 0x08) ? 0x4000 : 0);
+
+    for (int x = 0; x < width; x++) {
+        const uint32_t a   = (base + (x >> 3)) & 0x7fff;
+        const int      bit = 7 - (x & 7);
+        const uint8_t  vdc = (p[x] - 16) & 0x0f; /* IRGB */
+        uint8_t        deb = ((ogc->deb_vram[a] >> bit) & 1) |
+                             (((ogc->deb_vram[0x8000 + a] >> bit) & 1) << 1) |
+                             (((ogc->deb_vram[0x10000 + a] >> bit) & 1) << 2);
+        uint8_t        lut;
+
+        if (mode & DEB_MODE_16COLOR) /* BLINK1 BLINK2 RA0 PAT1 B P2 P1 P0 */
+            lut = (blink1 << 7) | (blink2 << 6) | ((y & 1) << 5) | ((x & 1) << 4) | ((vdc & 1) << 3) | deb;
+        else /* overlay: BLINK1 H G R B P2 P1 P0 */
+            lut = (blink1 << 7) | ((vdc & 8) << 3) | ((vdc & 2) << 4) | ((vdc & 4) << 2) | ((vdc & 1) << 3) | deb;
+        if (mode & DEB_MODE_LITTLE)
+            lut &= 0x0f;
+
+        /* The LUT drives B, R, G, H (D0-D3): red and green are swapped against IRGB,
+           which is why DEDRIVER.DEV writes green as 4 and red as 2. */
+        deb = (mode & DEB_MODE_VIDEO) ? ogc->deb_lut[lut] : 0;
+        p[x] = (deb & 0x09) | ((deb & 0x02) << 1) | ((deb & 0x04) >> 1) | 16;
+    }
+}
+
 void
 ogc_poll(void *priv)
 {
@@ -220,10 +326,14 @@ ogc_poll(void *priv)
     int      blink     = 0;
     int      underline = 0;
 
+    /* Bind the monitor macros to this card's own display. */
+
+
     // Composite color appears dark blue
 
-    /* graphic mode and not mode 40h */
-    if (!(ogc->ctrl_3de & 0x1 || !(ogc->cga.cgamode & CGA_MODE_FLAG_GRAPHICS))) {
+    /* graphic mode and not mode 40h; under the DEB's LUT, 640x200 stays here, line-doubled */
+    if ((ogc->cga.cgamode & CGA_MODE_FLAG_GRAPHICS) && !(ogc->ctrl_3de & 0x1) &&
+        !(ogc->deb_vram && (ogc->deb_mode & DEB_MODE_LUTOUT) && (ogc->cga.cgamode & CGA_MODE_FLAG_HIGHRES_GRAPHICS))) {
         /* standard cga mode */
         cga_poll(&ogc->cga);
         return;
@@ -239,14 +349,14 @@ ogc_poll(void *priv)
             if (ogc->cga.cgadispon) {
                 if (ogc->cga.displine < ogc->cga.firstline) {
                     ogc->cga.firstline = ogc->cga.displine;
-                    video_wait_for_buffer();
+                    video_wait_for_buffer_monitor(ogc->cga.monitor);
                 }
                 ogc->cga.lastline = ogc->cga.displine;
                 /* 80-col */
                 if (ogc->cga.cgamode & CGA_MODE_FLAG_HIGHRES) {
 #ifdef USE_CLI
                     if ((ogc->cga.displine % 8) == 0)
-                        cli_render_cga(ogc->cga.memaddr / ogc->cga.crtc[1], ogc->cga.crtc[9] & 0x1f,
+                        cli_render_cga(ogc->cga.monitor, ogc->cga.memaddr / ogc->cga.crtc[1], ogc->cga.crtc[9] & 0x1f,
                                 ogc->cga.crtc[1], 1,
                                 ogc->cga.charbuffer, 0, sizeof(ogc->cga.charbuffer) - 1, 1,
                                 ogc->cga.cgamode & 0x08, ogc->cga.cgamode & 0x20,
@@ -291,13 +401,13 @@ ogc_poll(void *priv)
                         if (underline && (ogc->cga.scanline == 7)) {
                             /* for each pixel in character width */
                             for (c = 0; c < 8; c++)
-                                buffer32->line[ogc->cga.displine][(x << 3) + c + 8] = mdaattr[attr][blink][1];
+                                ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 3) + c + 8] = mdaattr[attr][blink][1];
                         } else if (drawcursor) {
                             for (c = 0; c < 8; c++)
-                                buffer32->line[ogc->cga.displine][(x << 3) + c + 8] = cols[(fontdatm[chr][((ogc->cga.scanline & 7) << 1) | ogc->lineff] & (1 << (c ^ 7))) ? 1 : 0] ^ 15;
+                                ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 3) + c + 8] = cols[(fontdatm[chr][((ogc->cga.scanline & 7) << 1) | ogc->lineff] & (1 << (c ^ 7))) ? 1 : 0] ^ 15;
                         } else {
                             for (c = 0; c < 8; c++)
-                                buffer32->line[ogc->cga.displine][(x << 3) + c + 8] = cols[(fontdatm[chr][((ogc->cga.scanline & 7) << 1) | ogc->lineff] & (1 << (c ^ 7))) ? 1 : 0];
+                                ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 3) + c + 8] = cols[(fontdatm[chr][((ogc->cga.scanline & 7) << 1) | ogc->lineff] & (1 << (c ^ 7))) ? 1 : 0];
                         }
 
                         ogc->cga.memaddr++;
@@ -307,7 +417,7 @@ ogc_poll(void *priv)
                 else if (!(ogc->cga.cgamode & CGA_MODE_FLAG_GRAPHICS)) {
 #ifdef USE_CLI
                     if ((ogc->cga.displine % 8) == 0)
-                        cli_render_cga(ogc->cga.memaddr / ogc->cga.crtc[1], ogc->cga.crtc[9] & 0x1f,
+                        cli_render_cga(ogc->cga.monitor, ogc->cga.memaddr / ogc->cga.crtc[1], ogc->cga.crtc[9] & 0x1f,
                                 ogc->cga.crtc[1], 1,
                                 ogc->cga.vram, ogc->cga.memaddr << 1, 0x3fff, 1,
                                 ogc->cga.cgamode & 0x08, ogc->cga.cgamode & 0x20,
@@ -348,13 +458,13 @@ ogc_poll(void *priv)
                         if (underline && (ogc->cga.scanline == 7)) {
                             /* for each pixel in character width */
                             for (c = 0; c < 8; c++)
-                                buffer32->line[ogc->cga.displine][(x << 4) + (c << 1) + 8] = buffer32->line[ogc->cga.displine][(x << 4) + (c << 1) + 1 + 8] = mdaattr[attr][blink][1];
+                                ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 4) + (c << 1) + 8] = ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 4) + (c << 1) + 1 + 8] = mdaattr[attr][blink][1];
                         } else if (drawcursor) {
                             for (c = 0; c < 8; c++)
-                                buffer32->line[ogc->cga.displine][(x << 4) + (c << 1) + 8] = buffer32->line[ogc->cga.displine][(x << 4) + (c << 1) + 1 + 8] = cols[(fontdatm[chr][((ogc->cga.scanline & 7) << 1) | ogc->lineff] & (1 << (c ^ 7))) ? 1 : 0] ^ 15;
+                                ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 4) + (c << 1) + 8] = ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 4) + (c << 1) + 1 + 8] = cols[(fontdatm[chr][((ogc->cga.scanline & 7) << 1) | ogc->lineff] & (1 << (c ^ 7))) ? 1 : 0] ^ 15;
                         } else {
                             for (c = 0; c < 8; c++)
-                                buffer32->line[ogc->cga.displine][(x << 4) + (c << 1) + 8] = buffer32->line[ogc->cga.displine][(x << 4) + (c << 1) + 1 + 8] = cols[(fontdatm[chr][((ogc->cga.scanline & 7) << 1) | ogc->lineff] & (1 << (c ^ 7))) ? 1 : 0];
+                                ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 4) + (c << 1) + 8] = ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 4) + (c << 1) + 1 + 8] = cols[(fontdatm[chr][((ogc->cga.scanline & 7) << 1) | ogc->lineff] & (1 << (c ^ 7))) ? 1 : 0];
                         }
 
                         ogc->cga.memaddr++;
@@ -366,7 +476,8 @@ ogc_poll(void *priv)
                         cols[0] = 0;
                         cols[1] = 15 + 16;
                     } else {
-                        dat2    = (ogc->cga.scanline & 1) * 0x2000;
+                        /* PAGESEL moves both the VDC and the DEB to the second 16K */
+                        dat2    = ((ogc->cga.scanline & 1) * 0x2000) + ogc->base;
                         cols[0] = 0;
                         cols[1] = (ogc->cga.cgacol & 15) + 16;
                     }
@@ -381,21 +492,24 @@ ogc_poll(void *priv)
                         ogc->cga.memaddr++;
 
                         for (c = 0; c < 16; c++) {
-#ifdef USE_CLI
-                            cli_render_gfx("OGC %dx%d");
-#endif
-                            buffer32->line[ogc->cga.displine][(x << 4) + c + 8] = cols[dat >> 15];
+                            ogc->cga.monitor->target_buffer->line[ogc->cga.displine][(x << 4) + c + 8] = cols[dat >> 15];
                             dat <<= 1;
                         }
                     }
                 }
+
+                if (ogc->deb_vram && (ogc->deb_mode & DEB_MODE_LUTOUT))
+                    deb_line(ogc, ogc->cga.crtc[CGA_CRTC_HDISP] << ((ogc->cga.cgamode & CGA_MODE_FLAG_HIGHRES) ? 3 : 4));
             } else {
                 /* ogc specific */
                 cols[0] = ((ogc->cga.cgamode & 0x12) == 0x12) ? 0 : (ogc->cga.cgacol & 15) + 16;
+                /* the DEB blanks outside the 6845's display enable */
+                if (ogc->deb_vram && (ogc->deb_mode & DEB_MODE_LUTOUT))
+                    cols[0] = 16;
                 if (ogc->cga.cgamode & CGA_MODE_FLAG_HIGHRES)
-                    hline(buffer32, 0, ogc->cga.displine, ((ogc->cga.crtc[CGA_CRTC_HDISP] << 3) + 16) << 2, cols[0]);
+                    hline(ogc->cga.monitor->target_buffer, 0, ogc->cga.displine, ((ogc->cga.crtc[CGA_CRTC_HDISP] << 3) + 16) << 2, cols[0]);
                 else
-                    hline(buffer32, 0, ogc->cga.displine, ((ogc->cga.crtc[CGA_CRTC_HDISP] << 4) + 16) << 2, cols[0]);
+                    hline(ogc->cga.monitor->target_buffer, 0, ogc->cga.displine, ((ogc->cga.crtc[CGA_CRTC_HDISP] << 4) + 16) << 2, cols[0]);
             }
 
             /* 80 columns */
@@ -404,8 +518,8 @@ ogc_poll(void *priv)
             else
                 x = (ogc->cga.crtc[CGA_CRTC_HDISP] << 4) + 16;
 
-            video_process_8(x, ogc->cga.displine);
-            video_lightpen_check_trigger_strobe(8, ogc->cga.displine * (ogc->cga.double_type ? 2 : 1), 0, ogc->cga.firstline + 8, 16. * (1. / (CGACONST / (cpuclock * (double) (1ULL << 32)))), ogc->cga.monitor_used);
+            video_process_8_monitor(x, ogc->cga.displine, ogc->cga.monitor);
+            video_lightpen_check_trigger_strobe(8, ogc->cga.displine * (ogc->cga.double_type ? 2 : 1), 0, ogc->cga.firstline + 8, 16. * (1. / (CGACONST / (cpuclock * (double) (1ULL << 32)))), ogc->cga.monitor);
 
             ogc->cga.scanline = scanline_old;
             if (ogc->cga.vc == ogc->cga.crtc[CGA_CRTC_VSYNC] && !ogc->cga.scanline)
@@ -415,7 +529,7 @@ ogc_poll(void *priv)
                 ogc->cga.displine = 0;
         } else {
             timer_advance_u64(&ogc->cga.timer, ogc->cga.dispontime);
-            video_lightpen_hsync();
+            video_lightpen_hsync(ogc->cga.monitor);
             if (ogc->cga.cgadispon)
                 ogc->cga.cgastat &= ~1;
             ogc->cga.linepos = 0;
@@ -477,7 +591,7 @@ ogc_poll(void *priv)
                     if (ogc->cga.vc == ogc->cga.crtc[CGA_CRTC_VSYNC]) {
                         ogc->cga.cgadispon = 0;
                         ogc->cga.displine  = 0;
-                        video_lightpen_vsync();
+                        video_lightpen_vsync(ogc->cga.monitor);
                         /* ogc specific */
                         ogc->cga.vsynctime = (ogc->cga.crtc[CGA_CRTC_HSYNC_WIDTH] >> 4) + 1;
                         if (ogc->cga.crtc[CGA_CRTC_VSYNC]) {
@@ -491,48 +605,48 @@ ogc_poll(void *priv)
                             ys_temp = (ogc->cga.lastline - ogc->cga.firstline);
 
                             if ((xs_temp > 0) && (ys_temp > 0)) {
-                                if (xsize < 64)
+                                if (ogc->cga.monitor->mon_xsize < 64)
                                     xs_temp = 656;
                                 /* ogc specific */
-                                if (ysize < 32)
+                                if (ogc->cga.monitor->mon_ysize < 32)
                                     ys_temp = 200;
                                 if (!enable_overscan)
                                     xs_temp -= 16;
 
-                                if ((ogc->cga.cgamode & CGA_MODE_FLAG_VIDEO_ENABLE) && ((xs_temp != xsize) || (ys_temp != ysize) || video_force_resize_get())) {
-                                    xsize = xs_temp;
-                                    ysize = ys_temp;
-                                    set_screen_size(xsize, ysize + (enable_overscan ? 16 : 0));
+                                if ((ogc->cga.cgamode & CGA_MODE_FLAG_VIDEO_ENABLE) && ((xs_temp != ogc->cga.monitor->mon_xsize) || (ys_temp != ogc->cga.monitor->mon_ysize) || video_force_resize_get_monitor(ogc->cga.monitor))) {
+                                    ogc->cga.monitor->mon_xsize = xs_temp;
+                                    ogc->cga.monitor->mon_ysize = ys_temp;
+                                    set_screen_size_monitor(ogc->cga.monitor->mon_xsize, ogc->cga.monitor->mon_ysize + (enable_overscan ? 16 : 0), ogc->cga.monitor);
 
-                                    if (video_force_resize_get())
-                                        video_force_resize_set(0);
+                                    if (video_force_resize_get_monitor(ogc->cga.monitor))
+                                        video_force_resize_set_monitor(0, ogc->cga.monitor);
                                 }
                                 /* ogc specific */
                                 if (enable_overscan) {
-                                    video_blit_memtoscreen(0, (ogc->cga.firstline - 8),
-                                                           xsize, (ogc->cga.lastline - ogc->cga.firstline) + 16);
+                                    video_blit_memtoscreen_monitor(0, (ogc->cga.firstline - 8),
+                                                           ogc->cga.monitor->mon_xsize, (ogc->cga.lastline - ogc->cga.firstline) + 16, ogc->cga.monitor);
                                 } else {
-                                    video_blit_memtoscreen(8, ogc->cga.firstline,
-                                                           xsize, (ogc->cga.lastline - ogc->cga.firstline));
+                                    video_blit_memtoscreen_monitor(8, ogc->cga.firstline,
+                                                           ogc->cga.monitor->mon_xsize, (ogc->cga.lastline - ogc->cga.firstline), ogc->cga.monitor);
                                 }
                             }
                             frames++;
 
-                            video_res_x = xsize;
-                            video_res_y = ysize;
+                            ogc->cga.monitor->mon_res_x = ogc->cga.monitor->mon_xsize;
+                            ogc->cga.monitor->mon_res_y = ogc->cga.monitor->mon_ysize;
                             /* 80-col */
                             if (ogc->cga.cgamode & CGA_MODE_FLAG_HIGHRES) {
-                                video_res_x /= 8;
-                                video_res_y /= (ogc->cga.crtc[CGA_CRTC_MAX_SCANLINE_ADDR] + 1) * 2;
-                                video_bpp = 0;
+                                ogc->cga.monitor->mon_res_x /= 8;
+                                ogc->cga.monitor->mon_res_y /= (ogc->cga.crtc[CGA_CRTC_MAX_SCANLINE_ADDR] + 1) * 2;
+                                ogc->cga.monitor->mon_bpp = 0;
                                 /* 40-col */
                             } else if (!(ogc->cga.cgamode & CGA_MODE_FLAG_GRAPHICS)) {
-                                video_res_x /= 16;
-                                video_res_y /= (ogc->cga.crtc[CGA_CRTC_MAX_SCANLINE_ADDR] + 1) * 2;
-                                video_bpp = 0;
+                                ogc->cga.monitor->mon_res_x /= 16;
+                                ogc->cga.monitor->mon_res_y /= (ogc->cga.crtc[CGA_CRTC_MAX_SCANLINE_ADDR] + 1) * 2;
+                                ogc->cga.monitor->mon_bpp = 0;
                             } else if (!(ogc->ctrl_3de & 1)) {
-                                video_res_y /= 2;
-                                video_bpp = 1;
+                                ogc->cga.monitor->mon_res_y /= 2;
+                                ogc->cga.monitor->mon_bpp = 1;
                             }
                         }
                         ogc->cga.firstline = 1000;
@@ -559,6 +673,7 @@ ogc_poll(void *priv)
             }
         }
     }
+
 }
 
 void
@@ -566,6 +681,7 @@ ogc_close(void *priv)
 {
     ogc_t *ogc = (ogc_t *) priv;
 
+    free(ogc->deb_vram);
     free(ogc->cga.vram);
     free(ogc);
 }
@@ -606,7 +722,6 @@ ogc_mdaattr_rebuild(void)
 /*
  * Missing features
  * - Composite video mode not working
- * - Optional EGC expansion board (which handles 640x400x16) not implemented
  */
 void *
 ogc_init(UNUSED(const device_t *info))
@@ -615,8 +730,10 @@ ogc_init(UNUSED(const device_t *info))
     int display_type;
 #endif
     ogc_t *ogc = (ogc_t *) calloc(1, sizeof(ogc_t));
+    ogc->cga.monitor = video_monitor_pending;
 
-    video_inform(VIDEO_FLAG_TYPE_CGA, &timing_ogc);
+    video_inform_card(NULL, &timing_ogc, VIDEO_FLAG_TYPE_CGA, ogc->cga.monitor);
+
 
     video_load_font("roms/video/ogc/ogc graphics board go380 258 pqbq.bin", FONT_FORMAT_PC200, LOAD_FONT_NO_OFFSET);
 
@@ -637,10 +754,18 @@ ogc_init(UNUSED(const device_t *info))
                     ogc_write, NULL, NULL, NULL, 0, ogc);
     io_sethandler(0x03d0, 16, ogc_in, NULL, NULL, ogc_out, NULL, NULL, ogc);
 
-    overscan_x = overscan_y = 16;
+    /* Powers up transparent (mode 0), so it shows the VDC until a driver enables it. */
+    if (device_get_config_int("deb")) {
+        ogc->deb_vram = calloc(1, 0x18000);
+        mem_mapping_add(&ogc->deb_mapping, 0xa0000, 0x18000,
+                        deb_read, NULL, NULL,
+                        deb_write, NULL, NULL, NULL, 0, ogc);
+    }
+
+    ogc->cga.monitor->mon_overscan_x = ogc->cga.monitor->mon_overscan_y = 16;
     ogc->cga.rgb_type       = device_get_config_int("rgb_type");
-    cga_palette             = (ogc->cga.rgb_type << 1);
-    cgapal_rebuild();
+    *ogc->cga.monitor->mon_cga_palette             = (ogc->cga.rgb_type << 1);
+    cgapal_rebuild_monitor(ogc->cga.monitor);
     ogc_mdaattr_rebuild();
 
     /* color display */
@@ -672,6 +797,17 @@ const device_config_t ogc_m24_config[] = {
             { .description = "Gray Monochrome",  .value = 3 },
             { .description = ""                             }
         },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "deb",
+        .description    = "Display Enhancement Board (GO329)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
     {

@@ -84,15 +84,26 @@ opXCHG_l_a16(uint32_t fetchdat)
     fetch_ea_16(fetchdat);
     if (cpu_mod != 3)
         SEG_CHECK_WRITE(cpu_state.ea_seg);
-    temp = geteal();
+    if (cpu_16bitbus && (cpu_mod != 3))
+        temp = geteal16();
+    else
+        temp = geteal();
     if (cpu_state.abrt)
         return 1;
-    seteal(cpu_state.regs[cpu_reg].l);
+    if (cpu_16bitbus && (cpu_mod != 3))
+        seteal16(cpu_state.regs[cpu_reg].l);
+    else
+        seteal(cpu_state.regs[cpu_reg].l);
     if (cpu_state.abrt)
         return 1;
     cpu_state.regs[cpu_reg].l = temp;
-    CLOCK_CYCLES((cpu_mod == 3) ? 3 : 5);
-    PREFETCH_RUN((cpu_mod == 3) ? 3 : 5, 2, rmdat, 0, (cpu_mod == 3) ? 0 : 1, 0, (cpu_mod == 3) ? 0 : 1, 0);
+    if (cpu_16bitbus) {
+        CLOCK_CYCLES((cpu_mod == 3) ? 3 : 9);
+        PREFETCH_RUN((cpu_mod == 3) ? 3 : 9, 2, rmdat, (cpu_mod == 3) ? 0 : 2, 0, (cpu_mod == 3) ? 0 : 2, 0, 0);
+    } else {
+        CLOCK_CYCLES((cpu_mod == 3) ? 3 : 5);
+        PREFETCH_RUN((cpu_mod == 3) ? 3 : 5, 2, rmdat, 0, (cpu_mod == 3) ? 0 : 1, 0, (cpu_mod == 3) ? 0 : 1, 0);
+    }
     return 0;
 }
 static int
@@ -103,15 +114,26 @@ opXCHG_l_a32(uint32_t fetchdat)
     fetch_ea_32(fetchdat);
     if (cpu_mod != 3)
         SEG_CHECK_WRITE(cpu_state.ea_seg);
-    temp = geteal();
+    if (cpu_16bitbus && (cpu_mod != 3))
+        temp = geteal16();
+    else
+        temp = geteal();
     if (cpu_state.abrt)
         return 1;
-    seteal(cpu_state.regs[cpu_reg].l);
+    if (cpu_16bitbus && (cpu_mod != 3))
+        seteal16(cpu_state.regs[cpu_reg].l);
+    else
+        seteal(cpu_state.regs[cpu_reg].l);
     if (cpu_state.abrt)
         return 1;
     cpu_state.regs[cpu_reg].l = temp;
-    CLOCK_CYCLES((cpu_mod == 3) ? 3 : 5);
-    PREFETCH_RUN((cpu_mod == 3) ? 3 : 5, 2, rmdat, 0, (cpu_mod == 3) ? 0 : 1, 0, (cpu_mod == 3) ? 0 : 1, 1);
+    if (cpu_16bitbus) {
+        CLOCK_CYCLES((cpu_mod == 3) ? 3 : 9);
+        PREFETCH_RUN((cpu_mod == 3) ? 3 : 9, 2, rmdat, (cpu_mod == 3) ? 0 : 2, 0, (cpu_mod == 3) ? 0 : 2, 0, 1);
+    } else {
+        CLOCK_CYCLES((cpu_mod == 3) ? 3 : 5);
+        PREFETCH_RUN((cpu_mod == 3) ? 3 : 5, 2, rmdat, 0, (cpu_mod == 3) ? 0 : 1, 0, (cpu_mod == 3) ? 0 : 1, 1);
+    }
     return 0;
 }
 
@@ -257,13 +279,18 @@ opXCHG_EAX_ESP(UNUSED(uint32_t fetchdat))
     return 0;
 }
 
-#define opBSWAP(reg)                                                                                      \
-    static int opBSWAP_##reg(UNUSED(uint32_t fetchdat))                                                   \
-    {                                                                                                     \
-        reg = (reg >> 24) | ((reg >> 8) & 0xff00) | ((reg << 8) & 0xff0000) | ((reg << 24) & 0xff000000); \
-        CLOCK_CYCLES(1);                                                                                  \
-        PREFETCH_RUN(1, 1, -1, 0, 0, 0, 0, 0);                                                            \
-        return 0;                                                                                         \
+/* With a 16-bit operand, swapping a zero-extended word and writing back
+   only the low word clears it. */
+#define opBSWAP(reg)                                                                                          \
+    static int opBSWAP_##reg(UNUSED(uint32_t fetchdat))                                                       \
+    {                                                                                                         \
+        if (cpu_state.op32 & 0x100)                                                                           \
+            reg = (reg >> 24) | ((reg >> 8) & 0xff00) | ((reg << 8) & 0xff0000) | ((reg << 24) & 0xff000000); \
+        else                                                                                                  \
+            reg &= 0xffff0000;                                                                                \
+        CLOCK_CYCLES(1);                                                                                      \
+        PREFETCH_RUN(1, 1, -1, 0, 0, 0, 0, 0);                                                                \
+        return 0;                                                                                             \
     }
 
 // clang-format off

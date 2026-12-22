@@ -59,7 +59,7 @@ typedef struct w83877_t {
     uint8_t   tries;
     uint8_t   has_ide;
     uint8_t   dma_map[4];
-    uint8_t   irq_map[10];
+    uint8_t   irq_map[16];
     uint8_t   regs[256];
     uint16_t  reg_init;
     int       locked;
@@ -565,7 +565,7 @@ w83877_init(const device_t *info)
 {
     w83877_t *dev = (w83877_t *) calloc(1, sizeof(w83877_t));
 
-    dev->fdc = device_add(&fdc_at_winbond_device);
+    dev->fdc = device_add_params(&fdc_at_winbond_device, (void *) FDC_FLAG_PNP);
 
     dev->uart[0] = device_add_inst(&ns16550_device, 1);
     dev->uart[1] = device_add_inst(&ns16550_device, 2);

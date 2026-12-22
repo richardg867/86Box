@@ -231,11 +231,7 @@ ps2_m25_write(uint16_t port, uint8_t val, void *priv)
             dev->port_61 = val & 0x33;
             ppi.pb = dev->port_61;
 
-            speaker_update();
-            speaker_gated  = val & 0x01;
-            speaker_enable = val & 0x02;
-            if (speaker_enable)
-                was_speaker_enable = 1;
+            speaker_set_input(val & 0x01, val & 0x02);
             pit_devs[0].set_gate(pit_devs[0].data, 2, val & 0x01);
             break;
 
@@ -426,7 +422,7 @@ static const device_config_t ps2_m25_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "Planar Type 1 (00F2092/00F2093, 06/26/87)",
+                .name          = "IBM PS/2 BIOS - Revision 06/26/87 (Planar Type 1)",
                 .internal_name = "ibmps2_m25_type1",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -436,7 +432,7 @@ static const device_config_t ps2_m25_config[] = {
                                    "roms/machines/ibmps2_m25/00F2093.BIN", "" }
             },
             {
-                .name          = "Planar Type 2 (00F2122/00F2123, 06/26/87)",
+                .name          = "IBM PS/2 BIOS - Revision 06/26/87 (Planar Type 2)",
                 .internal_name = "ibmps2_m25_type2",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -479,7 +475,7 @@ static const device_config_t ps2_m30_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "Revision 0 (68X1687/68X1627, 09/02/86; slashed 0 font)",
+                .name          = "IBM PS/2 BIOS - Revision 0 (09/02/86, slashed 0 font)",
                 .internal_name = "ibmps2_m30_rev0",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -489,7 +485,7 @@ static const device_config_t ps2_m30_config[] = {
                                    "roms/machines/ibmps2_m30/68X1627.BIN", "" }
             },
             {
-                .name          = "Revision 1 (61X8938/61X8937, 12/12/86)",
+                .name          = "IBM PS/2 BIOS - Revision 1 (12/12/86)",
                 .internal_name = "ibmps2_m30_rev1",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -499,7 +495,7 @@ static const device_config_t ps2_m30_config[] = {
                                    "roms/machines/ibmps2_m30/61X8937.BIN", "" }
             },
             {
-                .name          = "Revision 2 (61X8940/61X8939, 02/05/87)",
+                .name          = "IBM PS/2 BIOS - Revision 2 (02/05/87)",
                 .internal_name = "ibmps2_m30_rev2",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -509,7 +505,7 @@ static const device_config_t ps2_m30_config[] = {
                                    "roms/machines/ibmps2_m30/61X8939.BIN", "" }
             },
             {
-                .name          = "Revision 4 (33F4498/33F4499, 01/31/89)",
+                .name          = "IBM PS/2 BIOS - Revision 4 (01/31/89)",
                 .internal_name = "ibmps2_m30_rev4",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -552,7 +548,7 @@ static const device_config_t ibm7690_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "Revision 4 (33F4498/33F4499, 01/31/89)",
+                .name          = "IBM PS/2 BIOS - Revision 4 (01/31/89)",
                 .internal_name = "ibmps2_m30_rev4",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -595,7 +591,7 @@ static const device_config_t ps2_m30_286_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "Model 30-286 rev. 0 BIOS",
+                .name          = "IBM PS/2 BIOS - Revision 0 (08/25/88)",
                 .internal_name = "ibmps2_m30_286_rev0",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
@@ -604,7 +600,7 @@ static const device_config_t ps2_m30_286_config[] = {
                 .files         = { "roms/machines/ibmps2_m30_286/27F4092.BIN", "" }
             },
             {
-                .name          = "Model 30-286 rev. 2 BIOS",
+                .name          = "IBM PS/2 BIOS - Revision 2 (06/28/89)",
                 .internal_name = "ibmps2_m30_286",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
@@ -780,6 +776,14 @@ machine_ps2_8086_init(const machine_t *model)
     dev->uart = device_add_inst(&ns8250_device, 1);
     dev->lpt  = device_add_inst(&lpt_port_device, 1);
     lpt_set_ext(dev->lpt, 1);
+    /*
+     * Bits 7-5 of the printer control register are reserved on this planar.
+     * The port receives when bit 7 of the System Board Control register turns
+     * its output buffer off (Model 25 Technical Reference, 1-8, 1-120, 1-121).
+     * POST sets that bit and then expects port 378h to read back what it
+     * wrote, whatever was left in the control register.
+     */
+    lpt_set_oe_is_dir(dev->lpt, 1);
 
     if (fdc_current[0] == FDC_INTERNAL)
         dev->fdc = device_add(&fdc_ps2_device);

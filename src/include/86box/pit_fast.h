@@ -55,6 +55,7 @@ typedef struct ctrf_t {
     uint32_t l;
 
     uint64_t pit_const;
+    int      clock_div; /* see ctr_t; the constant above already includes it */
 
     pc_timer_t timer;
 
@@ -71,6 +72,8 @@ typedef struct pitf_t {
 
     void *dev_priv;
 } pitf_t;
+
+extern void pitf_device_reset(pitf_t *dev);
 
 extern void pitf_set_pit_const(void *data, uint64_t pit_const);
 

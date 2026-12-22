@@ -1,0 +1,429 @@
+/*
+ * 86Box experimental NEC PC-9801 series machine definitions.
+ *
+ * This file carries the per-machine configuration tables, the public device
+ * descriptors and the machine entry points. The shared motherboard
+ * implementation lives in m_pc98.c.
+ */
+#include <stdint.h>
+#include <86box/86box.h>
+#include <86box/device.h>
+#include <86box/chipset.h>
+#include <86box/m_pc98.h>
+#include <86box/machine.h>
+#include <86box/pci.h>
+#include <86box/pic.h>
+#include <86box/pc98_log.h>
+#include <86box/pc98_rom.h>
+#include <86box/vid_pc98.h>
+#include <86box/sound.h>
+#include <86box/scsi.h>
+
+/* PC-9801VX */
+static const device_config_t pc9801vx_config[] = {
+    // clang-format off
+    /* Keep a non-BIOS option first so machine_available() also checks
+       the shared font ROMs and the exact sizes of the VX firmware files. */
+    {
+        .name        = "floppy_fixed_ports",
+        .description = "Floppy port switching (SW3-1)",
+        .type        = CONFIG_SELECTION,
+        .default_int = 0,
+        .selection   = {
+            { .description = "Automatic port exchange", .value = 0 },
+            { .description = "Fixed port range",        .value = 1 },
+            { .description = ""                                    }
+        }
+    },
+    {
+        .name           = "bios",
+        .description    = "BIOS Version",
+        .type           = CONFIG_BIOS,
+        .default_string = "yll",
+        /* Low pair (even, odd), then high pair (even, odd) including ITF. */
+        .bios           = {
+            {
+                .name          = "YLL (1986)",
+                .internal_name = "yll",
+                .bios_type     = BIOS_INTERLEAVED,
+                .files_no      = 4,
+                .size          = 0x20000,
+                .files         = {
+                    "roms/machines/pc9801vx/nec_d27c256d-15_cpu_extboard_yll01.bin",
+                    "roms/machines/pc9801vx/nec_d27c256d-15_cpu_extboard_yll03.bin",
+                    "roms/machines/pc9801vx/nec_d27c256d-15_cpu_extboard_yll02.bin",
+                    "roms/machines/pc9801vx/nec_d27c256d-15_cpu_extboard_yll04.bin"
+                }
+            },
+            {
+                .name          = "APC (1987, APC01/03/05/07)",
+                .internal_name = "apc_1357",
+                .bios_type     = BIOS_INTERLEAVED,
+                .files_no      = 4,
+                .size          = 0x20000,
+                .files         = {
+                    "roms/machines/pc9801vx/apc03.bin", "roms/machines/pc9801vx/apc07.bin",
+                    "roms/machines/pc9801vx/apc01.bin", "roms/machines/pc9801vx/apc05.bin"
+                }
+            },
+            {
+                .name          = "APC (1987, APC02/04/06/08, EGC)",
+                .internal_name = "apc_2468",
+                .bios_type     = BIOS_INTERLEAVED,
+                .files_no      = 4,
+                .size          = 0x20000,
+                .files         = {
+                    "roms/machines/pc9801vx/apc04.bin", "roms/machines/pc9801vx/apc08.bin",
+                    "roms/machines/pc9801vx/apc02.bin", "roms/machines/pc9801vx/apc06.bin"
+                }
+            },
+            { .files_no = 0 }
+        }
+    },
+    {
+        .name        = "floppy_startup_density",
+        .description = "Floppy density preference (SW3-2)",
+        .type        = CONFIG_SELECTION,
+        .default_int = PC98_FLOPPY_DENSITY_AUTO,
+        .selection   = {
+            { .description = "From configured drives", .value = PC98_FLOPPY_DENSITY_AUTO },
+            { .description = "1 MB (2HD)",             .value = PC98_FLOPPY_DENSITY_HD   },
+            { .description = "640 KB (2DD)",           .value = PC98_FLOPPY_DENSITY_DD   },
+            { .description = ""                                                          }
+        }
+    },
+    {
+        .name        = "odd_line_brightness",
+        .description = "Odd raster brightness (200-line mode)",
+        .type        = CONFIG_SELECTION,
+        .default_int = 0,
+        .selection   = {
+            { .description = "0% (black)", .value = 0   },
+            { .description = "25%",        .value = 25  },
+            { .description = "50%",        .value = 50  },
+            { .description = "75%",        .value = 75  },
+            { .description = "100%",       .value = 100 },
+            { .description = ""                         }
+        }
+    },
+    {
+        .name        = "gdc_clock_fast",
+        .description = "Graphics GDC clock (SW2-8)",
+        .type        = CONFIG_SELECTION,
+        .default_int = 0,
+        .selection   = {
+            { .description = "2.5 MHz", .value = 0 },
+            { .description = "5 MHz",   .value = 1 },
+            { .description = ""                    }
+        }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
+const device_t pc9801vx_device = {
+    .name          = "NEC PC-9801VX",
+    .internal_name = "pc9801vx",
+    .flags         = 0,
+    .local         = 0,
+    .init          = NULL,
+    .close         = NULL,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = pc9801vx_config
+};
+
+static const device_t pc9801vx_motherboard_device = {
+    .name          = "NEC PC-9801VX motherboard",
+    .internal_name = "pc9801vx_motherboard",
+    .flags         = DEVICE_ONBOARD | DEVICE_CBUS,
+    .local         = 0,
+    .init          = pc98_mb_init,
+    .close         = pc98_mb_close,
+    .reset         = pc98_mb_reset,
+    .available     = NULL,
+    .speed_changed = pc98_mb_speed_changed,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+int
+machine_pc9801vx_init(const machine_t *model)
+{
+    if (!pc9801_video_firmware_available_for_model(PC98_MODEL_VX))
+        return 0;
+    if (bios_only)
+        return 1;
+
+    void *video = device_add(model->vid_device);
+    if (!video)
+        return 0;
+    device_add_params(&pc9801vx_motherboard_device, video);
+    if (model->ide_device)
+        device_add(model->ide_device);
+    if ((sound_card_current[0] == SOUND_INTERNAL) && (machine_get_snd_device(machine) != NULL))
+        machine_snd = device_add(machine_get_snd_device(machine));
+
+    return 1;
+}
+
+/* PC-9801DA */
+static const device_config_t pc9801da_config[] = {
+    // clang-format off
+    {
+        .name        = "initialize_memory_switch",
+        .description = "Initialize memory switch on boot (SW3)",
+        .type        = CONFIG_BINARY,
+        .default_int = 0
+    },
+    {
+        .name        = "onboard_sound",
+        .description = "Onboard FM sound (SW7)",
+        .type        = CONFIG_BINARY,
+        .default_int = 1
+    },
+    {
+        .name        = "",
+        .description = "Compatibility",
+        .type        = CONFIG_ADVANCED
+    },
+    {
+        .name        = "skip_timer_checks",
+        .description = "Skip BIOS timer checks (CPU upgrades)",
+        .type        = CONFIG_BINARY,
+        .default_int = 0
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
+const device_t pc9801da_device = {
+    .name          = "NEC PC-9801DA",
+    .internal_name = "pc9801da",
+    .flags         = 0,
+    .local         = 0,
+    .init          = NULL,
+    .close         = NULL,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = pc9801da_config
+};
+
+static const device_t pc9801da_motherboard_device = {
+    .name          = "NEC PC-9801DA motherboard",
+    .internal_name = "pc9801da_motherboard",
+    .flags         = DEVICE_ONBOARD | DEVICE_CBUS,
+    .local         = 0,
+    .init          = pc98_mb_init,
+    .close         = pc98_mb_close,
+    .reset         = pc98_mb_reset,
+    .available     = NULL,
+    .speed_changed = pc98_mb_speed_changed,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+int
+machine_pc9801da_init(const machine_t *model)
+{
+    if (!pc9801_video_firmware_available_for_model(PC98_MODEL_DA))
+        return 0;
+    if (bios_only)
+        return 1;
+
+    void *video = device_add(model->vid_device);
+    if (!video)
+        return 0;
+    void *motherboard = device_add_params(&pc9801da_motherboard_device, video);
+    if (model->ide_device)
+        device_add(model->ide_device);
+
+    if (scsi_card_current[0] == SCSI_CARD_INTERNAL)
+        device_add_inst(model->scsi_device, 1);
+
+    /* Slot 1 is fixed onboard hardware. The front DIP SW7 is the
+     * physical onboard-sound disconnect; System Setup only owns the
+     * software sound BIOS/interrupt options. */
+    if (sound_card_current[0] > SOUND_INTERNAL)
+        pclog("[PC98] DA: slot 1 is onboard-only, ignoring configured card\n");
+    sound_card_current[0] = SOUND_INTERNAL;
+
+    if (machine_get_config_int("onboard_sound")) {
+        pc98_26k_set_internal_irq(3);
+        machine_snd = device_add(&pc98_26k_internal_device);
+        if (motherboard != NULL)
+            pc98_26k_set_internal_bios(!(pc98_mb_sdip(motherboard, 0) & 0x02u));
+    } else {
+        pc98_log("[PC98] DA: onboard sound disconnected by front DIP SW7\n");
+    }
+
+    return 1;
+}
+
+/* PC-9801BX4 */
+static const device_config_t pc9801bx4_config[] = {
+    // clang-format off
+    {
+        .name        = "odd_line_brightness",
+        .description = "Odd raster brightness (200-line mode)",
+        .type        = CONFIG_SELECTION,
+        .default_int = 0,
+        .selection   = {
+            { .description = "0% (black)", .value = 0   },
+            { .description = "25%",        .value = 25  },
+            { .description = "50%",        .value = 50  },
+            { .description = "75%",        .value = 75  },
+            { .description = "100%",       .value = 100 },
+            { .description = ""                         }
+        }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
+const device_t pc9801bx4_device = {
+    .name          = "NEC PC-9801BX4",
+    .internal_name = "pc9801bx4",
+    .flags         = 0,
+    .local         = 0,
+    .init          = NULL,
+    .close         = NULL,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = pc9801bx4_config
+};
+
+static const device_t pc9801bx4_motherboard_device = {
+    .name          = "NEC PC-9801BX4 motherboard",
+    .internal_name = "pc9801bx4_motherboard",
+    .flags         = DEVICE_ONBOARD | DEVICE_CBUS,
+    .local         = 0,
+    .init          = pc98_mb_init,
+    .close         = pc98_mb_close,
+    .reset         = pc98_mb_reset,
+    .available     = NULL,
+    .speed_changed = pc98_mb_speed_changed,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+int
+machine_pc9801bx4_init(const machine_t *model)
+{
+    pc98_board_variant = PC98_VARIANT_BX4;
+    if (!bios_only)
+        pclog("[PC98] BX4: running supplied BX4 firmware; PMC is not "
+              "implemented; onboard IDE uses the Ap2 model\n");
+    if (!pc9801_video_firmware_available_for_model(PC98_MODEL_BX4))
+        return 0;
+    if (bios_only)
+        return 1;
+
+    /* Internal PCI bus (no slots): mechanism #1 at CF8h/CFCh for the bank-0
+     * PCI BIOS, with the host bridge and the onboard GD5430 as its only
+     * devices.  It must exist before the video device adds the GD5430.  The
+     * device numbers are not known; the PCI BIOS scans every one. */
+    pci_init(PCI_CONFIG_TYPE_1 | PCI_NO_IRQ_STEERING);
+    /* pci_init() marks the PIC as PCI-attached, which rejects ICW1 values with
+     * bits 7-5 set; the PC-98 BIOS's PIC programming predates that rule. */
+    pic_set_pci_flag(0);
+    pci_register_slot(0x00, PCI_CARD_NORTHBRIDGE, 0, 0, 0, 0);
+    pci_register_slot(0x0a, PCI_CARD_VIDEO, 1, 2, 3, 4);
+    device_add(&nec_bx4_pci_device);
+
+    void *video = device_add(model->vid_device);
+    if (!video)
+        return 0;
+    device_add_params(&pc9801bx4_motherboard_device, video);
+    device_add(&pc9801bx4_cache_device);
+    if (model->ide_device)
+        device_add(model->ide_device);
+    if ((sound_card_current[0] == SOUND_INTERNAL) && (machine_get_snd_device(machine) != NULL))
+        machine_snd = device_add(machine_get_snd_device(machine));
+
+    return 1;
+}
+
+/* PC-9821Xe10: the BX4's firmware (the same eight flash banks) on a board
+ * without a PCI bus or onboard GD5430, an Am486DX4 that resets with the DX2
+ * signature 0432h, the 063Dh strap that makes the ITF call it a DX4, and a
+ * 2nd CCU.  Measured on a real machine by the MiSTer PC-9821 core
+ * (github.com/doublej472/MiSTer_PC9821, docs/user/hardware.md,
+ * docs/pc9821-port-status.md, docs/probes/PORTS.TXT). */
+const device_t pc9821xe10_device = {
+    .name          = "NEC PC-9821Xe10",
+    .internal_name = "pc9821xe10",
+    .flags         = 0,
+    .local         = 0,
+    .init          = NULL,
+    .close         = NULL,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = pc9801bx4_config
+};
+
+static const device_t pc9821xe10_motherboard_device = {
+    .name          = "NEC PC-9821Xe10 motherboard",
+    .internal_name = "pc9821xe10_motherboard",
+    .flags         = DEVICE_ONBOARD | DEVICE_CBUS,
+    .local         = 0,
+    .init          = pc98_mb_init,
+    .close         = pc98_mb_close,
+    .reset         = pc98_mb_reset,
+    .available     = NULL,
+    .speed_changed = pc98_mb_speed_changed,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+/* Whether PC-98 machine m has a keyboard with host-driven NUM, CAPS and
+ * KANA LEDs: only the 486 boards answer the 9Dh LED command (m_pc98.c). */
+int
+machine_pc98_has_kbd_leds(int m)
+{
+    return (machines[m].init == machine_pc9801bx4_init) || (machines[m].init == machine_pc9821xe10_init) ||
+           (machines[m].init == machine_pc9821ap2_init) || (machines[m].init == machine_pc9821an_init);
+}
+
+/* Whether PC-98 machine m keeps its DIP switches in software, set in a setup
+ * menu that the firmware enters when HELP is held at power-on (m_pc98.c). */
+int
+machine_pc98_has_setup_menu(int m)
+{
+    return machine_pc98_has_kbd_leds(m) || (machines[m].init == machine_pc9801da_init);
+}
+
+int
+machine_pc9821xe10_init(const machine_t *model)
+{
+    pc98_board_variant = PC98_VARIANT_XE10;
+    if (!bios_only)
+        pclog("[PC98] Xe10: running supplied Xe10 firmware; PMC is not "
+              "implemented\n");
+    if (!pc9801_video_firmware_available_for_model(PC98_MODEL_BX4))
+        return 0;
+    if (bios_only)
+        return 1;
+
+    /* No PCI bus: 0CF8h-0CFFh float, and the BIOS then takes its non-PCI IDE
+     * path (the MiSTer core removed a host bridge for that reason). */
+    void *video = device_add(model->vid_device);
+    if (!video)
+        return 0;
+    device_add_params(&pc9821xe10_motherboard_device, video);
+    device_add(&pc9801bx4_cache_device);
+    if (model->ide_device)
+        device_add(model->ide_device);
+    if ((sound_card_current[0] == SOUND_INTERNAL) && (machine_get_snd_device(machine) != NULL))
+        machine_snd = device_add(machine_get_snd_device(machine));
+
+    return 1;
+}

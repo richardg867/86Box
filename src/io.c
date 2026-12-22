@@ -21,15 +21,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <stdatomic.h>
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include <86box/io.h>
+#include <86box/device.h>
 #include <86box/timer.h>
 #include <86box/machine.h>
 #include "cpu.h"
 #include "x86.h"
 #include <86box/m_amstrad.h>
 #include <86box/pci.h>
+#include <86box/sio.h>
 
 #define NPORTS 65536 /* PC/AT supports 64K ports */
 
@@ -43,6 +46,10 @@ typedef struct _io_ {
     void (*outl)(uint16_t port, uint32_t val, void *priv);
 
     void *priv;
+
+    /* Set when the handler is added and never changed: the handler reads
+       bytes and its port is not one of 0200-0207. */
+    uint8_t fast_in;
 
     struct _io_ *prev, *next;
 } io_t;
@@ -58,6 +65,27 @@ typedef struct io_trap_s {
 uint8_t initialized = 0;
 io_t   *io[NPORTS];
 io_t   *io_last[NPORTS];
+uint8_t io_turbo_map[NPORTS >> 3];
+int io_turbo_throttle = 0;
+
+/* Chipset claims (io_set_claim). Only a few ports are ever claimed (the
+   CS5530's DMA traps are the most, 48), so they live in a small table, and
+   a bitmap of claimed ports lets every other port skip the table lookup. */
+#define IO_CLAIMS 64
+
+typedef struct io_claim_t {
+    uint16_t port;
+    int    (*func)(uint16_t port, uint8_t write, uint8_t val, void *priv);
+    void    *priv;
+} io_claim_t;
+
+static io_claim_t io_claims[IO_CLAIMS];
+static uint8_t    io_claimed[NPORTS / 8];
+
+/* The value of machine for which inb_slow() last found a board that takes
+   no I/O delay on a served port, or -2. machines[].init never changes for
+   an index, so an equal machine needs no second look. */
+static int io_fast_machine = -2;
 
 #ifdef ENABLE_IO_LOG
 uint8_t io_do_log = ENABLE_IO_LOG;
@@ -89,6 +117,8 @@ io_init(void)
         initialized = 1;
     }
 
+    memset(io_turbo_map, 0, sizeof(io_turbo_map));
+
     for (uint32_t c = 0; c < NPORTS; c++) {
         if (io_last[c]) {
             /* Port c has at least one handler. */
@@ -105,6 +135,56 @@ io_init(void)
         /* io[c] should be NULL. */
         io[c] = io_last[c] = NULL;
     }
+
+    memset(io_claims, 0x00, sizeof(io_claims));
+    memset(io_claimed, 0x00, sizeof(io_claimed));
+
+    io_fast_machine = -2;
+}
+
+void
+io_set_claim(uint16_t port, int (*claim)(uint16_t port, uint8_t write, uint8_t val, void *priv), void *priv)
+{
+    int i;
+
+    for (i = 0; i < IO_CLAIMS; i++) {
+        if ((io_claims[i].func != NULL) && (io_claims[i].port == port))
+            break;
+    }
+    if (i == IO_CLAIMS) {
+        if (claim == NULL)
+            return;
+        for (i = 0; i < IO_CLAIMS; i++) {
+            if (io_claims[i].func == NULL)
+                break;
+        }
+        if (i == IO_CLAIMS)
+            fatal("io_set_claim(%04X): no free claim slot\n", port);
+    }
+
+    io_claims[i].port = port;
+    io_claims[i].func = claim;
+    io_claims[i].priv = priv;
+
+    if (claim != NULL)
+        io_claimed[port >> 3] |= (1 << (port & 7));
+    else
+        io_claimed[port >> 3] &= ~(1 << (port & 7));
+}
+
+/* Returns 1 when the chipset keeps this byte cycle from the port's handlers. */
+static int
+io_claim_byte(uint16_t port, uint8_t write, uint8_t val)
+{
+    if (!(io_claimed[port >> 3] & (1 << (port & 7))))
+        return 0;
+
+    for (int i = 0; i < IO_CLAIMS; i++) {
+        if ((io_claims[i].func != NULL) && (io_claims[i].port == port))
+            return io_claims[i].func(port, write, val, io_claims[i].priv);
+    }
+
+    return 0;
 }
 
 void
@@ -123,13 +203,6 @@ io_sethandler_common(uint16_t base, uint16_t size,
     for (uint32_t c = 0; c < size; c += step) {
         p = io_last[base + c];
         q = (io_t *) calloc(1, sizeof(io_t));
-        if (p) {
-            p->next = q;
-            q->prev = p;
-        } else {
-            io[base + c] = q;
-            q->prev      = NULL;
-        }
 
         q->inb = inb;
         q->inw = inw;
@@ -141,6 +214,20 @@ io_sethandler_common(uint16_t base, uint16_t size,
 
         q->priv = priv;
         q->next = NULL;
+
+        q->fast_in = (inb != NULL) && (((base + c) & 0xfff8) != 0x0200);
+
+        /* Handlers can be added from a device thread while the CPU thread
+           reads the port, so the node is filled in before it is linked. */
+        atomic_thread_fence(memory_order_release);
+
+        if (p) {
+            q->prev = p;
+            p->next = q;
+        } else {
+            q->prev      = NULL;
+            io[base + c] = q;
+        }
 
         io_last[base + c] = q;
 
@@ -228,6 +315,15 @@ io_removehandler(uint16_t base, uint16_t size,
 }
 
 void
+io_set_turbo(uint16_t port, int turbo)
+{
+    if (turbo)
+        io_turbo_map[port >> 3] |= (1 << (port & 7));
+    else
+        io_turbo_map[port >> 3] &= ~(1 << (port & 7));
+}
+
+void
 io_handler(uint8_t set, uint16_t base, uint16_t size,
            uint8_t (*inb)(uint16_t port, void *priv),
            uint16_t (*inw)(uint16_t port, void *priv),
@@ -279,17 +375,13 @@ io_handler_interleaved(uint8_t set, uint16_t base, uint16_t size,
     io_handler_common(set, base, size, inb, inw, inl, outb, outw, outl, priv, 2);
 }
 
-#ifdef USE_DEBUG_REGS_486
 extern int trap;
 /* Set trap for I/O address breakpoints. */
-void
+static void
 io_debug_check_addr(uint16_t port)
 {
     uint8_t set_trap = 0;
 
-    if (!(dr[7] & 0xFF))
-        return;
-    
     if (!(cr4 & 0x8))
         return; /* No I/O debug trap. */
 
@@ -327,10 +419,10 @@ io_debug_check_addr(uint16_t port)
     if (set_trap)
         trap |= 4;
 }
-#endif
 
-uint8_t
-inb(uint16_t port)
+/* Not inlined, so that inb() saves no register on its short path. */
+static __attribute__((noinline)) uint8_t
+inb_slow(uint16_t port)
 {
     uint8_t ret = 0xff;
     io_t   *p;
@@ -339,12 +431,18 @@ inb(uint16_t port)
 #ifdef ENABLE_IO_LOG
     uint8_t qfound = 0;
 #endif
+    int     m;
+    int     delay;
 
+    cpu_pc98_io_wait(port, 1);
     io_port = port;
+    io_cycle = 1;
+    io_cycle_smi = 0;
+    io_size = 1;
+    io_write = 0;
 
-#ifdef USE_DEBUG_REGS_486
-    io_debug_check_addr(port);
-#endif
+    if (cpu_dr_io_armed)
+        io_debug_check_addr(port);
 
     if ((pci_flags & FLAG_CONFIG_IO_ON) && (port >= pci_base) && (port < (pci_base + pci_size))) {
         ret = pci_read(port, NULL);
@@ -358,6 +456,8 @@ inb(uint16_t port)
 #ifdef ENABLE_IO_LOG
         qfound = 1;
 #endif
+    } else if (io_claim_byte(port, 0, 0)) {
+        found = 1;
     } else {
         p = io[port];
         while (p) {
@@ -382,7 +482,12 @@ inb(uint16_t port)
             amstrad_latch = AMSTRAD_SW9 | 0x80000000;
     }
 
-    if (!found || (machines[machine].init == machine_xt_ibm5550_init))
+    m     = machine;
+    delay = (machines[m].init == machine_xt_ibm5550_init) ||
+            (machines[m].init == machine_xt_ibm5550m_init) ||
+            (machines[m].init == machine_xt_ibm5535_init);
+    io_fast_machine = delay ? -2 : m;
+    if (!cpu_pc98_vx_bus_active() && (!found || delay))
         cycles -= io_delay;
 
     /* TriGem 486-BIOS MHz output. */
@@ -391,9 +496,48 @@ inb(uint16_t port)
         ret = 0xfe;
 #endif
 
+    io_cycle = 0;
     io_log("[%04X:%08X] (%i, %i, %04i) in b(%04X) = %02X\n", CS, cpu_state.pc, in_smm, found, qfound, port, ret);
 
+    if ((port & 0xfff8) == 0x0200)
+        fdc37mx0x_watchdog_reset_ext(0);
+
     return ret;
+}
+
+uint8_t
+inb(uint16_t port)
+{
+#ifndef ENABLE_IO_LOG
+    uint8_t ret;
+    io_t   *p;
+#endif
+
+    io_port = port;
+    io_cycle = 1;
+    io_cycle_smi = 0;
+    io_size = 1;
+    io_write = 0;
+
+#ifndef ENABLE_IO_LOG
+    /* One handler and nothing else to do for this read: no I/O breakpoint
+       armed, no PCI configuration window open, no Amstrad latch, a board
+       without the I/O delay on served ports, no chipset claim on the port,
+       and fast_in (reads bytes, not 0200-0207). Every other read takes
+       inb_slow(). The three tests that inb_slow() makes after the handler
+       are made before it here, so no byte read handler may write
+       amstrad_latch or machine. */
+    if (!(cpu_dr_io_armed | (pci_flags & (FLAG_CONFIG_IO_ON | FLAG_CONFIG_DEV0_IO_ON)) | (amstrad_latch & 0x80000000) | (machine ^ io_fast_machine) | (io_claimed[port >> 3] & (1 << (port & 7))))) {
+        p = io[port];
+        if (p && p->fast_in && !p->next) {
+            ret      = p->inb(port, p->priv);
+            io_cycle = 0;
+            return ret;
+        }
+    }
+#endif
+
+    return inb_slow(port);
 }
 
 void
@@ -406,12 +550,16 @@ outb(uint16_t port, uint8_t val)
     uint8_t qfound = 0;
 #endif
 
+    cpu_pc98_io_wait(port, 1);
     io_port = port;
+    io_cycle = 1;
+    io_cycle_smi = 0;
+    io_size = 1;
+    io_write = 1;
     io_val  = val;
 
-#ifdef USE_DEBUG_REGS_486
-    io_debug_check_addr(port);
-#endif
+    if (cpu_dr_io_armed)
+        io_debug_check_addr(port);
 
     if ((pci_flags & FLAG_CONFIG_IO_ON) && (port >= pci_base) && (port < (pci_base + pci_size))) {
         pci_write(port, val, NULL);
@@ -425,6 +573,8 @@ outb(uint16_t port, uint8_t val)
 #ifdef ENABLE_IO_LOG
         qfound = 1;
 #endif
+    } else if (io_claim_byte(port, 1, val)) {
+        found = 1;
     } else {
         p = io[port];
         while (p) {
@@ -440,7 +590,7 @@ outb(uint16_t port, uint8_t val)
         }
     }
 
-    if (!found || (port == 0x84)) {
+    if (!cpu_pc98_vx_bus_active() && (!found || (port == 0x84))) {
         cycles -= io_delay;
 #ifdef USE_DYNAREC
         if (cpu_use_dynarec && ((port == 0x84) || (port == 0xeb) || (port == 0xed)))
@@ -448,9 +598,11 @@ outb(uint16_t port, uint8_t val)
 #endif
     }
 
+    io_cycle = 0;
     io_log("[%04X:%08X] (%i, %i, %04i) outb(%04X, %02X)\n", CS, cpu_state.pc, in_smm, found, qfound, port, val);
 
-    return;
+    if ((port & 0xfff8) == 0x0200)
+        fdc37mx0x_watchdog_reset_ext(0);
 }
 
 uint16_t
@@ -465,11 +617,15 @@ inw(uint16_t port)
 #endif
     uint8_t  ret8[2];
 
+    cpu_pc98_io_wait(port, 2);
     io_port = port;
+    io_cycle = 1;
+    io_cycle_smi = 0;
+    io_size = 2;
+    io_write = 0;
 
-#ifdef USE_DEBUG_REGS_486
-    io_debug_check_addr(port);
-#endif
+    if (cpu_dr_io_armed)
+        io_debug_check_addr(port);
 
     if ((pci_flags & FLAG_CONFIG_IO_ON) && (port >= pci_base) && (port < (pci_base + pci_size))) {
         ret = pci_readw(port, NULL);
@@ -500,6 +656,10 @@ inw(uint16_t port)
         ret8[0] = ret & 0xff;
         ret8[1] = (ret >> 8) & 0xff;
         for (uint8_t i = 0; i < 2; i++) {
+            if (io_claim_byte(port + i, 0, 0)) {
+                found |= 1;
+                continue;
+            }
             p = io[(port + i) & 0xffff];
             while (p) {
                 q = p->next;
@@ -525,10 +685,22 @@ inw(uint16_t port)
             amstrad_latch = AMSTRAD_SW9 | 0x80000000;
     }
 
-    if (!found || (machines[machine].init == machine_xt_ibm5550_init))
-        cycles -= io_delay;
+    if (!cpu_pc98_vx_bus_active() && (!found || (port == 0x84) ||
+        (machines[machine].init == machine_xt_ibm5550_init) ||
+        (machines[machine].init == machine_xt_ibm5550m_init) ||
+        (machines[machine].init == machine_xt_ibm5535_init))) {
+        cycles -= (io_delay * (io_delay_multi ? 2 : 1));
+#ifdef USE_DYNAREC
+        if (cpu_use_dynarec && (port == 0x84))
+            update_tsc();
+#endif
+    }
 
+    io_cycle = 0;
     io_log("[%04X:%08X] (%i, %i, %04i) in w(%04X) = %04X\n", CS, cpu_state.pc, in_smm, found, qfound, port, ret);
+
+    if ((port & 0xfff8) == 0x0200)
+        fdc37mx0x_watchdog_reset_ext(0);
 
     return ret;
 }
@@ -543,12 +715,16 @@ outw(uint16_t port, uint16_t val)
     uint8_t qfound = 0;
 #endif
 
+    cpu_pc98_io_wait(port, 2);
     io_port = port;
+    io_cycle = 1;
+    io_cycle_smi = 0;
+    io_size = 2;
+    io_write = 1;
     io_val  = val;
 
-#ifdef USE_DEBUG_REGS_486
-    io_debug_check_addr(port);
-#endif
+    if (cpu_dr_io_armed)
+        io_debug_check_addr(port);
 
     if ((pci_flags & FLAG_CONFIG_IO_ON) && (port >= pci_base) && (port < (pci_base + pci_size))) {
         pci_writew(port, val, NULL);
@@ -577,6 +753,10 @@ outw(uint16_t port, uint16_t val)
         }
 
         for (uint8_t i = 0; i < 2; i++) {
+            if (io_claim_byte(port + i, 1, val >> (i << 3))) {
+                found |= 1;
+                continue;
+            }
             p = io[(port + i) & 0xffff];
             while (p) {
                 q = p->next;
@@ -592,17 +772,19 @@ outw(uint16_t port, uint16_t val)
         }
     }
 
-    if (!found) {
-        cycles -= io_delay;
+    if (!cpu_pc98_vx_bus_active() && !found) {
+        cycles -= (io_delay * (io_delay_multi ? 2 : 1));
 #ifdef USE_DYNAREC
         if (cpu_use_dynarec && ((port == 0xeb) || (port == 0xed)))
             update_tsc();
 #endif
     }
 
+    io_cycle = 0;
     io_log("[%04X:%08X] (%i, %i, %04i) outw(%04X, %04X)\n", CS, cpu_state.pc, in_smm, found, qfound, port, val);
 
-    return;
+    if ((port & 0xfff8) == 0x0200)
+        fdc37mx0x_watchdog_reset_ext(0);
 }
 
 uint32_t
@@ -618,11 +800,15 @@ inl(uint16_t port)
     uint8_t  qfound = 0;
 #endif
 
+    cpu_pc98_io_wait(port, 4);
     io_port = port;
+    io_cycle = 1;
+    io_cycle_smi = 0;
+    io_size = 4;
+    io_write = 0;
 
-#ifdef USE_DEBUG_REGS_486
-    io_debug_check_addr(port);
-#endif
+    if (cpu_dr_io_armed)
+        io_debug_check_addr(port);
 
     if ((pci_flags & FLAG_CONFIG_IO_ON) && (port >= pci_base) && (port < (pci_base + pci_size))) {
         ret = pci_readl(port, NULL);
@@ -677,13 +863,17 @@ inl(uint16_t port)
             }
             p = q;
         }
-        ret = (ret16[1] << 16) | ret16[0];
+        ret = ((uint32_t) ret16[1] << 16) | ret16[0];
 
         ret8[0] = ret & 0xff;
         ret8[1] = (ret >> 8) & 0xff;
         ret8[2] = (ret >> 16) & 0xff;
         ret8[3] = (ret >> 24) & 0xff;
         for (uint8_t i = 0; i < 4; i++) {
+            if (io_claim_byte(port + i, 0, 0)) {
+                found |= 1;
+                continue;
+            }
             p = io[(port + i) & 0xffff];
             while (p) {
                 q = p->next;
@@ -697,7 +887,7 @@ inl(uint16_t port)
                 p = q;
             }
         }
-        ret = (ret8[3] << 24) | (ret8[2] << 16) | (ret8[1] << 8) | ret8[0];
+        ret = ((uint32_t) ret8[3] << 24) | (ret8[2] << 16) | (ret8[1] << 8) | ret8[0];
     }
 
     if (amstrad_latch & 0x80000000) {
@@ -709,10 +899,17 @@ inl(uint16_t port)
             amstrad_latch = AMSTRAD_SW9 | 0x80000000;
     }
 
-    if (!found || (machines[machine].init == machine_xt_ibm5550_init))
-        cycles -= io_delay;
+    if (!cpu_pc98_vx_bus_active() && (!found ||
+        (machines[machine].init == machine_xt_ibm5550_init) ||
+        (machines[machine].init == machine_xt_ibm5550m_init) ||
+        (machines[machine].init == machine_xt_ibm5535_init)))
+        cycles -= (io_delay * (io_delay_multi ? 4 : 1));
 
+    io_cycle = 0;
     io_log("[%04X:%08X] (%i, %i, %04i) in l(%04X) = %08X\n", CS, cpu_state.pc, in_smm, found, qfound, port, ret);
+
+    if ((port & 0xfff8) == 0x0200)
+        fdc37mx0x_watchdog_reset_ext(0);
 
     return ret;
 }
@@ -727,12 +924,16 @@ outl(uint16_t port, uint32_t val)
     uint8_t qfound = 0;
 #endif
 
+    cpu_pc98_io_wait(port, 4);
     io_port = port;
+    io_cycle = 1;
+    io_cycle_smi = 0;
+    io_size = 4;
+    io_write = 1;
     io_val  = val;
 
-#ifdef USE_DEBUG_REGS_486
-    io_debug_check_addr(port);
-#endif
+    if (cpu_dr_io_armed)
+        io_debug_check_addr(port);
 
     if ((pci_flags & FLAG_CONFIG_IO_ON) && (port >= pci_base) && (port < (pci_base + pci_size))) {
         pci_writel(port, val, NULL);
@@ -778,6 +979,10 @@ outl(uint16_t port, uint32_t val)
         }
 
         for (uint8_t i = 0; i < 4; i++) {
+            if (io_claim_byte(port + i, 1, val >> (i << 3))) {
+                found |= 1;
+                continue;
+            }
             p = io[(port + i) & 0xffff];
             while (p) {
                 q = p->next;
@@ -793,17 +998,19 @@ outl(uint16_t port, uint32_t val)
         }
     }
 
-    if (!found) {
-        cycles -= io_delay;
+    if (!cpu_pc98_vx_bus_active() && !found) {
+        cycles -= (io_delay * (io_delay_multi ? 4 : 1));
 #ifdef USE_DYNAREC
         if (cpu_use_dynarec && ((port == 0xeb) || (port == 0xed)))
             update_tsc();
 #endif
     }
 
+    io_cycle = 0;
     io_log("[%04X:%08X] (%i, %i, %04i) outl(%04X, %08X)\n", CS, cpu_state.pc, in_smm, found, qfound, port, val);
 
-    return;
+    if ((port & 0xfff8) == 0x0200)
+        fdc37mx0x_watchdog_reset_ext(0);
 }
 
 static uint8_t
@@ -870,6 +1077,11 @@ io_trap_remap(void *handle, uint8_t enable, uint16_t port, uint16_t size)
 {
     io_trap_t *trap = (io_trap_t *) handle;
     if (!trap)
+        return;
+
+    /* Nothing to do if the mapping is unchanged; chipsets recalculate their
+       traps on every power management register write. */
+    if ((trap->enable == !!enable) && (!enable || ((trap->base == port) && (trap->size == size))))
         return;
 
     io_log("I/O: Remapping trap from %04X-%04X (enable %d) to %04X-%04X (enable %d)\n",

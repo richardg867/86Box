@@ -23,19 +23,32 @@
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include <86box/timer.h>
+#include <86box/device.h>
 #include <86box/machine.h>
 #include <86box/mem.h>
-#include <86box/device.h>
 #include <86box/lpt.h>
 #include <86box/plat.h>
 #include <86box/video.h>
+#include <86box/mouse.h>
 #include <86box/vid_svga.h>
+#include <86box/vid_video_input.h>
 
 #include <86box/vid_cga.h>
 #include <86box/vid_ega.h>
-#include <86box/vid_colorplus.h>
 #include <86box/vid_mda.h>
+#include <86box/vid_colorplus.h>
 #include <86box/vid_xga_device.h>
+#include <86box/vid_ps55da2.h>
+#include <86box/vid_pc98_wab.h>
+#include <86box/cli.h>
+
+#ifdef RDV2X_RESEARCH_CARD
+extern const device_t verite_v1000_device;
+extern const device_t creative_ct6240_device;
+extern const device_t verite_v2200_research_device;
+extern const device_t verite_diamond_s220_device;
+extern const device_t verite_hercules_thriller3d_device;
+#endif
 
 typedef struct video_card_t {
     const device_t *device;
@@ -56,71 +69,80 @@ video_cards[] = {
   // clang-format off
     { .device = &device_none,                                   .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &device_internal,                               .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &device_external,                               .flags = VIDEO_FLAG_TYPE_SEC       },
     /* ISA */
-    { .device = &ati18800_wonder_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &ati18800_vga88_device,                         .flags = VIDEO_FLAG_TYPE_NONE      },
-#ifdef USE_XL24
-    { .device = &ati28800_wonderxl24_device,                    .flags = VIDEO_FLAG_TYPE_NONE      },
-#endif /* USE_XL24 */
     { .device = &ati28800_5_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &ati28800_wonder1024d_xl_plus_device,           .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &ati28800_wonderxl24_device,                    .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &atiega800p_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &mach8_vga_isa_device,                          .flags = VIDEO_FLAG_TYPE_8514      },
-    { .device = &mach32_isa_device,                             .flags = VIDEO_FLAG_TYPE_8514      },
     { .device = &ati28800k_device,                              .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &ati18800_device,                               .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &ati18800_wonder_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &sega_device,                                   .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &gd5401_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &gd5402_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &compaq_cga_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &compaq_cga_2_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &chips_82c450_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &chips_82c451_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &compaq_cga_device,                             .flags = VIDEO_FLAG_TYPE_CGA       },
+    { .device = &compaq_cga_2_device,                           .flags = VIDEO_FLAG_TYPE_CGA       },
     { .device = &cpqega_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &g2_gc205_device,                               .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &genius_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &v7_vga_1024i_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &hercules_device,                               .flags = VIDEO_FLAG_TYPE_MDA       },
     { .device = &herculesplus_device,                           .flags = VIDEO_FLAG_TYPE_MDA       },
-    { .device = &incolor_device,                                .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &cga_device,                                    .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &ega_device,                                    .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &incolor_device,                                .flags = VIDEO_FLAG_TYPE_MDA       },
+    { .device = &cga_device,                                    .flags = VIDEO_FLAG_TYPE_CGA       },
+    { .device = &ega_device,                                    .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &mda_device,                                    .flags = VIDEO_FLAG_TYPE_MDA       },
     { .device = &pgc_device,                                    .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &vga_device,                                    .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &im1024_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &iskra_ega_device,                              .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &jega_device,                                   .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &nga_device,                                    .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &ogc_device,                                    .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &nga_device,                                    .flags = VIDEO_FLAG_TYPE_CGA       },
+    { .device = &ogc_device,                                    .flags = VIDEO_FLAG_TYPE_CGA       },
     { .device = &oti037c_device,                                .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &oti067_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &oti077_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &paradise_pvga1a_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &paradise_wd90c11_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &paradise_wd90c30_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &colorplus_device,                              .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &cga_pravetz_device,                            .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &quadcolor_device,                              .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &colorplus_device,                              .flags = VIDEO_FLAG_TYPE_CGA       },
+    { .device = &cga_pravetz_device,                            .flags = VIDEO_FLAG_TYPE_CGA       },
+    { .device = &quadcolor_device,                              .flags = VIDEO_FLAG_TYPE_CGA       },
     { .device = &realtek_rtg3105_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &realtek_rtg3106_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &sigma_device,                                  .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &tvga8900_device,                               .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &tvga9000b_device,                              .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &sigma_device,                                  .flags = VIDEO_FLAG_TYPE_CGA       },
     { .device = &et2000_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &et3000_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &et4000_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &v7_vga_1024i_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &wy700_device,                                  .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &v6355d_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &v6355d_device,                                 .flags = VIDEO_FLAG_TYPE_CGA       },
+    /* ISA/ISA16 */
+    { .device = &mach8_vga_isa_device,                          .flags = VIDEO_FLAG_TYPE_8514      },
+    { .device = &mach32_isa_device,                             .flags = VIDEO_FLAG_TYPE_8514      },
+    { .device = &gd5401_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &gd5402_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &gb1024_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &oti067_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &oti077_device,                                 .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &jvga_device,                                   .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &tvga8900_device,                               .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &tvga9000b_device,                              .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &mga_impression_plus_isa_device,                .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &et4000_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     /* ISA16 */
     { .device = &mach64gx_isa_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &chips_82c452_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5420_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5422_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5426_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5428_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5429_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5434_isa_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &compaq_qvision_1024i_device,                   .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &v7_vram_2_ergo_device,                         .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &ht216_standalone_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &inmos_isa_device,                              .flags = VIDEO_FLAG_TYPE_XGA       },
-    { .device = &jvga_device,                                   .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &radius_svga_multiview_isa_device,              .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &paradise_wd90c31_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &paradise_wd90c33_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_86c911_isa_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_86c924_isa_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_86c928_isa_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
@@ -128,15 +150,21 @@ video_cards[] = {
     { .device = &s3_86c805_isa_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &et4000w32_isa_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &et4000w32i_isa_device,                         .flags = VIDEO_FLAG_TYPE_NONE      },
+    /* EISA */
+    { .device = &mach32_eisa_device,                            .flags = VIDEO_FLAG_TYPE_8514      },
+    { .device = &compaq_qvision_1024e_device,                   .flags = VIDEO_FLAG_TYPE_NONE      },
     /* MCA */
     { .device = &mach32_mca_device,                             .flags = VIDEO_FLAG_TYPE_8514      },
     { .device = &gd5426_mca_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &gd5428_mca_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &gd5428_mca_jp_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &gd5428_mca_us_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &radius_svga_multiview_mca_device,              .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &et4000_mca_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     /* VLB */
+    { .device = &mga_impression_plus_vlb_device,                .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &mach32_vlb_device,                             .flags = VIDEO_FLAG_TYPE_8514      },
     { .device = &mach64gx_vlb_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &mach64gx_xpression_vlb_device,                 .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5424_vlb_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5426_vlb_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5428_vlb_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
@@ -144,6 +172,7 @@ video_cards[] = {
     { .device = &gd5430_vlb_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5434_vlb_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &ht216_32_standalone_device,                    .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &paradise_wd90c33_vlb_device,                   .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_86c928_vlb_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_86c805_vlb_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_trio32_vlb_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
@@ -158,62 +187,91 @@ video_cards[] = {
     { .device = &et4000w32i_vlb_device,                         .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &et4000w32p_vlb_device,                         .flags = VIDEO_FLAG_TYPE_NONE      },
     /* PCI */
-    { .device = &voodoo_banshee_pci_device,                     .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &voodoo_3_1000_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &voodoo_3_2000_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &voodoo_3_3000_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
+#ifdef RDV2X_RESEARCH_CARD
+    { .device = &verite_v1000_device,                           .flags = VIDEO_FLAG_TYPE_SPECIAL   },
+    { .device = &creative_ct6240_device,                        .flags = VIDEO_FLAG_TYPE_SPECIAL   },
+    { .device = &verite_v2200_research_device,                  .flags = VIDEO_FLAG_TYPE_SPECIAL   },
+#endif
+    { .device = &voodoo_banshee_pci_device,                     .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &voodoo_3_1000_device,                          .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &voodoo_3_2000_device,                          .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &voodoo_3_3000_device,                          .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mach64gt_device,                               .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mach64rage2_device,                            .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mach64gtb_device,                              .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mach64ragepro_pci_device,                      .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &mach32_pci_device,                             .flags = VIDEO_FLAG_TYPE_8514      },
-    { .device = &mach64gx_pci_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &mach64gx_pci_device,                           .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &mach64ct_device,                               .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &mach64vt_device,                               .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &mach64vt2_device,                              .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &mach64vt_device,                               .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mach64vt2_device,                              .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &ati_xpert128_pci_device,                       .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &ati_aiw128_pci_device,                         .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mach64gtc_device,                              .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mach64ragexl_pci_device,                       .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &bochs_svga_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &chips_69000_device,                            .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5430_pci_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &gd5434_pci_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &gd5436_pci_device,                             .flags = VIDEO_FLAG_TYPE_SECONDARY },
+    { .device = &gd5436_pci_device,                             .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &gd5440_pci_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &gd5446_pci_device,                             .flags = VIDEO_FLAG_TYPE_SECONDARY },
+    { .device = &gd5446_pci_device,                             .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &gd5480_pci_device,                             .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &millennium_device,                             .flags = VIDEO_FLAG_TYPE_SECONDARY },
-    { .device = &millennium_ii_device,                          .flags = VIDEO_FLAG_TYPE_SECONDARY },
-    { .device = &mystique_device,                               .flags = VIDEO_FLAG_TYPE_SECONDARY },
-    { .device = &mystique_220_device,                           .flags = VIDEO_FLAG_TYPE_SECONDARY },
+#ifdef RDV2X_RESEARCH_CARD
+    { .device = &verite_diamond_s220_device,                    .flags = VIDEO_FLAG_TYPE_SPECIAL   },
+    { .device = &verite_hercules_thriller3d_device,             .flags = VIDEO_FLAG_TYPE_SPECIAL   },
+#endif
+    { .device = &mga_impression_plus_pci_device,                .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &millennium_device,                             .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &millennium_ii_device,                          .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mystique_device,                               .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mystique_220_device,                           .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &s3_86c928_pci_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &s3_savage4_pci_device,                         .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_trio32_pci_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_trio3d2x_pci_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_trio64_pci_device,                          .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &s3_trio64vplus_pci_device,                     .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &s3_trio64v2dx_pci_device,                      .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &s3_virge_pci_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &s3_virge_dx_pci_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &s3_virge_gx_pci_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &s3_trio64vplus_pci_device,                     .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &s3_trio64v2dx_pci_device,                      .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &s3_virge_pci_device,                           .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &s3_virge_dx_pci_device,                        .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &s3_virge_gx_pci_device,                        .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &s3_virge_gx2_pci_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &s3_virge_vx_pci_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &s3_virge_vx_pci_device,                        .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &s3_vision864_pci_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_vision964_pci_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_vision868_pci_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_vision968_pci_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &tgui9440_pci_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &tgui9660_pci_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &tgui9680_pci_device,                           .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &tgui9680_pci_device,                           .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = &et4000w32p_pci_device,                         .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &p9100_viper_se_pci_device,                     .flags = VIDEO_FLAG_TYPE_NONE      },
+    { .device = &p9100_papilio_pci_device,                      .flags = VIDEO_FLAG_TYPE_NONE      },
     /* AGP */
-    { .device = &voodoo_banshee_agp_device,                     .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &velocity_100_agp_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &velocity_200_agp_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &voodoo_3_1000_agp_device,                      .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &voodoo_3_2000_agp_device,                      .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &voodoo_3_3000_agp_device,                      .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &voodoo_3_3500_agp_device,                      .flags = VIDEO_FLAG_TYPE_NONE      },
-    { .device = &millennium_ii_agp_device,                      .flags = VIDEO_FLAG_TYPE_SECONDARY },
+    { .device = &velocity_100_agp_device,                       .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &velocity_200_agp_device,                       .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &voodoo_banshee_agp_device,                     .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &voodoo_3_1000_agp_device,                      .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &voodoo_3_2000_agp_device,                      .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &voodoo_3_3000_agp_device,                      .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &voodoo_3_3500_agp_device,                      .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mach64ragepro_device,                          .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &ati_rage128_pro_device,                        .flags = VIDEO_FLAG_TYPE_SEC       },
+#ifdef USE_RAGE128_MAXX
+    { .device = &ati_rage128_maxx_device,                       .flags = VIDEO_FLAG_TYPE_SEC       },
+#endif /* USE_RAGE128_MAXX */
+    { .device = &mach64gtc_agp_device,                          .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &mach64ragelt_agp_device,                       .flags = VIDEO_FLAG_TYPE_SEC       },
+    { .device = &millennium_ii_agp_device,                      .flags = VIDEO_FLAG_TYPE_SEC       },
 #ifdef USE_G100
-    { .device = &productiva_g100_device,                        .flags = VIDEO_FLAG_TYPE_SPECIAL   },
+    { .device = &productiva_g100_device,                        .flags = VIDEO_FLAG_TYPE_SEC       },
 #endif /*USE_G100 */
+    { .device = &s3_savage4_agp_device,                         .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_trio3d2x_agp_device,                        .flags = VIDEO_FLAG_TYPE_NONE      },
     { .device = &s3_virge_gx2_agp_device,                       .flags = VIDEO_FLAG_TYPE_NONE      },
     /* LPT */
-    { .device = &hd44780_device,                                .flags = VIDEO_FLAG_TYPE_SPECIAL   },
+    { .device = &hd44780_device,                                .flags = VIDEO_FLAG_TYPE_SEC       },
     { .device = NULL,                                           .flags = VIDEO_FLAG_TYPE_NONE      }
   // clang-format on
 };
@@ -243,10 +301,11 @@ video_cards_migrate[] = {
     { .device = &gd5446_pci_device,                             .old_internal_name = "cl_gd5446_pci"                  },
     { .device = &gd5446_pci_device,                             .old_internal_name = "cl_gd5446_stb_pci"              },
     /* S3 86c911 ISA */
-    { .device = &s3_86c911_isa_device,                          .old_internal_name = "stealthvram_isa"                },
+    { .device = &s3_86c911_isa_device,                          .old_internal_name = "stealthvram911_isa"             },
     { .device = &s3_86c911_isa_device,                          .old_internal_name = "orchid_s3_911"                  },
     /* S3 86c924 ISA */
     { .device = &s3_86c924_isa_device,                          .old_internal_name = "ami_s3_924"                     },
+    { .device = &s3_86c924_isa_device,                          .old_internal_name = "stealthvram924_isa"             },
     /* S3 86c928 ISA */
     { .device = &s3_86c928_isa_device,                          .old_internal_name = "elsawin2k928_isa"               },
     { .device = &s3_86c928_isa_device,                          .old_internal_name = "metheus928_isa"                 },
@@ -380,39 +439,46 @@ vid_table_log(const char *fmt, ...)
 
 static pc_timer_t framerate_timer;
 
+static void *override_priv = NULL;
+static void (*override_callback)(void *priv, int val) = NULL;
+
 void* lightpen_priv = NULL;
 
 void (*lightpen_hsync_callback)(void*) = NULL;
 void (*lightpen_vsync_callback)(void*) = NULL;
-void (*lightpen_check_trigger_strobe)(void* priv, int x_offset, int y, int x_offset_from_hsync, int firstline, double hpix_clock, int monitor_used) = NULL;
+void (*lightpen_check_trigger_strobe)(void* priv, int x_offset, int y, int x_offset_from_hsync, int firstline, double hpix_clock, monitor_t *monitor) = NULL;
+
+static void
+video_update_monitor_framerate(monitor_t *monitor, UNUSED(void *priv))
+{
+    monitor->mon_actualrenderedframes = monitor->mon_renderedframes;
+    monitor->mon_renderedframes = 0;
+}
 
 void
-video_update_framerates(void* priv)
+video_update_framerates(UNUSED(void *priv))
 {
-    (void)priv;
-    int i = 0;
-
-    for (i = 0; i < GFXCARD_MAX; i++) {
-        monitors[i].mon_actualrenderedframes = monitors[i].mon_renderedframes;
-        monitors[i].mon_renderedframes = 0;
-    }
-
+    video_monitor_for_each(video_update_monitor_framerate, NULL);
     timer_on_auto(&framerate_timer, 1000 * 1000);
 }
 
 void
 video_reset_close(void)
 {
-    for (int i = 1; i < MONITORS_NUM; i++)
-        video_monitor_close(i);
+    video_input_shutdown();
+    video_monitor_close_secondary();
 
-    monitor_index_global = 0;
-    video_inform(VIDEO_FLAG_TYPE_NONE, &timing_default);
+    video_monitor_pending = video_primary_monitor;
+    video_inform_card(NULL, &timing_default, VIDEO_FLAG_TYPE_NONE, video_primary_monitor);
+    video_monitor_hide_refresh_rate(video_primary_monitor, 0);
+    video_monitor_set_name(video_primary_monitor, NULL);
+    override_priv     = NULL;
+    override_callback = NULL;
     was_reset = 0;
 }
 
 void
-video_lightpen_set_callbacks(void* priv, void (*lightpen_hsync)(void*), void (*lightpen_vsync)(void*), void (*lightpen_trigger_strobe)(void* priv, int x, int y, int x_offset_from_hsync, int firstline, double hpix_clock, int monitor_used))
+video_lightpen_set_callbacks(void* priv, void (*lightpen_hsync)(void*), void (*lightpen_vsync)(void*), void (*lightpen_trigger_strobe)(void* priv, int x, int y, int x_offset_from_hsync, int firstline, double hpix_clock, monitor_t *monitor))
 {
     lightpen_priv = priv;
     lightpen_hsync_callback = lightpen_hsync;
@@ -420,25 +486,51 @@ video_lightpen_set_callbacks(void* priv, void (*lightpen_hsync)(void*), void (*l
     lightpen_check_trigger_strobe = lightpen_trigger_strobe;
 }
 
+/* For a primary display that is not an svga_t: a pass-through card (the
+   Voodoo) owns the monitor while the override is set. */
 void
-video_lightpen_hsync(void)
+video_set_override_handler(void *priv, void (*set_override)(void *priv, int val))
 {
-    if (lightpen_hsync_callback)
+    override_priv     = priv;
+    override_callback = set_override;
+}
+
+int
+video_set_override(int val)
+{
+    if (!override_callback)
+        return 0;
+
+    override_callback(override_priv, val);
+    return 1;
+}
+
+static monitor_t *
+video_lightpen_monitor(void)
+{
+    monitor_t *monitor = mouse_get_input_monitor();
+    return monitor ? monitor : video_primary_monitor;
+}
+
+void
+video_lightpen_hsync(monitor_t *monitor)
+{
+    if (lightpen_hsync_callback && video_lightpen_monitor() == monitor)
         lightpen_hsync_callback(lightpen_priv);
 }
 
 void
-video_lightpen_vsync(void)
+video_lightpen_vsync(monitor_t *monitor)
 {
-    if (lightpen_vsync_callback)
+    if (lightpen_vsync_callback && video_lightpen_monitor() == monitor)
         lightpen_vsync_callback(lightpen_priv);
 }
 
 void
-video_lightpen_check_trigger_strobe(int x_offset, int y, int x_offset_from_hsync, int firstline, double pix_clock, int monitor_used)
+video_lightpen_check_trigger_strobe(int x_offset, int y, int x_offset_from_hsync, int firstline, double pix_clock, monitor_t *monitor)
 {
-    if (lightpen_check_trigger_strobe)
-        lightpen_check_trigger_strobe(lightpen_priv, x_offset, y, x_offset_from_hsync, firstline, pix_clock, monitor_used);
+    if (lightpen_check_trigger_strobe && monitor && mouse_get_input_monitor() == monitor)
+        lightpen_check_trigger_strobe(lightpen_priv, x_offset, y, x_offset_from_hsync, firstline, pix_clock, monitor);
 }
 
 static void
@@ -453,21 +545,10 @@ video_prepare(void)
     /* Reset the blend. */
     herc_blend = 0;
 
-    for (int i = 0; i < MONITORS_NUM; i++) {
-        /* Reset the CGA palette. */
-#if 0
-        if (monitors[i].mon_cga_palette)
-            *monitors[i].mon_cga_palette = 0;
-#endif
-        cgapal_rebuild_monitor(i);
-
-        /* Do an inform on the default values, so that that there's some sane values initialized
-           even if the device init function does not do an inform of its own. */
-        video_inform_monitor(VIDEO_FLAG_TYPE_SPECIAL, &timing_default, i);
-
-        monitors[i].mon_interlace = 0;
-        monitors[i].mon_composite = 0;
-    }
+    cgapal_rebuild_monitor(video_primary_monitor);
+    video_inform_card(NULL, &timing_default, VIDEO_FLAG_TYPE_SPECIAL, video_primary_monitor);
+    video_primary_monitor->mon_interlace = 0;
+    video_primary_monitor->mon_composite = 0;
 }
 
 void
@@ -481,32 +562,65 @@ void
 video_reset(int card)
 {
     /* This is needed to avoid duplicate resets. */
-    if ((video_get_type() != VIDEO_FLAG_TYPE_NONE) && was_reset)
+    if (was_reset)
         return;
 
     vid_table_log("VIDEO: reset (gfxcard[0]=%d, internal=%d)\n",
                   card, machine_has_flags(machine, MACHINE_VIDEO) ? 1 : 0);
 
-    monitor_index_global = 0;
+    const int external_card = (card != VID_NONE) && (card != VID_INTERNAL) && (card != VID_EXTERNAL) &&
+                              !machine_has_flags(machine, MACHINE_VIDEO_ONLY);
+
+    video_monitor_pending = video_primary_monitor;
+    if (external_card)
+        video_prepare();
+
     video_load_font(FONT_IBM_MDA_437_PATH, FONT_FORMAT_MDA, LOAD_FONT_NO_OFFSET);
 
-    for (uint8_t i = 1; i < GFXCARD_MAX; i ++) {
-        if ((card != VID_NONE) && !machine_has_flags(machine, MACHINE_VIDEO_ONLY) &&
-            (gfxcard[i] > VID_INTERNAL) && device_is_valid(video_card_getdevice(gfxcard[i]), machine)) {
-            video_monitor_init(i);
-            monitor_index_global = 1;
-            device_add_inst(video_cards[gfxcard[i]].device, i + 1);
-            monitor_index_global = 0;
+    int cards[GFXCARD_MAX] = { card };
+    for (int i = 1; i < GFXCARD_MAX; i++) {
+        if (video_card_can_select(machine, cards, i, gfxcard[i]))
+            cards[i] = gfxcard[i];
+        else {
+            pclog("VIDEO: skipping incompatible adapter '%s' in slot %d\n",
+                  video_get_internal_name(gfxcard[i]), i + 1);
+            gfxcard[i] = VID_NONE;
         }
     }
 
-    /* Do not initialize internal cards here. */
-    if ((card > VID_INTERNAL) && !machine_has_flags(machine, MACHINE_VIDEO_ONLY)) {
+    for (int i = 1; i < GFXCARD_MAX; i++) {
+        /* None and Internal have no device to add here, and External is a placeholder
+           for the machine's own output, so none of the three is a card for this loop. */
+        if ((gfxcard[i] == VID_NONE) || (gfxcard[i] == VID_INTERNAL) || (gfxcard[i] == VID_EXTERNAL))
+            continue;
+
+        monitor_t *monitor = video_monitor_create(VIDEO_MONITOR_VIDEO);
+        video_inform_card(NULL, &timing_default, VIDEO_FLAG_TYPE_SPECIAL, monitor);
+        video_monitor_set_name(monitor, video_cards[gfxcard[i]].device->name);
+        video_monitor_pending = monitor;
+        void *device = device_add_inst(video_cards[gfxcard[i]].device, i + 1);
+        video_monitor_pending = video_primary_monitor;
+        if (!device)
+            video_monitor_close(monitor);
+#ifdef USE_CLI
+        else
+            cli_render_monitor = monitor; /* show the last secondary card */
+#endif
+    }
+
+    /* Do not initialize internal cards here, and the external entry is never a card. */
+    /* Name the primary display after what drives it, unless a device already
+       named it (the machine's own video starts before this). */
+    if (!video_primary_monitor->name[0]) {
+        const device_t *primary = external_card ? video_cards[card].device :
+                                  machine_has_flags(machine, MACHINE_VIDEO) ? machine_get_vid_device(machine) : NULL;
+        if (primary)
+            video_monitor_set_name(video_primary_monitor, primary->name);
+    }
+
+    if (external_card) {
         vid_table_log("VIDEO: initializing '%s'\n", video_cards[card].device->name);
 
-        video_prepare();
-
-        /* Initialize the video card. */
         device_add_inst(video_cards[card].device, 1);
     }
 
@@ -523,7 +637,7 @@ video_post_reset(void)
 
     int ibm8514_has_vga = 0;
     if (gfxcard[0] == VID_INTERNAL)
-        ibm8514_has_vga = (video_get_type_monitor(0) == VIDEO_FLAG_TYPE_8514);
+        ibm8514_has_vga = (video_get_type_monitor(video_primary_monitor) == VIDEO_FLAG_TYPE_8514);
     else if (gfxcard[0] != VID_NONE)
         ibm8514_has_vga = (video_card_get_flags(gfxcard[0]) == VIDEO_FLAG_TYPE_8514);
     else
@@ -540,6 +654,11 @@ video_post_reset(void)
 
     if (da2_standalone_enabled)
         da2_device_add();
+
+    if (pc98_wab_enabled && machine_has_bus(machine, MACHINE_BUS_CBUS))
+        device_add(&pc98_wab_device);
+
+    video_input_sync_active();
 }
 
 void
@@ -548,6 +667,10 @@ video_voodoo_init(void)
     /* Enable the Voodoo if configured. */
     if (voodoo_enabled)
         device_add(&voodoo_device);
+
+    /* Enable the PowerVR PCX1/PCX2 if configured. */
+    if (powervr_enabled)
+        device_add(&powervr_pcx_device);
 }
 
 int
@@ -578,6 +701,97 @@ video_card_has_config(int card)
         return 0;
 
     return (device_has_config(video_cards[card].device) ? 1 : 0);
+}
+
+/* The built-in video is not one of the video_cards[], so its class has to come from the
+   machine's own adapter: the GA-586IS's 8514/A and the PS/55 Display Adapter B-II are
+   the only two that have one, and the machine's own XGA is not emulated. */
+int
+video_get_primary_flags(int m, int card)
+{
+    if (card != VID_INTERNAL)
+        return video_card_get_flags(card);
+
+    if (machine_get_vid_device(m) == &mach32_onboard_pci_device)
+        return VIDEO_FLAG_TYPE_8514;
+
+    if (machine_get_vid_device(m) == &ps55db2_device)
+        return VIDEO_FLAG_TYPE_DA2;
+
+    return VIDEO_FLAG_TYPE_NONE;
+}
+
+static int
+video_cards_compatible(int m, int first, int second)
+{
+    const device_t *a = first == VID_INTERNAL ? machine_get_vid_device(m) : video_card_getdevice(first);
+    const device_t *b = video_card_getdevice(second);
+    const int a_bus = a ? a->flags : 0;
+    const int b_bus = b->flags;
+    const int a_type = video_get_primary_flags(m, first);
+    const int b_type = video_card_get_flags(second);
+    const int a_mono = a_type == VIDEO_FLAG_TYPE_MDA;
+    const int b_mono = b_type == VIDEO_FLAG_TYPE_MDA;
+    const int a_isa_color = (a_bus & (DEVICE_ISA | DEVICE_ISA16)) && !a_mono && a != &hd44780_device;
+    const int b_isa_color = (b_bus & (DEVICE_ISA | DEVICE_ISA16)) && !b_mono && b != &hd44780_device;
+    const int b_is_secondary_ega = b == &ega_device;
+
+    /* IBM EGA's secondary switch settings require a separate MDA or CGA. */
+    if (b_is_secondary_ega && a != &mda_device && a != &cga_device)
+        return 0;
+
+    /* ISA CGA, EGA and (S)VGA share legacy resources, even across different models. */
+    if (!b_is_secondary_ega &&
+        ((a_isa_color && b_isa_color) ||
+         (a_isa_color && (b_bus & (DEVICE_PCI | DEVICE_AGP))) ||
+         (b_isa_color && (a_bus & (DEVICE_PCI | DEVICE_AGP))) ||
+         (a_bus & b_bus & DEVICE_AGP)))
+        return 0;
+
+    /* The Genius and WY-700 decode both monochrome and color resources. */
+    if ((a_mono && b_mono) ||
+        (b_mono && (a == &genius_device || a == &wy700_device)) ||
+        (a_mono && (b == &genius_device || b == &wy700_device)))
+        return 0;
+
+    return b_mono || b_type == VIDEO_FLAG_TYPE_SEC ||
+           ((b_type == VIDEO_FLAG_TYPE_CGA || b_isa_color) &&
+            (a_mono || a == &hd44780_device));
+}
+
+int
+video_card_can_select(int m, const int *cards, int slot, int card)
+{
+    const int primary = slot == 0 ? card : cards[0];
+
+    if (card == VID_NONE)
+        return slot != 0 || !machine_has_flags(m, MACHINE_VIDEO_ONLY);
+    if (card == VID_EXTERNAL)
+        return slot == 1 && primary == VID_INTERNAL && machine_has_flags(m, MACHINE_VIDEO_EXT);
+    if (card == VID_INTERNAL) {
+        if (slot != 0 || !machine_has_flags(m, MACHINE_VIDEO))
+            return 0;
+    } else if (!device_is_valid(video_card_getdevice(card), m) ||
+               (machine_has_flags(m, MACHINE_VIDEO_ONLY) &&
+                (slot == 0 || !machine_has_flags(m, MACHINE_VIDEO_EXT)))) {
+        return 0;
+    }
+
+    if (slot > 0 && primary == VID_NONE)
+        return 0;
+
+    for (int i = 0; i < GFXCARD_MAX; i++) {
+        if (i == slot || cards[i] == VID_NONE)
+            continue;
+        if (cards[i] == VID_EXTERNAL) {
+            if (primary != VID_INTERNAL)
+                return 0;
+            continue;
+        }
+        if (!video_cards_compatible(m, i < slot ? cards[i] : card, i < slot ? card : cards[i]))
+            return 0;
+    }
+    return 1;
 }
 
 const char *
@@ -647,7 +861,7 @@ unsigned
 video_get_wait_states(uint32_t address, int write, unsigned size,
                       uint64_t cpu_cycle)
 {
-    const video_timings_t *timings = monitors[0].mon_vid_timings;
+    const video_timings_t *timings = video_get_primary_timings();
 
     if (timings && timings->wait_states)
         return timings->wait_states(address, write, size, cpu_cycle,
@@ -656,7 +870,7 @@ video_get_wait_states(uint32_t address, int write, unsigned size,
     /* Preserve the previous exact-808x behavior for ordinary ISA CGA while
      * avoiding the IBM table for machine-integrated video buses. */
     if (timings && (timings->type == VIDEO_ISA) &&
-        (video_get_type_monitor(0) == VIDEO_FLAG_TYPE_CGA))
+        (video_get_type_monitor(video_primary_monitor) == VIDEO_FLAG_TYPE_CGA))
         return video_default_cga_wait_states(address, cpu_cycle);
 
     return 0;

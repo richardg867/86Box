@@ -1,5 +1,10 @@
 name: CodeQL Analysis (macos)
 
+# Each analysis uploads its results under its own category, so that analyses
+# of different platforms and configurations don't replace each other's
+# results. These Debug builds double as compile checks, which is why the
+# CMake workflows leave them out of their reduced matrix.
+
 on:
 
   push:
@@ -14,7 +19,15 @@ on:
       - vcpkg.json
       - "!**/Makefile*"
 
+  # Closing a pull request (including merging it) starts a run that builds
+  # nothing, only cancelling the run in progress through the concurrency
+  # group below
   pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - closed
     branches: [ "master" ]
     paths:
       - src/**
@@ -29,16 +42,23 @@ on:
   schedule:
     - cron: '22 11 * * 0'
 
+# Cancel superseded runs for the same pull request. Pushes to master share
+# a group too, so that while one is building, only the newest of the pushes
+# after it waits instead of all of them. Other events get a unique group so
+# that they are never cancelled or held back.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/master' && github.event_name == 'push' && 'master') || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
 
   analyze-macos:
 
-    name: "${{ matrix.ui.name }}, ${{ matrix.build.name }}, ${{ matrix.dynarec.name }}, ${{ matrix.environment.arch }}"
+    name: "${{ matrix.ui.name }}, ${{ matrix.build.name }}, ${{ matrix.environment.arch }}"
+
+    if: github.event.action != 'closed'
 
     runs-on: ${{ matrix.environment.runner }}
-
-    env:
-      BUILD_WRAPPER_OUT_DIR: build_wrapper_output_directory # Directory where build-wrapper output will be placed
 
     permissions:
       actions: read
@@ -58,35 +78,22 @@ jobs:
 #          - name: Dev
 #            preset: development
 #            slug: -Dev
-        dynarec:
-          - name: ODR
-            new: off
-            slug: -ODR
-          - name: NDR
-            new: on
-            slug: -NDR
         ui:
 #          - name: SDL GUI
+#            id: sdl
 #            qt: off
 #            slug: -SDL
 #            static: on
-          - name: Qt 5 GUI
+          - name: Qt 6 GUI
+            id: qt6
             qt: on
-            slug: -Qt5
+            slug: -Qt6
             packages: >-
-              qt@5
+              qt
         environment:
-          - arch: x86_64
-            slug: -x86_64
-            runner: macos-15-intel
-#          - arch: arm64
-#            slug: -arm64
-#            runner: macos-15
-#        exclude:
-#          - dynarec:
-#              new: off
-#            environment:
-#              arch: arm64
+          - arch: arm64
+            slug: -arm64
+            runner: macos-15
 
     steps:
       - name: Install dependencies
@@ -101,6 +108,7 @@ jobs:
           libserialport
           vulkan-headers
           zstd
+          libarchive
           ${{ matrix.ui.packages }}
 
       - name: Checkout repository
@@ -108,43 +116,30 @@ jobs:
         with:
           fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
 
-      - name: Install Build Wrapper
-        uses: SonarSource/sonarqube-scan-action/install-build-wrapper@22918119ff8e1ca75a623e15c8296b6ea4fbe28f #v8.2.1
-
       - name: Initialize CodeQL
         uses: github/codeql-action/init@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38
         with:
           languages: ${{ matrix.language }}
           config-file: ./.github/codeql/codeql-config.yml
+          # TRAP caches of C++ take up much of the repository's cache space
+          # for little benefit, so don't use them
+          trap-caching: false
 
       - name: Configure CMake
         run: >-
           cmake -S . -B build --preset ${{ matrix.build.preset }}
-          -D NEW_DYNAREC=${{ matrix.dynarec.new }}
+          -D CMAKE_OSX_ARCHITECTURES=${{ matrix.environment.arch }}
           -D QT=${{ matrix.ui.qt }}
-          -D Qt5_ROOT=$(brew --prefix qt@5)
-          -D Qt5LinguistTools_ROOT=$(brew --prefix qt@5)
+          -D Qt6_ROOT=$(brew --prefix qt)
+          -D Qt6LinguistTools_ROOT=$(brew --prefix qt)
           -D OpenAL_ROOT=$(brew --prefix openal-soft)
           -D LIBSERIALPORT_ROOT=$(brew --prefix libserialport)
+          -D LibArchive_ROOT=$(brew --prefix libarchive)
 
       - name: Build
-        run: |
-          build-wrapper-macosx-x86 --out-dir ${{ env.BUILD_WRAPPER_OUT_DIR }} cmake --build build
+        run: cmake --build build
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38
         with:
-          category: "/language:${{matrix.language}}"
-
-      - name: SonarQube Scan
-#        if: matrix.build.preset == 'dev_debug' && matrix.dynarec.new == 'on' && matrix.ui.qt == 'on' && env.SONAR_TOKEN != ''
-        if: 0
-        uses: SonarSource/sonarqube-scan-action@22918119ff8e1ca75a623e15c8296b6ea4fbe28f #v8.2.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-#          SONAR_ROOT_CERT: ${{ secrets.SONAR_ROOT_CERT }}
-        with:
-           # Consult https://docs.sonarsource.com/sonarqube-server/latest/analyzing-source-code/scanners/sonarscanner/ for more information and options
-           args: >
-             --define sonar.cfamily.compile-commands=build/compile_commands.json
+          category: "/language:${{ matrix.language }}/os:macos/ui:${{ matrix.ui.id }}"

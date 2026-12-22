@@ -24,6 +24,7 @@
 #include <86box/device.h>
 #include <86box/io.h>
 #include <86box/isapnp.h>
+#include <86box/machine.h>
 #include <86box/plat_unused.h>
 #include "cpu.h"
 
@@ -124,6 +125,8 @@ typedef struct {
     uint8_t  reg;
     uint8_t  key_pos : 5;
     uint16_t read_data_addr;
+    uint16_t address_port;
+    uint16_t write_port;
 
     isapnp_card_t   *first_card;
     isapnp_card_t   *isolated_card;
@@ -293,6 +296,21 @@ isapnp_reset_ld_regs(isapnp_device_t *ld)
         ld->regs[0x70] = ld->defs[0x70];
 }
 
+static void isapnp_ld_io_remove(isapnp_device_t *ld);
+static void isapnp_ld_io_set(isapnp_device_t *ld);
+
+/* A logical device's registers back to their power-up values, as the Reset
+   command and RESET_DRV load them (Plug and Play ISA 1.0a, 4.5), and the
+   card told. The I/O range check answers where the registers now say. */
+static void
+isapnp_reset_ld(isapnp_card_t *card, isapnp_device_t *ld)
+{
+    isapnp_ld_io_remove(ld);
+    isapnp_reset_ld_regs(ld);
+    isapnp_ld_io_set(ld);
+    isapnp_device_config_changed(card, ld);
+}
+
 static uint8_t
 isapnp_read_rangecheck(UNUSED(uint16_t addr), void *priv)
 {
@@ -319,11 +337,14 @@ isapnp_read_common(isapnp_t *dev, isapnp_card_t *card, isapnp_device_t *ld, uint
             dev->isolated_card = card;
 
             if (card) {
-                if (card->serial_read_pair) { /* second byte (aa/00) */
-                    card->serial_read <<= 1;
+                /* A card only drives the bus for a 1 bit (55h, then AAh). For a 0 bit
+                   it drives nothing, so the read returns the floating bus value FFh;
+                   some BIOSes count anything else on a 0 bit as a read port conflict. */
+                if (card->serial_read_pair) { /* second byte (aa/ff) */
+                    card->serial_read = (card->serial_read == 0x55) ? 0xaa : 0xff;
                     if (!card->serial_read_pos)
                         card->rom_pos = 0x09;
-                } else {                              /* first byte (55/00) */
+                } else {                              /* first byte (55/ff) */
                     if (card->serial_read_pos < 64) { /* reading 64-bit vendor/serial */
                         bit        = (card->rom[card->serial_read_pos >> 3] >> (card->serial_read_pos & 0x7)) & 0x01;
                         next_shift = (!!(card->id_checksum & 0x02) ^ !!(card->id_checksum & 0x01) ^ bit) & 0x01;
@@ -335,7 +356,7 @@ isapnp_read_common(isapnp_t *dev, isapnp_card_t *card, isapnp_device_t *ld, uint
                         bit = (card->id_checksum >> (card->serial_read_pos & 0x7)) & 0x01;
                     }
                     isapnp_log("ISAPnP: Read bit %d of byte %02X (%02X) = %d\n", card->serial_read_pos & 0x7, card->serial_read_pos >> 3, card->rom[card->serial_read_pos >> 3], bit);
-                    card->serial_read     = bit ? 0x55 : 0x00;
+                    card->serial_read     = bit ? 0x55 : 0xff;
                     card->serial_read_pos = (card->serial_read_pos + 1) % 72;
                 }
                 card->serial_read_pair ^= 1;
@@ -531,8 +552,7 @@ isapnp_write_common(isapnp_t *dev, isapnp_card_t *card, isapnp_device_t *ld, uin
                     ld = card->first_ld;
                     while (ld) {
                         if (card->state != PNP_STATE_WAIT_FOR_KEY) {
-                            isapnp_reset_ld_regs(ld);
-                            isapnp_device_config_changed(card, ld);
+                            isapnp_reset_ld(card, ld);
                             reset_cards++;
                         }
                         ld = ld->next;
@@ -758,8 +778,12 @@ isapnp_init(UNUSED(const device_t *info))
     isapnp_t *dev = (isapnp_t *) calloc(1, sizeof(isapnp_t));
     memset(dev, 0, sizeof(isapnp_t));
 
-    io_sethandler(0x279, 1, NULL, NULL, NULL, isapnp_write_addr, NULL, NULL, dev);
-    io_sethandler(0xa79, 1, NULL, NULL, NULL, isapnp_write_data, NULL, NULL, dev);
+    /* FreeBSD sys/isa/pnpreg.h: PC-98 C-Bus uses 0259h/0A59h. */
+    const int pc98 = machine_has_bus(machine, MACHINE_PC98);
+    dev->address_port = pc98 ? 0x259 : 0x279;
+    dev->write_port = pc98 ? 0xa59 : 0xa79;
+    io_sethandler(dev->address_port, 1, NULL, NULL, NULL, isapnp_write_addr, NULL, NULL, dev);
+    io_sethandler(dev->write_port, 1, NULL, NULL, NULL, isapnp_write_data, NULL, NULL, dev);
 
     return dev;
 }
@@ -786,9 +810,10 @@ isapnp_close(void *priv)
         card = next_card;
     }
 
-    io_removehandler(0x279, 1, NULL, NULL, NULL, isapnp_write_addr, NULL, NULL, dev);
-    io_removehandler(0xa79, 1, NULL, NULL, NULL, isapnp_write_data, NULL, NULL, dev);
+    io_removehandler(dev->address_port, 1, NULL, NULL, NULL, isapnp_write_addr, NULL, NULL, dev);
+    io_removehandler(dev->write_port, 1, NULL, NULL, NULL, isapnp_write_data, NULL, NULL, dev);
 
+    isapnp_set_read_data(0, dev);
     free(dev);
 }
 
@@ -828,6 +853,17 @@ isapnp_add_card(uint8_t *rom, uint16_t rom_size,
         isapnp_update_card_rom(card, rom, rom_size);
 
     return card;
+}
+
+/* Whether a card is in Wait for Key with no initiation key being received,
+   for a card whose own activation scheme gives way to Plug and Play's. */
+int
+isapnp_card_waiting_for_key(void *priv)
+{
+    const isapnp_card_t *card = (isapnp_card_t *) priv;
+    const isapnp_t      *dev  = (isapnp_t *) device_get_priv(&isapnp_device);
+
+    return (card->state == PNP_STATE_WAIT_FOR_KEY) && (!dev || !dev->key_pos);
 }
 
 void
@@ -1279,7 +1315,9 @@ isapnp_activate(void *priv, uint16_t base, uint8_t irq, int active)
         ld->defs[0x61] = base & 0xff;
         ld->defs[0x70] = irq;
 
+        isapnp_ld_io_remove(ld);
         isapnp_reset_ld_regs(ld);
+        isapnp_ld_io_set(ld);
     }
 }
 
@@ -1329,18 +1367,21 @@ isapnp_set_device_defaults(void *priv, uint8_t ldn, const isapnp_device_config_t
     ld->defaults = config;
 }
 
+/* Every logical device of a card back to its power-up registers, as the
+   Reset command loads them: "The configuration registers for all logical
+   devices are loaded with their power-up values from non-volatile memory
+   or jumpers" (Plug and Play ISA 1.0a, 4.5) -- the card's defaults
+   (isapnp_set_device_defaults, isapnp_activate), and zero where it gave
+   none. The CSN and the card's state are kept, as the Reset command keeps
+   them; isapnp_power_up_card resets those too. */
 void
 isapnp_reset_card(void *priv)
 {
     isapnp_card_t   *card = (isapnp_card_t *) priv;
     isapnp_device_t *ld   = card->first_ld;
 
-    /* Reset all logical devices. */
     while (ld) {
-        /* Reset the logical device's configuration. */
-        isapnp_reset_ld_config(ld);
-        isapnp_device_config_changed(card, ld);
-
+        isapnp_reset_ld(card, ld);
         ld = ld->next;
     }
 }
@@ -1358,9 +1399,53 @@ isapnp_reset_device(void *priv, uint8_t ldn)
     if (!ld) /* none found */
         return;
 
-    /* Reset the logical device's configuration. */
-    isapnp_reset_ld_config(ld);
-    isapnp_device_config_changed(card, ld);
+    isapnp_reset_ld(card, ld);
+}
+
+/* A card's own power-up reset, what RESET_DRV does to every card: "it
+   enters the Wait for Key state. All CSNs are reset to 0x0. The
+   configuration registers for all logical devices are loaded with their
+   power-up values" (Plug and Play ISA 1.0a, 4.5). For a card whose own
+   reset includes its Plug and Play logic. A state a chip is forced into
+   (isapnp_enable_card) stays. */
+void
+isapnp_power_up_card(void *priv)
+{
+    isapnp_card_t *card = (isapnp_card_t *) priv;
+    isapnp_t      *dev  = (isapnp_t *) device_get_priv(&isapnp_device);
+
+    if (dev != NULL) {
+        if (dev->isolated_card == card)
+            dev->isolated_card = NULL;
+        if (dev->current_ld_card == card) {
+            dev->current_ld      = NULL;
+            dev->current_ld_card = NULL;
+        }
+    }
+    if ((card->enable != ISAPNP_CARD_FORCE_CONFIG) && (card->enable != ISAPNP_CARD_FORCE_SLEEP))
+        card->state = PNP_STATE_WAIT_FOR_KEY;
+    isapnp_set_csn(card, 0);
+    isapnp_reset_card(card);
+}
+
+/* A register a card changed itself, stored as the host will read it back:
+   for a card whose Plug and Play registers are its own configuration
+   registers, changed another way too. The card is not called back. */
+void
+isapnp_set_reg(void *priv, uint8_t ldn, uint8_t reg, uint8_t val)
+{
+    isapnp_card_t   *card = (isapnp_card_t *) priv;
+    isapnp_device_t *ld   = card->first_ld;
+
+    while (ld && (ld->number != ldn))
+        ld = ld->next;
+
+    if (!ld)
+        return;
+
+    isapnp_ld_io_remove(ld);
+    ld->regs[reg] = val;
+    isapnp_ld_io_set(ld);
 }
 
 static const device_t isapnp_device = {

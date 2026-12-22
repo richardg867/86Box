@@ -1,22 +1,28 @@
 #ifndef QT_PREFERENCES_HPP
 #define QT_PREFERENCES_HPP
 
-#include <QDialog>
 #include <QTranslator>
 
-namespace Ui {
-class Preferences;
-}
+#include "qt_pageddialog.hpp"
 
+class PreferencesGeneral;
 class PreferencesEmulator;
+class PreferencesSound;
 class PreferencesInput;
 class PreferencesKeyBindings;
+class PreferencesManager;
 
-class Preferences : public QDialog {
+/* The preferences of the emulator and the VM manager, saved to the global
+   configuration. The pages only save the preferences; applying them is up
+   to the caller. */
+class Preferences : public PagedDialog {
     Q_OBJECT
 
 public:
-    explicit Preferences(QWidget *parent = nullptr);
+    /* The manager page is shown in the built-in VM manager, and in a machine
+       it supervises; while machines are running, it cannot change the system
+       directory. */
+    Preferences(bool showManager, bool machinesRunning, QWidget *parent = nullptr);
     ~Preferences();
     void save();
 
@@ -28,6 +34,7 @@ public:
 #endif
     static int     languageCodeToId(QString langCode);
     static QString languageIdToCode(int id);
+    static QString labelColon();
     static void    getSysLang(QObject *parent = nullptr);
     static void    loadTranslators(QObject *parent = nullptr);
     static void    reloadStrings();
@@ -52,12 +59,14 @@ protected slots:
     void accept() override;
 
 private:
-    Ui::Preferences            *ui;
     static bool       loadQtTranslations(const QString name);
 
+    PreferencesGeneral         *general;
     PreferencesEmulator        *emulator;
+    PreferencesSound           *sound;
     PreferencesInput           *input;
     PreferencesKeyBindings     *key_bindings;
+    PreferencesManager         *manager = nullptr;
 };
 
 #endif // QT_PREFERENCES_HPP

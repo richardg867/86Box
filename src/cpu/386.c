@@ -29,12 +29,14 @@
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
 #include <86box/gdbstub.h>
+#include <86box/debugger.h>
+#include <86box/automation.h>
 #ifndef OPS_286_386
 #    define OPS_286_386
 #endif
 #include "x86seg.h"
 #include "386_common.h"
-#ifdef USE_NEW_DYNAREC
+#ifdef USE_DYNAREC
 #    include "codegen.h"
 #endif
 
@@ -221,6 +223,35 @@ fetch_ea_16_long(uint32_t rmdat)
 
 #include "386_ops.h"
 
+/* What the tables above hold for an opcode the processor does not have, so
+   that a debugger can tell. */
+const OpFn x86_2386_illegal_op = ILLEGAL;
+/* And for the x87 opcodes, 16- and 32-bit addressing. */
+const OpFn x86_2386_fpu_illegal_op[2] = { FPU_ILLEGAL_a16, FPU_ILLEGAL_a32 };
+
+void
+cpu_bus_stall(int clocks)
+{
+    if (clocks <= 0)
+        return;
+    cycles -= clocks;
+    /* A memory grant advances device time immediately, including inside an
+     * opcode. Interpreter retirement and dynarec accounting subtract this
+     * interim TSC delta instead of charging it a second time. */
+    tsc += (uint32_t) clocks;
+}
+
+static int32_t
+cpu_bus_period(void)
+{
+    /* RESET can leave the instruction loop before its timer epilogue.
+     * A synchronous bus wait may already have crossed the deadline: dispatch
+     * it before computing a period, otherwise a negative period spins forever. */
+    if (TIMER_VAL_LESS_THAN_VAL(timer_target, tsc))
+        timer_process();
+    return (int32_t) (timer_target - tsc) + 1;
+}
+
 void
 exec386_2386(int32_t cycs)
 {
@@ -232,12 +263,13 @@ exec386_2386(int32_t cycs)
     int32_t  oldcyc;
     int32_t  cycle_period;
     int32_t  ins_cycles;
+    uint64_t ins_tsc;
     uint32_t addr;
 
     cycles += cycs;
 
     while (cycles > 0) {
-        cycle_period = (timer_target - (uint64_t) tsc) + 1;
+        cycle_period = cpu_bus_period();
 
         x86_was_reset = 0;
         cycdiff       = 0;
@@ -245,15 +277,12 @@ exec386_2386(int32_t cycs)
         while (cycdiff < cycle_period) {
             int ins_fetch_fault = 0;
             ins_cycles = cycles;
+            ins_tsc             = tsc;
 
             oldcs  = CS;
             oldcpl = CPL;
             cpu_state.oldpc = cpu_state.pc;
             cpu_state.op32  = use32;
-
-#ifndef USE_NEW_DYNAREC
-            x86_was_reset = 0;
-#endif
 
             cpu_state.ea_seg = &cpu_state.seg_ds;
             cpu_state.ssegs  = 0;
@@ -262,7 +291,7 @@ exec386_2386(int32_t cycs)
                 inboard_post_fixups();
 
             fetchdat = fastreadl_fetch(cs + cpu_state.pc);
-            ol = opcode_length[fetchdat & 0xff];
+            ol = opcode_min_length[fetchdat & 0xff];
             if ((ol == 3) && opcode_has_modrm[fetchdat & 0xff] && (((fetchdat >> 14) & 0x03) == 0x03))
                 ol = 2;
 
@@ -318,11 +347,6 @@ exec386_2386(int32_t cycs)
                 x386_log("[%04X:%08X] ABRT\n", CS, cpu_state.pc);
 #endif
 
-#ifndef USE_NEW_DYNAREC
-            if (!use32)
-                cpu_state.pc &= 0xffff;
-#endif
-
             if (cpu_flush_pending == 1)
                 cpu_flush_pending++;
             else if (cpu_flush_pending == 2) {
@@ -339,16 +363,14 @@ exec386_2386(int32_t cycs)
                 cpu_state.abrt = 0;
                 x86_doabrt_2386(tempi);
                 if (cpu_state.abrt) {
+                    int second_abrt = cpu_state.abrt & ABRT_MASK;
                     cpu_state.abrt = 0;
-#ifndef USE_NEW_DYNAREC
-                    CS = oldcs;
-#endif
                     cpu_state.pc = cpu_state.oldpc;
                     x386_log("Double fault\n");
-                    pmodeint_2386(8, 0);
+                    x86_fault_in_delivery_2386(tempi, second_abrt);
                     if (cpu_state.abrt) {
                         cpu_state.abrt = 0;
-                        softresetx86();
+                        softresetx86_from(SOFT_RESET_SHUTDOWN);
                         cpu_set_edx();
 #ifdef ENABLE_386_LOG
                         x386_log("Triple fault - reset\n");
@@ -390,17 +412,30 @@ exec386_2386(int32_t cycs)
 #else
                 nmi = 0;
 #endif
-            } else if ((cpu_state.flags & I_FLAG) && pic.int_pending && !cpu_end_block_after_ins) {
-                vector = picinterrupt();
+            } else if ((cpu_state.flags & I_FLAG) && x86_external_interrupt_pending() && !cpu_end_block_after_ins) {
+                cpu_pc98_interrupt_wait();
+                vector = x86_external_interrupt_vector();
                 if (vector != -1) {
                     flags_rebuild();
                     if (msw & 1)
                         pmodeint_2386(vector, 0);
-                    else {
-                        writememw(ss, (SP - 2) & 0xFFFF, cpu_state.flags);
-                        writememw(ss, (SP - 4) & 0xFFFF, CS);
-                        writememw(ss, (SP - 6) & 0xFFFF, cpu_state.pc);
-                        SP -= 6;
+                    else if ((vector << 2UL) + 3UL > idt.limit) {
+                        /* Beyond the IDT limit: double fault on the 386 to
+                           the P5, #GP on the P6 */
+                        cpu_state.oldpc = cpu_state.pc;
+                        x86_int(is_p6 ? 0x0d : 0x08);
+                    } else {
+                        if (stack32) {
+                            writememw(ss, ESP - 2, cpu_state.flags);
+                            writememw(ss, ESP - 4, CS);
+                            writememw(ss, ESP - 6, cpu_state.pc);
+                            ESP -= 6;
+                        } else {
+                            writememw(ss, (SP - 2) & 0xFFFF, cpu_state.flags);
+                            writememw(ss, (SP - 4) & 0xFFFF, CS);
+                            writememw(ss, (SP - 6) & 0xFFFF, cpu_state.pc);
+                            SP -= 6;
+                        }
                         addr = (vector << 2) + idt.base;
                         cpu_state.flags &= ~I_FLAG;
                         cpu_state.flags &= ~T_FLAG;
@@ -411,7 +446,7 @@ exec386_2386(int32_t cycs)
             }
 
             ins_cycles -= cycles;
-            tsc += ins_cycles;
+            cpu_bus_retire(ins_cycles, ins_tsc);
 
             cycdiff = oldcyc - cycles;
 
@@ -428,6 +463,10 @@ exec386_2386(int32_t cycs)
             if (gdbstub_instruction())
                 return;
 #endif
+            if (automation_int_pending)
+                automation_int_check();
+            if (DEBUGGER_INSTRUCTION())
+                return;
         }
     }
 }

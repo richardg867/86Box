@@ -1,3 +1,19 @@
+/* Recompiler-only state for the K5's REP CMPS loop entry. The op ends the
+   block after every iteration and re-enters it, so the credit is set at
+   the re-entry site and consumed by the next iteration's cost: an
+   iteration that did not arrive by re-entering is the first of its
+   execution and pays RCMP_K5_ENTRY; the rest pay nothing. */
+static int k5_rep_cmps_credit = 0;
+
+static inline int
+k5_rep_cmps_cost(void)
+{
+    int cost = RCMP_K5_ENTRY - k5_rep_cmps_credit;
+
+    k5_rep_cmps_credit = 0;
+    return cost;
+}
+
 #define REP_OPS(size, CNT_REG, SRC_REG, DEST_REG)                                                                 \
     static int opREP_INSB_##size(UNUSED(uint32_t fetchdat))                                                       \
     {                                                                                                             \
@@ -15,8 +31,17 @@
             if (cpu_state.abrt)                                                                                   \
                 return 1;                                                                                         \
                                                                                                                   \
+            const uint32_t dr6 = dr[6];                                                                           \
+            const int      tr  = trap;                                                                            \
             temp = inb(DX);                                                                                       \
             writememb_n(es, DEST_REG, addr64, temp);                                                              \
+            if (cpu_state.abrt) {                                                                                 \
+                /* The store faulted, so the instruction did not execute and its port                             \
+                   read takes no I/O breakpoint trap (Intel 1999 vol. 3 p. 15-9). */                              \
+                dr[6] = dr6;                                                                                      \
+                trap  = tr;                                                                                       \
+                return 1;                                                                                         \
+            }                                                                                                     \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
                 DEST_REG--;                                                                                       \
@@ -30,7 +55,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line || io_op_trap();                                                        \
     }                                                                                                             \
     static int opREP_INSW_##size(UNUSED(uint32_t fetchdat))                                                       \
     {                                                                                                             \
@@ -48,22 +73,31 @@
             if (cpu_state.abrt)                                                                                   \
                 return 1;                                                                                         \
                                                                                                                   \
+            const uint32_t dr6 = dr[6];                                                                           \
+            const int      tr  = trap;                                                                            \
             temp = inw(DX);                                                                                       \
             writememw_n(es, DEST_REG, addr64a, temp);                                                             \
+            if (cpu_state.abrt) {                                                                                 \
+                /* The store faulted, so the instruction did not execute and its port                             \
+                   read takes no I/O breakpoint trap (Intel 1999 vol. 3 p. 15-9). */                              \
+                dr[6] = dr6;                                                                                      \
+                trap  = tr;                                                                                       \
+                return 1;                                                                                         \
+            }                                                                                                     \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
                 DEST_REG -= 2;                                                                                    \
             else                                                                                                  \
                 DEST_REG += 2;                                                                                    \
             CNT_REG--;                                                                                            \
-            cycles -= 15;                                                                                         \
+            cycles -= IO_STR_CYCLES(DX, 15);                                                                      \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
             CPU_BLOCK_END();                                                                                      \
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line || io_op_trap();                                                        \
     }                                                                                                             \
     static int opREP_INSL_##size(UNUSED(uint32_t fetchdat))                                                       \
     {                                                                                                             \
@@ -81,22 +115,31 @@
             if (cpu_state.abrt)                                                                                   \
                 return 1;                                                                                         \
                                                                                                                   \
+            const uint32_t dr6 = dr[6];                                                                           \
+            const int      tr  = trap;                                                                            \
             temp = inl(DX);                                                                                       \
             writememl_n(es, DEST_REG, addr64a, temp);                                                             \
+            if (cpu_state.abrt) {                                                                                 \
+                /* The store faulted, so the instruction did not execute and its port                             \
+                   read takes no I/O breakpoint trap (Intel 1999 vol. 3 p. 15-9). */                              \
+                dr[6] = dr6;                                                                                      \
+                trap  = tr;                                                                                       \
+                return 1;                                                                                         \
+            }                                                                                                     \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
                 DEST_REG -= 4;                                                                                    \
             else                                                                                                  \
                 DEST_REG += 4;                                                                                    \
             CNT_REG--;                                                                                            \
-            cycles -= 15;                                                                                         \
+            cycles -= IO_STR_CYCLES(DX, 15);                                                                      \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
             CPU_BLOCK_END();                                                                                      \
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line || io_op_trap();                                                        \
     }                                                                                                             \
                                                                                                                   \
     static int opREP_OUTSB_##size(UNUSED(uint32_t fetchdat))                                                      \
@@ -115,6 +158,8 @@
             check_io_perm(DX, 1);                                                                                 \
                                                                                                                   \
             temp = readmemb_n(cpu_state.ea_seg->base, SRC_REG, addr64);                                           \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
             outb(DX, temp);                                                                                       \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
@@ -129,7 +174,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line || io_op_trap();                                                        \
     }                                                                                                             \
     static int opREP_OUTSW_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -147,6 +192,8 @@
             check_io_perm(DX, 2);                                                                                 \
                                                                                                                   \
             temp = readmemw_n(cpu_state.ea_seg->base, SRC_REG, addr64a);                                          \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
             outw(DX, temp);                                                                                       \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
@@ -154,14 +201,14 @@
             else                                                                                                  \
                 SRC_REG += 2;                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= 14;                                                                                         \
+            cycles -= IO_STR_CYCLES(DX, 14);                                                                      \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
             CPU_BLOCK_END();                                                                                      \
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line || io_op_trap();                                                        \
     }                                                                                                             \
     static int opREP_OUTSL_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -179,6 +226,8 @@
             check_io_perm(DX, 4);                                                                                 \
                                                                                                                   \
             temp = readmeml_n(cpu_state.ea_seg->base, SRC_REG, addr64a);                                          \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
             outl(DX, temp);                                                                                       \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
@@ -186,14 +235,14 @@
             else                                                                                                  \
                 SRC_REG += 4;                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= 14;                                                                                         \
+            cycles -= IO_STR_CYCLES(DX, 14);                                                                      \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
             CPU_BLOCK_END();                                                                                      \
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line || io_op_trap();                                                        \
     }                                                                                                             \
                                                                                                                   \
     static int opREP_MOVSB_##size(UNUSED(uint32_t fetchdat))                                                      \
@@ -221,6 +270,8 @@
                                                                                                                   \
             temp = readmemb_n(cpu_state.ea_seg->base, SRC_REG, addr64);                                           \
             writememb_n(es, DEST_REG, addr64_2, temp);                                                            \
+            if (cpu_state.abrt)                                                                                   \
+                break;                                                                                            \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG--;                                                                                       \
@@ -230,8 +281,8 @@
                 SRC_REG++;                                                                                        \
             }                                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 3 : 4;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RMOV(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
@@ -239,7 +290,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_MOVSW_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -267,6 +318,8 @@
                                                                                                                   \
             temp = readmemw_n(cpu_state.ea_seg->base, SRC_REG, addr64a);                                          \
             writememw_n(es, DEST_REG, addr64a_2, temp);                                                           \
+            if (cpu_state.abrt)                                                                                   \
+                break;                                                                                            \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 2;                                                                                    \
@@ -276,8 +329,8 @@
                 SRC_REG += 2;                                                                                     \
             }                                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 3 : 4;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RMOV(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
@@ -285,7 +338,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_MOVSL_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -313,6 +366,8 @@
                                                                                                                   \
             temp = readmeml_n(cpu_state.ea_seg->base, SRC_REG, addr64a);                                          \
             writememl_n(es, DEST_REG, addr64a_2, temp);                                                           \
+            if (cpu_state.abrt)                                                                                   \
+                break;                                                                                            \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 4;                                                                                    \
@@ -322,8 +377,8 @@
                 SRC_REG += 4;                                                                                     \
             }                                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 3 : 4;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RMOV(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
@@ -331,7 +386,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
                                                                                                                   \
     static int opREP_STOSB_##size(UNUSED(uint32_t fetchdat))                                                      \
@@ -352,8 +407,8 @@
             else                                                                                                  \
                 DEST_REG++;                                                                                       \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 4 : 5;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RSTS(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
@@ -361,7 +416,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_STOSW_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -381,8 +436,8 @@
             else                                                                                                  \
                 DEST_REG += 2;                                                                                    \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 4 : 5;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RSTS(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
@@ -390,7 +445,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_STOSL_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -410,8 +465,8 @@
             else                                                                                                  \
                 DEST_REG += 4;                                                                                    \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 4 : 5;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RSTS(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
@@ -419,7 +474,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
                                                                                                                   \
     static int opREP_LODSB_##size(UNUSED(uint32_t fetchdat))                                                      \
@@ -434,15 +489,15 @@
             if (cpu_state.abrt)                                                                                   \
                 break;                                                                                            \
                                                                                                                   \
-            AL = new_AL;                                                                                          \
+            AL = new_AL; CLOCK_CYCLES(RDRAM(SRC_REG));                                                                                          \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
                 SRC_REG--;                                                                                        \
             else                                                                                                  \
                 SRC_REG++;                                                                                        \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 4 : 5;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RLDS(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
@@ -450,7 +505,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_LODSW_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -464,15 +519,15 @@
             if (cpu_state.abrt)                                                                                   \
                 break;                                                                                            \
                                                                                                                   \
-            AX = new_AX;                                                                                          \
+            AX = new_AX; CLOCK_CYCLES(RDRAM(SRC_REG));                                                                                          \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
                 SRC_REG -= 2;                                                                                     \
             else                                                                                                  \
                 SRC_REG += 2;                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 4 : 5;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RLDS(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
@@ -480,7 +535,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_LODSL_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -494,15 +549,15 @@
             if (cpu_state.abrt)                                                                                   \
                 break;                                                                                            \
                                                                                                                   \
-            EAX = new_EAX;                                                                                        \
+            EAX = new_EAX; CLOCK_CYCLES(RDRAM(SRC_REG));                                                                                        \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
                 SRC_REG -= 4;                                                                                     \
             else                                                                                                  \
                 SRC_REG += 4;                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 4 : 5;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RLDS(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if (CNT_REG > 0) {                                                                                        \
@@ -510,7 +565,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }
 
 #define REP_OPS_CMPS_SCAS(size, CNT_REG, SRC_REG, DEST_REG, FV)                                                   \
@@ -541,6 +596,8 @@
             is_compare = 1;                                                                                       \
             temp2 = readmemb_n2(cpu_state.ea_seg->base, SRC_REG, addr64_2);                                       \
             is_compare = 0;                                                                                       \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG--;                                                                                       \
@@ -550,16 +607,18 @@
                 SRC_REG++;                                                                                        \
             }                                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 7 : 9;                                                                              \
+            cycles -= RCMP(CNT_REG);                                                                              \
             setsub8(temp2, temp);                                                                                 \
             tempz = (ZF_SET()) ? 1 : 0;                                                                           \
         }                                                                                                         \
         if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
             CPU_BLOCK_END();                                                                                      \
+            if (is_k5)                                                                                            \
+                k5_rep_cmps_credit = RCMP_K5_ENTRY;                                                               \
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_CMPSW_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -589,6 +648,8 @@
             is_compare = 1;                                                                                       \
             temp2 = readmemw_n2(cpu_state.ea_seg->base, SRC_REG, addr64a_2);                                      \
             is_compare = 0;                                                                                       \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 2;                                                                                    \
@@ -598,16 +659,18 @@
                 SRC_REG += 2;                                                                                     \
             }                                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 7 : 9;                                                                              \
+            cycles -= RCMP(CNT_REG);                                                                              \
             setsub16(temp2, temp);                                                                                \
             tempz = (ZF_SET()) ? 1 : 0;                                                                           \
         }                                                                                                         \
         if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
             CPU_BLOCK_END();                                                                                      \
+            if (is_k5)                                                                                            \
+                k5_rep_cmps_credit = RCMP_K5_ENTRY;                                                               \
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_CMPSL_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -637,6 +700,8 @@
             is_compare = 1;                                                                                       \
             temp2 = readmeml_n2(cpu_state.ea_seg->base, SRC_REG, addr64a_2);                                      \
             is_compare = 0;                                                                                       \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 4;                                                                                    \
@@ -646,16 +711,18 @@
                 SRC_REG += 4;                                                                                     \
             }                                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 7 : 9;                                                                              \
+            cycles -= RCMP(CNT_REG);                                                                              \
             setsub32(temp2, temp);                                                                                \
             tempz = (ZF_SET()) ? 1 : 0;                                                                           \
         }                                                                                                         \
         if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
             CPU_BLOCK_END();                                                                                      \
+            if (is_k5)                                                                                            \
+                k5_rep_cmps_credit = RCMP_K5_ENTRY;                                                               \
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
                                                                                                                   \
     static int opREP_SCASB_##size(UNUSED(uint32_t fetchdat))                                                      \
@@ -679,8 +746,8 @@
             else                                                                                                  \
                 DEST_REG++;                                                                                       \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 5 : 8;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RSCS(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
@@ -688,7 +755,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_SCASW_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -711,8 +778,8 @@
             else                                                                                                  \
                 DEST_REG += 2;                                                                                    \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 5 : 8;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RSCS(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
@@ -720,7 +787,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }                                                                                                             \
     static int opREP_SCASL_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
@@ -743,8 +810,8 @@
             else                                                                                                  \
                 DEST_REG += 4;                                                                                    \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 5 : 8;                                                                              \
-            if (cycles < cycles_end)                                                                              \
+            cycles -= RSCS(CNT_REG);                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
@@ -752,7 +819,7 @@
             cpu_state.pc = cpu_state.oldpc;                                                                       \
             return 1;                                                                                             \
         }                                                                                                         \
-        return cpu_state.abrt;                                                                                    \
+        return cpu_state.abrt || smi_line;                                                                        \
     }
 
 REP_OPS(a16, CX, SI, DI)

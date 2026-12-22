@@ -13,6 +13,7 @@
  *          Copyright 2021 Joakim L. Gilje
  */
 #include "qt_joystickconfiguration.hpp"
+#include "qt_settingsinput.hpp"
 #include "ui_qt_joystickconfiguration.h"
 
 extern "C" {
@@ -34,6 +35,14 @@ JoystickConfiguration::JoystickConfiguration(int type, uint8_t gameport_nr, int 
 {
     ui->setupUi(this);
 
+    const bool creativeCobra = QString::fromLatin1(joystick_get_internal_name(type)) == QLatin1String("creative_cobra");
+    ui->labelCreativeModel->setVisible(creativeCobra);
+    ui->comboBoxCreativeModel->setVisible(creativeCobra);
+    ui->comboBoxCreativeModel->addItem(tr("Blaster GamePad Cobra"), CREATIVE_PAD_COBRA);
+    ui->comboBoxCreativeModel->addItem(tr("GamePad-I"), CREATIVE_PAD_GAMEPAD_I);
+    ui->comboBoxCreativeModel->setCurrentIndex(
+        ui->comboBoxCreativeModel->findData(joystick_state[gameport_nr][joystick_nr].creative_pad_model));
+
     auto model = ui->comboBoxDevice->model();
     Models::AddEntry(model, tr("None"), 0);
     for (int c = 0; c < joysticks_present; c++) {
@@ -53,6 +62,26 @@ int
 JoystickConfiguration::selectedDevice()
 {
     return ui->comboBoxDevice->currentIndex();
+}
+
+int
+JoystickConfiguration::selectedCreativeModel()
+{
+    return ui->comboBoxCreativeModel->currentData().toInt();
+}
+
+void
+JoystickConfiguration::on_comboBoxCreativeModel_currentIndexChanged(int)
+{
+    const bool enabled = selectedCreativeModel() != CREATIVE_PAD_GAMEPAD_I;
+    for (int button = 10; button < 12; button++) {
+        auto *cbox = findChild<QComboBox *>(QString("cboxButton%1").arg(button));
+        auto *label = findChild<QLabel *>(QString("labelButton%1").arg(button));
+        if (cbox)
+            cbox->setEnabled(enabled);
+        if (label)
+            label->setEnabled(enabled);
+    }
 }
 
 int
@@ -90,11 +119,11 @@ JoystickConfiguration::on_comboBoxDevice_currentIndexChanged(int index)
 {
     for (auto w : widgets) {
         ui->ct->removeWidget(w);
-        w->deleteLater();
+        delete w;
     }
     widgets.clear();
 
-    if (index == 0) {
+    if (index < 1) {
         return;
     }
 
@@ -118,7 +147,18 @@ JoystickConfiguration::on_comboBoxDevice_currentIndexChanged(int index)
         }
 
         int nr_axes = plat_joystick_state[joystick].nr_axes;
-        int mapping = joystick_state[gameport_nr][joystick_nr].axis_mapping[c];
+        /* The slot's mapping for this pad and type, the one already chosen
+           or the one the configuration had; with none (a different host pad
+           or joystick type), or for an axis never set, the default for that
+           pad. (Loading reads the mappings only for the axes of the
+           configured type; keys left in the file for higher axes are not
+           read, so a type with more axes starts from the defaults.) */
+        const joystick_state_t *kept = settings_input_axis_mapping(type, gameport_nr, joystick_nr, index);
+        int                     mapping;
+        if (kept && !(kept->axis_mapping_unset & (1u << c)))
+            mapping = kept->axis_mapping[c];
+        else
+            mapping = joystick_default_axis(type, index, c);
         if (mapping & POV_X)
             cbox->setCurrentIndex(nr_axes + (mapping & 3) * 2);
         else if (mapping & POV_Y)
@@ -137,6 +177,7 @@ JoystickConfiguration::on_comboBoxDevice_currentIndexChanged(int index)
 
     for (int c = 0; c < joystick_get_button_count(type); c++) {
         auto label = new QLabel(joystick_get_button_name(type, c), this);
+        label->setObjectName(QString("labelButton%1").arg(c));
         auto cbox  = new QComboBox(this);
         cbox->setObjectName(QString("cboxButton%1").arg(QString::number(c)));
         cbox->setMaxVisibleItems(30);
@@ -156,6 +197,9 @@ JoystickConfiguration::on_comboBoxDevice_currentIndexChanged(int index)
 
         ++row;
     }
+
+    if (ui->comboBoxCreativeModel->isHidden() == false)
+        on_comboBoxCreativeModel_currentIndexChanged(ui->comboBoxCreativeModel->currentIndex());
 
     for (int c = 0; c < joystick_get_pov_count(type) * 2; c++) {
         QLabel *label;

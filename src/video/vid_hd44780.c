@@ -8,6 +8,10 @@
  *
  *          LPT-attached Hitachi HD44780 character LCD emulation.
  *
+ *          With its port set to the onboard LCD bus, the LCD is not on a
+ *          parallel port: the machine drives it through
+ *          hd44780_bus_read() and hd44780_bus_write() instead.
+ *
  *          Font data derived from https://github.com/jazz-soft/char-lcd
  *          (MIT licensed without notice)
  *
@@ -46,6 +50,8 @@ enum {
 
 #define HD44780_LINE_LEN 40
 
+#define HD44780_PORT_ONBOARD 0xff /* The "port" setting for the board's own LCD bus. */
+
 #define LCD_SCALE        4
 #define CHAR_W           5
 #define CHAR_H           8
@@ -61,9 +67,9 @@ static const struct {
     uint32_t off;
     uint32_t on;
 } hd44780_palettes[] = {
-    { .panel = 0x66f26a, .off = 0x5ee562, .on = 0x000000 }, /* black on green */
-    { .panel = 0x102f96, .off = 0x1a3ea8, .on = 0xeef4ff }, /* white on blue */
-    { .panel = 0xa0a0a0, .off = 0x909090, .on = 0x000000 }  /* unbacklit */
+    [HD44780_COLOR_GREEN] = { .panel = 0x66f26a, .off = 0x5ee562, .on = 0x000000 }, /* black on green */
+    [HD44780_COLOR_BLUE]  = { .panel = 0x102f96, .off = 0x1a3ea8, .on = 0xeef4ff }, /* white on blue */
+    [HD44780_COLOR_NONE]  = { .panel = 0xa0a0a0, .off = 0x909090, .on = 0x000000 }  /* unbacklit */
 };
 
 typedef struct hd44780_lcd_t {
@@ -81,7 +87,7 @@ typedef struct hd44780_lcd_t {
 
 typedef struct hd44780_t {
     void   *log;
-    void   *lpt;
+    int     port;     /* The parallel port it is on, or HD44780_PORT_ONBOARD. */
     uint8_t type;
     uint8_t wiring;
 
@@ -93,6 +99,7 @@ typedef struct hd44780_t {
 
     hd44780_lcd_t lcd[7];
     int           controllers;
+    int           rows_per_controller;
     int           cols;
     int           rows;
 
@@ -100,8 +107,7 @@ typedef struct hd44780_t {
     int palette;
     int dot_size;
 
-    int        monitor_index;
-    int        prev_monitor_index;
+    monitor_t *monitor;
     int        render_w;
     int        render_h;
     int        x_offset;
@@ -178,7 +184,7 @@ static const uint8_t hd44780_font_a00[256][8] = {
     { 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08, 0x00 },
     { 0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04, 0x00 },
     { 0x0e, 0x11, 0x01, 0x0d, 0x15, 0x15, 0x0e, 0x00 },
-    { 0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11, 0x00 },
+    { 0x0e, 0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x00 },
     { 0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e, 0x00 },
     { 0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e, 0x00 },
     { 0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c, 0x00 },
@@ -187,7 +193,7 @@ static const uint8_t hd44780_font_a00[256][8] = {
     { 0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f, 0x00 },
     { 0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11, 0x00 },
     { 0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e, 0x00 },
-    { 0x0e, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c, 0x00 },
+    { 0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c, 0x00 },
     { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11, 0x00 },
     { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f, 0x00 },
     { 0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11, 0x00 },
@@ -221,7 +227,7 @@ static const uint8_t hd44780_font_a00[256][8] = {
     { 0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e, 0x00 },
     { 0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c, 0x00 },
     { 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12, 0x00 },
-    { 0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1f, 0x00 },
+    { 0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e, 0x00 },
     { 0x00, 0x00, 0x1a, 0x15, 0x15, 0x11, 0x11, 0x00 },
     { 0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11, 0x00 },
     { 0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e, 0x00 },
@@ -282,7 +288,7 @@ static const uint8_t hd44780_font_a00[256][8] = {
     { 0x00, 0x1f, 0x01, 0x1f, 0x01, 0x02, 0x04, 0x00 },
     { 0x00, 0x00, 0x1f, 0x01, 0x06, 0x04, 0x08, 0x00 },
     { 0x00, 0x00, 0x02, 0x04, 0x0c, 0x14, 0x04, 0x00 },
-    { 0x00, 0x00, 0x04, 0x1f, 0x11, 0x01, 0x0e, 0x00 },
+    { 0x00, 0x00, 0x04, 0x1f, 0x11, 0x01, 0x06, 0x00 },
     { 0x00, 0x00, 0x00, 0x1f, 0x04, 0x04, 0x1f, 0x00 },
     { 0x00, 0x00, 0x02, 0x1f, 0x06, 0x0a, 0x12, 0x00 },
     { 0x00, 0x00, 0x08, 0x1f, 0x09, 0x0a, 0x08, 0x00 },
@@ -446,7 +452,7 @@ static const uint8_t hd44780_font_a02[256][8] = {
     { 0x00, 0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f },
     { 0x00, 0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11 },
     { 0x00, 0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e },
-    { 0x00, 0x0e, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c },
+    { 0x00, 0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c },
     { 0x00, 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 },
     { 0x00, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f },
     { 0x00, 0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11 },
@@ -480,7 +486,7 @@ static const uint8_t hd44780_font_a02[256][8] = {
     { 0x00, 0x04, 0x00, 0x04, 0x0c, 0x04, 0x04, 0x0e },
     { 0x00, 0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c },
     { 0x00, 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12 },
-    { 0x00, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1f },
+    { 0x00, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e },
     { 0x00, 0x00, 0x00, 0x1a, 0x15, 0x15, 0x11, 0x11 },
     { 0x00, 0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11 },
     { 0x00, 0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e },
@@ -694,23 +700,26 @@ static void
 hd44780_render(hd44780_t *dev)
 {
     for (int y = 0; y < dev->render_h; y++)
-        memset(buffer32->line[y], 0x00, dev->render_w * sizeof(uint32_t));
+        memset(dev->monitor->target_buffer->line[y], 0x00, dev->render_w * sizeof(uint32_t));
 
     for (int y = 0; y < (dev->render_h - (2 * dev->y_offset)); y++) {
-        uint32_t *line = &(buffer32->line[y + dev->y_offset][dev->x_offset]);
+        uint32_t *line = &(dev->monitor->target_buffer->line[y + dev->y_offset][dev->x_offset]);
         for (int x = 0; x < (dev->render_w - (2 * dev->x_offset)); x++)
             line[x] = hd44780_palettes[dev->palette].panel;
     }
 
     for (int row = 0; row < dev->rows; row++) {
-        hd44780_lcd_t *lcd = &dev->lcd[row >> 1];
+        hd44780_lcd_t *lcd = &dev->lcd[row / dev->rows_per_controller];
+        /* Each of the controller's two lines runs on, past the first two rows, onto the next two. */
+        int base = ((row % dev->rows_per_controller) >> 1) * dev->cols;
         for (int col = 0; col < dev->cols; col++) {
-            int            addr      = ((row & 1) ? HD44780_LINE_LEN : 0) + ((col + lcd->shift) % HD44780_LINE_LEN);
+            int            addr      = ((row & 1) ? HD44780_LINE_LEN : 0) + ((base + col + lcd->shift) % HD44780_LINE_LEN);
             int            at_cursor = (hd44780_ddram_index(lcd->addr & 0x7f) == addr);
             int            is_cursor = at_cursor && (lcd->config[1] & 0x02);
             int            is_blink  = at_cursor && (lcd->config[1] & 0x01) && (lcd->frames < 30);
             uint8_t        ch        = lcd->ddram[addr];
-            const uint8_t *glyph     = ((ch & 0xf8) == 0x00) ? &lcd->cgram[(ch & 0x07) << 3] : dev->font[ch];
+            /* Codes 0x00-0x07 and 0x08-0x0F both select the 8 CGRAM characters. */
+            const uint8_t *glyph     = ((ch & 0xf0) == 0x00) ? &lcd->cgram[(ch & 0x07) << 3] : dev->font[ch];
             for (int dy = 0; dy < CHAR_H; dy++) {
                 uint8_t bits;
                 if (!(row & 1) && !(lcd->config[2] & 0x20)) /* uninitialized state */
@@ -727,7 +736,7 @@ hd44780_render(hd44780_t *dev)
                     int      py    = dev->y_offset + (MARGIN_DOTS * LCD_SCALE) + (((row * CELL_H) + dy) * LCD_SCALE);
 
                     for (int sy = 0; sy < dev->dot_size; sy++) {
-                        uint32_t *line = &(buffer32->line[py + sy][px]);
+                        uint32_t *line = &(dev->monitor->target_buffer->line[py + sy][px]);
 
                         for (int sx = 0; sx < dev->dot_size; sx++)
                             line[sx] = color;
@@ -745,12 +754,10 @@ hd44780_poll(void *priv)
 
     timer_advance_u64(&dev->timer, (uint64_t) ((TIMER_USEC * 1000000ULL) / 60));
 
-    dev->prev_monitor_index = monitor_index_global;
-    monitor_index_global    = dev->monitor_index;
 
-    if (video_force_resize_get()) {
-        set_screen_size(dev->render_w, dev->render_h);
-        video_force_resize_set(0);
+    if (video_force_resize_get_monitor(dev->monitor)) {
+        set_screen_size_monitor(dev->render_w, dev->render_h, dev->monitor);
+        video_force_resize_set_monitor(0, dev->monitor);
     }
 
     for (int i = 0; i < (sizeof(dev->lcd) / sizeof(dev->lcd[0])); i++) {
@@ -765,32 +772,48 @@ hd44780_poll(void *priv)
         }
     }
 
-    video_wait_for_buffer();
+    video_wait_for_buffer_monitor(dev->monitor);
     if (dev->redraw) {
         hd44780_render(dev);
         dev->redraw = 0;
     }
-    video_blit_memtoscreen(0, 0, dev->render_w, dev->render_h);
+    video_blit_memtoscreen_monitor(0, 0, dev->render_w, dev->render_h, dev->monitor);
 
-    video_res_x = dev->cols;
-    video_res_y = dev->rows;
-    video_bpp   = 0;
+    dev->monitor->mon_res_x = dev->cols;
+    dev->monitor->mon_res_y = dev->rows;
+    dev->monitor->mon_bpp   = 0;
 
     frames++;
 
-    monitor_index_global = dev->prev_monitor_index;
 }
 
+/*
+ * What the LCD drives onto its port's data lines. The port is looked up each
+ * time: as a video card, the LCD is set up in machine_init(), before a
+ * standalone parallel port is, so lpt_attach_ex() can't hand it back.
+ */
 static void
+hd44780_write_to_dat(hd44780_t *dev, uint8_t val)
+{
+    void *lpt = lpt_ports[dev->port].lpt;
+
+    if (lpt != NULL)
+        lpt_write_to_dat(lpt, val);
+}
+
+/* One E cycle; returns what a read drives onto the data lines, or -1 for none. */
+static int
 hd44780_clock(hd44780_t *dev, hd44780_lcd_t *lcd, uint8_t rs, uint8_t rw, uint8_t val)
 {
+    int ret = -1;
+
     hd44780_log(dev->log, "clock(%X, %X, %08X)\n", rs, rw, val);
 
     if (!(lcd->config[2] & 0x10)) { /* 4-bit mode */
         if (!lcd->nibble) {
             lcd->latch  = val;
             lcd->nibble = 1;
-            return;
+            return ret;
         }
         val = (lcd->latch & 0xf0) | (val >> 4);
     }
@@ -801,7 +824,7 @@ hd44780_clock(hd44780_t *dev, hd44780_lcd_t *lcd, uint8_t rs, uint8_t rw, uint8_
         int idx      = is_ddram ? hd44780_ddram_index(lcd->addr & 0x7f) : (lcd->addr & 0x3f);
 
         if (rw) { /* read */
-            lpt_write_to_dat(dev->lpt, (idx < 0) ? ' ' : (is_ddram ? lcd->ddram[idx] : lcd->cgram[idx]));
+            ret = (idx < 0) ? ' ' : (is_ddram ? lcd->ddram[idx] : lcd->cgram[idx]);
         } else if (idx >= 0) { /* write */
             if (is_ddram)
                 lcd->ddram[idx] = val;
@@ -817,7 +840,7 @@ hd44780_clock(hd44780_t *dev, hd44780_lcd_t *lcd, uint8_t rs, uint8_t rw, uint8_
         }
     } else {      /* command */
         if (rw) { /* read address */
-            lpt_write_to_dat(dev->lpt, lcd->addr & ((lcd->addr & 0x80) ? 0x7f : 0x3f));
+            ret = lcd->addr & ((lcd->addr & 0x80) ? 0x7f : 0x3f);
         } else if (val & 0xc0) { /* set address */
             lcd->addr = val;
         } else if (val & 0x20) { /* function set */
@@ -849,6 +872,64 @@ hd44780_clock(hd44780_t *dev, hd44780_lcd_t *lcd, uint8_t rs, uint8_t rw, uint8_
             dev->redraw = 1;
         }
     }
+
+    return ret;
+}
+
+/* An E cycle from a parallel port, where what a read drives goes back on the port's data lines. */
+static void
+hd44780_clock_lpt(hd44780_t *dev, hd44780_lcd_t *lcd, uint8_t rs, uint8_t rw, uint8_t val)
+{
+    int ret = hd44780_clock(dev, lcd, rs, rw, val);
+
+    if (ret >= 0)
+        hd44780_write_to_dat(dev, ret);
+}
+
+/* The LCD on the board's own bus, if one is set to it. */
+static hd44780_t *hd44780_bus;
+
+/*
+ * A bus cycle on the board's own LCD bus, with the data on D0-D7, to every
+ * controller whose E line is set in 'e' (bit 0 for E0), in order, as a
+ * parallel port clocks every controller whose E line has an edge. A read
+ * returns what the last of them drives, as the last to go on a parallel
+ * port's data lines is what it reads; with none of them driving, or no LCD on
+ * the bus, it reads high.
+ */
+uint8_t
+hd44780_bus_read(uint8_t e, int rs)
+{
+    hd44780_t *dev = hd44780_bus;
+    int        ret = -1;
+
+    if (dev == NULL)
+        return 0xff;
+
+    for (int i = 0; i < dev->controllers; i++) {
+        if (e & (1 << i)) {
+            int val = hd44780_clock(dev, &dev->lcd[i], !!rs, 1, 0xff);
+
+            if (val >= 0)
+                ret = val;
+        }
+    }
+
+    return (ret < 0) ? 0xff : ret;
+}
+
+void
+hd44780_bus_write(uint8_t e, int rs, uint8_t val)
+{
+    hd44780_t *dev = hd44780_bus;
+
+    if (dev == NULL)
+        return;
+
+    for (int i = 0; i < dev->controllers; i++) {
+        if (e & (1 << i))
+            hd44780_clock(dev, &dev->lcd[i], !!rs, 0, val);
+    }
 }
 
 static void
@@ -860,11 +941,11 @@ hd44780_write_data(uint8_t val, void *priv)
         uint8_t rw = (dev->controllers > 2) ? 0 : (val & 0x20); /* R/W on D5 (unless 3+ controllers) */
 #define E_EDGE(rw, prev, val, mask) ((rw) ? (!((prev) & (mask)) && ((val) & (mask))) : (((prev) & (mask)) && !((val) & (mask))))
         if (E_EDGE(rw, dev->data, val, 0x40))                                    /* E[0] on D6 */
-            hd44780_clock(dev, &dev->lcd[0], val & 0x10, rw, (val << 4) | 0x0f); /* RS on D4, 4-bit data on D[3:0] */
+            hd44780_clock_lpt(dev, &dev->lcd[0], val & 0x10, rw, (val << 4) | 0x0f); /* RS on D4, 4-bit data on D[3:0] */
         if ((dev->controllers > 1) && E_EDGE(rw, dev->data, val, 0x80))          /* E[1] on D7 */
-            hd44780_clock(dev, &dev->lcd[1], val & 0x10, rw, (val << 4) | 0x0f);
+            hd44780_clock_lpt(dev, &dev->lcd[1], val & 0x10, rw, (val << 4) | 0x0f);
         if ((dev->controllers > 2) && E_EDGE(rw, dev->data, val, 0x20)) /* E[2] on D5 */
-            hd44780_clock(dev, &dev->lcd[2], val & 0x10, 0, (val << 4) | 0x0f);
+            hd44780_clock_lpt(dev, &dev->lcd[2], val & 0x10, 0, (val << 4) | 0x0f);
     }
 
     dev->data = val;
@@ -877,27 +958,27 @@ hd44780_write_ctrl(uint8_t val, void *priv)
 
     if (dev->wiring == HD44780_WIRING_8BIT) {                  /* 8-bit mode: control on control port */
         if ((dev->type == HD44780_COBALT3K) && (val & 0x08)) { /* Cobalt buttons on SelectIn */
-            lpt_write_to_dat(dev->lpt, ~(dev->buttons | 0x01));
+            hd44780_write_to_dat(dev, ~(dev->buttons | 0x01));
             return;
         }
 
         uint8_t rw = (dev->controllers > 2) ? 0 : !(val & 0x02);         /* R/W on autofd (unless 3+ controllers) */
         if (E_EDGE(!rw, dev->ctrl, val, 0x01))                           /* E[0] on strobe */
-            hd44780_clock(dev, &dev->lcd[0], val & 0x04, rw, dev->data); /* RS on nInit, 8-bit data on D[7:0] */
+            hd44780_clock_lpt(dev, &dev->lcd[0], val & 0x04, rw, dev->data); /* RS on nInit, 8-bit data on D[7:0] */
         if ((dev->controllers > 1) && E_EDGE(!rw, dev->ctrl, val, 0x08)) /* E[1] on SelectIn */
-            hd44780_clock(dev, &dev->lcd[1], val & 0x04, rw, dev->data);
+            hd44780_clock_lpt(dev, &dev->lcd[1], val & 0x04, rw, dev->data);
         if ((dev->controllers > 2) && E_EDGE(!rw, dev->ctrl, val, 0x02)) /* E[2] on autofd */
-            hd44780_clock(dev, &dev->lcd[2], val & 0x04, 0, dev->data);
+            hd44780_clock_lpt(dev, &dev->lcd[2], val & 0x04, 0, dev->data);
     } else { /* 4-bit mode: E[6:3] on control port */
         uint8_t rw = (dev->controllers > 2) ? 0 : (dev->data & 0x20);
         if ((dev->controllers > 3) && E_EDGE(!rw, dev->ctrl, val, 0x01)) /* E[3] on strobe */
-            hd44780_clock(dev, &dev->lcd[3], dev->data & 0x10, 0, (dev->data << 4) | 0x0f);
+            hd44780_clock_lpt(dev, &dev->lcd[3], dev->data & 0x10, 0, (dev->data << 4) | 0x0f);
         if ((dev->controllers > 4) && E_EDGE(!rw, dev->ctrl, val, 0x02)) /* E[4] on autofd */
-            hd44780_clock(dev, &dev->lcd[4], dev->data & 0x10, 0, (dev->data << 4) | 0x0f);
+            hd44780_clock_lpt(dev, &dev->lcd[4], dev->data & 0x10, 0, (dev->data << 4) | 0x0f);
         if ((dev->controllers > 5) && E_EDGE(rw, dev->ctrl, val, 0x04)) /* E[5] on nInit */
-            hd44780_clock(dev, &dev->lcd[5], dev->data & 0x10, 0, (dev->data << 4) | 0x0f);
+            hd44780_clock_lpt(dev, &dev->lcd[5], dev->data & 0x10, 0, (dev->data << 4) | 0x0f);
         if ((dev->controllers > 6) && E_EDGE(!rw, dev->ctrl, val, 0x08)) /* E[6] on SelectIn */
-            hd44780_clock(dev, &dev->lcd[6], dev->data & 0x10, 0, (dev->data << 4) | 0x0f);
+            hd44780_clock_lpt(dev, &dev->lcd[6], dev->data & 0x10, 0, (dev->data << 4) | 0x0f);
     }
 
     dev->ctrl = val;
@@ -968,7 +1049,7 @@ hd44780_recalc_size(hd44780_t *dev)
 {
     int panel_w = ((dev->cols * CELL_W) - CELL_GAP + (2 * MARGIN_DOTS)) * LCD_SCALE;
     int panel_h = ((dev->rows * CELL_H) - CELL_GAP + (2 * MARGIN_DOTS)) * LCD_SCALE;
-    if (dev->monitor_index == 0) {
+    if (dev->monitor == video_primary_monitor) {
         dev->render_w = MAX(panel_w, CANVAS_W);
         dev->render_h = MAX(panel_h, CANVAS_H);
     } else {
@@ -984,6 +1065,7 @@ static void *
 hd44780_init(const device_t *info)
 {
     hd44780_t *dev = (hd44780_t *) calloc(1, sizeof(hd44780_t));
+    dev->monitor = video_monitor_pending;
 
     dev->type = info->local & 0xff;
 
@@ -994,8 +1076,9 @@ hd44780_init(const device_t *info)
         dev->font     = hd44780_font_a00;
         dev->palette  = info->local >> 8;
         dev->dot_size = LCD_SCALE - 1;
-        dev->lpt      = lpt_attach_ex(0, hd44780_write_data, hd44780_write_ctrl,
-                                      NULL, NULL, NULL, NULL, NULL, dev);
+        dev->port     = 0;
+        lpt_attach_ex(dev->port, hd44780_write_data, hd44780_write_ctrl,
+                      NULL, NULL, NULL, NULL, NULL, dev);
         keyboard_send = hd44780_cobalt3k_keyboard_send;
     } else {
         dev->wiring   = device_get_config_int("wiring");
@@ -1004,18 +1087,29 @@ hd44780_init(const device_t *info)
         dev->font     = device_get_config_int("font") ? hd44780_font_a02 : hd44780_font_a00;
         dev->palette  = device_get_config_int("palette");
         dev->dot_size = LCD_SCALE - !!device_get_config_int("dot_gap");
-        dev->lpt      = lpt_attach_ex(device_get_config_int("port"), hd44780_write_data,
-                                      hd44780_write_ctrl, NULL, NULL, NULL, NULL, NULL, dev);
+        dev->port     = device_get_config_int("port");
+        if (dev->port == HD44780_PORT_ONBOARD) {
+            /* One LCD to a bus: a second one set to it is left unconnected. */
+            if (hd44780_bus == NULL)
+                hd44780_bus = dev;
+        } else
+            lpt_attach_ex(dev->port, hd44780_write_data, hd44780_write_ctrl,
+                          NULL, NULL, NULL, NULL, NULL, dev);
     }
 
     dev->log = log_open("HD44780");
-    hd44780_log(dev->log, "init(%dx%d, rows=%d, font=%d, wiring=%d)\n", dev->cols, dev->rows, dev->font, dev->font, dev->wiring);
+    hd44780_log(dev->log, "init(%dx%d, font=%s, wiring=%d)\n", dev->cols, dev->rows,
+                (dev->font == hd44780_font_a02) ? "A02" : "A00", dev->wiring);
 
-    dev->monitor_index = monitor_index_global;
 
     dev->cols        = MAX(MIN(dev->cols, HD44780_LINE_LEN), 1);
     dev->rows        = MAX(MIN(dev->rows, (sizeof(dev->lcd) / sizeof(dev->lcd[0])) * 2), 1);
-    dev->controllers = (dev->rows + 1) / 2;
+    /* A controller drives two lines of 40 characters. On a module of up to
+       20 columns, each line goes on onto a second row, so that one controller
+       drives four rows: rows 2 and 3 of a 20x4 are DDRAM 14H and 54H on. A
+       wider module takes a controller for every two rows. */
+    dev->rows_per_controller = (dev->cols <= (HD44780_LINE_LEN / 2)) ? 4 : 2;
+    dev->controllers         = (dev->rows + dev->rows_per_controller - 1) / dev->rows_per_controller;
     for (int i = 0; i < dev->controllers; i++) {
         hd44780_lcd_t *lcd = &dev->lcd[i];
 
@@ -1030,8 +1124,11 @@ hd44780_init(const device_t *info)
 
     hd44780_recalc_size(dev);
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_hd44780);
-    set_screen_size(dev->render_w, dev->render_h);
+    video_inform_card(NULL, &timing_hd44780, VIDEO_FLAG_TYPE_SPECIAL, dev->monitor);
+    /* The panel is redrawn on a timer: its rate says nothing about the LCD. */
+    video_monitor_hide_refresh_rate(dev->monitor, 1);
+    video_monitor_set_name(dev->monitor, info->name);
+    set_screen_size_monitor(dev->render_w, dev->render_h, dev->monitor);
 
     timer_add(&dev->timer, hd44780_poll, dev, 1);
 
@@ -1044,6 +1141,9 @@ hd44780_close(void *priv)
     hd44780_t *dev = (hd44780_t *) priv;
 
     hd44780_log(dev->log, "close()\n");
+
+    if (hd44780_bus == dev)
+        hd44780_bus = NULL;
 
     free(dev);
 }
@@ -1078,11 +1178,12 @@ static const device_config_t hd44780_config[] = {
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = {
-            { .description = "LPT1", .value = 0 },
-            { .description = "LPT2", .value = 1 },
-            { .description = "LPT3", .value = 2 },
-            { .description = "LPT4", .value = 3 },
-            { .description = ""                 }
+            { .description = "LPT1",            .value = 0                    },
+            { .description = "LPT2",            .value = 1                    },
+            { .description = "LPT3",            .value = 2                    },
+            { .description = "LPT4",            .value = 3                    },
+            { .description = "Onboard LCD bus", .value = HD44780_PORT_ONBOARD },
+            { .description = ""                                               }
         },
         .bios           = { { 0 } }
     },
@@ -1147,10 +1248,10 @@ static const device_config_t hd44780_config[] = {
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = {
-            { .description = "Green", .value = 0 },
-            { .description = "Blue",  .value = 1 },
-            { .description = "None",  .value = 2 },
-            { .description = ""                  }
+            { .description = "Green", .value = HD44780_COLOR_GREEN },
+            { .description = "Blue",  .value = HD44780_COLOR_BLUE  },
+            { .description = "None",  .value = HD44780_COLOR_NONE  },
+            { .description = ""                                    }
         },
         .bios           = { { 0 } }
     },

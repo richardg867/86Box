@@ -78,6 +78,7 @@ typedef struct ibm8514_t {
     int force_old_addr;
     int type;
     ibm8514_card_type local;
+    uint32_t card_variant;
     int bpp;
     int on;
     int accel_bpp;
@@ -86,6 +87,8 @@ typedef struct ibm8514_t {
     uint32_t vram_mask;
     uint32_t pallook[512];
     uint32_t bios_addr;
+    uint8_t  rom_page;  /* ROM_PAGE_SEL (46E8h) bits 2:0 */
+    uint8_t *rom_image; /* the whole ROM file; bios_rom.rom is the window */
     uint32_t memaddr_latch;
 
     PALETTE   vgapal;
@@ -137,6 +140,7 @@ typedef struct ibm8514_t {
         uint16_t clip_right;
         uint16_t clip_bottom;
         int16_t  clip_left;
+        uint8_t  x_wrap; /*plot X modulo 1024 (ATI Graphics Ultra at the 8514/A-compatible pitch)*/
         int16_t  clip_top;
         uint8_t  pix_trans[2];
         int      poly_draw;
@@ -298,6 +302,9 @@ typedef struct ibm8514_t {
     void (*accel_out_fifo)(void *priv, uint16_t port, uint16_t val, int len);
     void (*update_irqs)(void *priv);
 
+    /* Own display, when the 8514/A drives its own monitor instead of
+       passing the VGA through; NULL for passthrough. */
+    struct ibm8514_output_t *output;
 } ibm8514_t;
 
 #define IBM_8514A (((dev->local & 0xff) == IBM_8514A_TYPE) && (dev->extensions == IBM))

@@ -287,11 +287,13 @@ const device_t ide_rz1000_pci_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "PC Tech RZ1000",
+    .ide_boards    = ide_boards_pri_sec
 };
 
 const device_t ide_rz1000_pci_single_channel_device = {
-    .name          = "PC Technology RZ-1000 PCI (Single Channel)",
+    .name          = "PC Technology RZ-1000 PCI (single channel)",
     .internal_name = "ide_rz1000_pci_single_channel",
     .flags         = DEVICE_PCI,
     .local         = 0x20000,
@@ -301,7 +303,9 @@ const device_t ide_rz1000_pci_single_channel_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "PC Tech RZ1000",
+    .ide_boards    = ide_boards_primary
 };
 
 const device_t ide_rz1001_pci_device = {
@@ -315,5 +319,7 @@ const device_t ide_rz1001_pci_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "PC Tech RZ1001",
+    .ide_boards    = ide_boards_pri_sec
 };

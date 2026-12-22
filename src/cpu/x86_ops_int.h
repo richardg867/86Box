@@ -7,11 +7,11 @@ opINT3(UNUSED(uint32_t fetchdat))
     if (gdbstub_int3())
         return 1;
 #endif
-    if ((cr0 & 1) && (cpu_state.eflags & VM_FLAG) && (IOPL != 3)) {
-        x86gpf(NULL, 0);
-        return 1;
-    }
+    /* Not IOPL-sensitive in V86 mode: only INT n is (the gate's DPL still
+       applies) */
+    x86_int_sw_iopl_exempt = 1;
     x86_int_sw(3);
+    x86_int_sw_iopl_exempt = 0;
     CLOCK_CYCLES((is486) ? 44 : 59);
     PREFETCH_RUN(cycles_old - cycles, 1, -1, 0, 0, 0, 0, 0);
     return 1;
@@ -33,11 +33,9 @@ opINT1(UNUSED(uint32_t fetchdat))
 }
 
 static int
-opINT(uint32_t fetchdat)
+opINT_n(uint8_t temp, int cycles_old)
 {
-    int cycles_old = cycles;
     UN_USED(cycles_old);
-    uint8_t temp = getbytef();
 
     if ((cr0 & 1) && (cpu_state.eflags & VM_FLAG) && (IOPL != 3)) {
         if (cr4 & CR4_VME) {
@@ -75,18 +73,33 @@ opINT(uint32_t fetchdat)
 }
 
 static int
+opINT(uint32_t fetchdat)
+{
+    int     cycles_old = cycles;
+    uint8_t temp       = getbytef();
+
+    if (automation_int_traced_vector(temp)) {
+        automation_int_enter(temp);
+        opINT_n(temp, cycles_old);
+        if (cpu_state.abrt)
+            automation_int_fault();
+        return 1;
+    }
+
+    return opINT_n(temp, cycles_old);
+}
+
+static int
 opINTO(UNUSED(uint32_t fetchdat))
 {
     int cycles_old = cycles;
     UN_USED(cycles_old);
 
-    if ((cr0 & 1) && (cpu_state.eflags & VM_FLAG) && (IOPL != 3)) {
-        x86gpf(NULL, 0);
-        return 1;
-    }
+    /* Not IOPL-sensitive in V86 mode, and nothing at all with OF clear */
     if (VF_SET()) {
-        cpu_state.oldpc = cpu_state.pc;
+        x86_int_sw_iopl_exempt = 1;
         x86_int_sw(4);
+        x86_int_sw_iopl_exempt = 0;
         PREFETCH_RUN(cycles_old - cycles, 1, -1, 0, 0, 0, 0, 0);
         return 1;
     }

@@ -1,6 +1,9 @@
 #ifndef EMU_SOUND_MIDI_H
 #define EMU_SOUND_MIDI_H
 
+#include <86box/timer.h>
+
+#define MIDI_BYTE_US 320 /* 8N1 at 31,250 baud */
 #define SYSEX_SIZE 8192
 
 #define RENDER_RATE                100
@@ -37,11 +40,12 @@ typedef struct midi_device_t {
     void (*poll)(void);
     void (*reset)(void);
     int (*write)(uint8_t val);
+    int pace_sysex;  /* Enforce spacing between SysEx packets on a host port. */
+    int port_select; /* Pass Roland 0xF5 <port> messages to play_msg(). */
 } midi_device_t;
 
 typedef struct midi_in_handler_t {
     uint8_t *buf;
-    int      cnt;
     uint32_t len;
 
     void (*msg)(void *priv, uint8_t *msg, uint32_t len);
@@ -53,6 +57,7 @@ typedef struct midi_in_handler_t {
 } midi_in_handler_t;
 
 typedef struct midi_t {
+    unsigned int   generation;
     uint8_t        midi_rt_buf[8];
     uint8_t        midi_cmd_buf[8];
     uint8_t        midi_status;
@@ -80,9 +85,46 @@ extern void midi_in_close(void);
 extern void midi_raw_out_rt_byte(uint8_t val);
 extern void midi_raw_out_thru_rt_byte(uint8_t val);
 extern void midi_raw_out_byte(uint8_t val);
+extern void midi_stream_write(midi_t *stream, uint8_t val);
+
+/* One serial transmitter per port. Count includes the byte on the wire.
+   The device supplies storage for ports with larger FIFOs. */
+typedef struct midi_tx_t {
+    pc_timer_t   timer;
+    midi_t       stream;
+    uint8_t      data[17];
+    uint8_t     *fifo;
+    unsigned int size;
+    unsigned int head;
+    unsigned int count;
+    void       (*complete)(void *priv);
+    void        *priv;
+} midi_tx_t;
+
+extern void midi_tx_init(midi_tx_t *tx, uint8_t *fifo, unsigned int size, void (*complete)(void *), void *priv);
+extern void midi_tx_reset(midi_tx_t *tx);
+extern void midi_tx_write(midi_tx_t *tx, uint8_t val);
+
+static __inline int
+midi_tx_ready(const midi_tx_t *tx)
+{
+    return tx->count < tx->size;
+}
+
 extern void midi_clear_buffer(void);
 extern void midi_poll(void);
 extern void midi_reset(void);
+
+enum {
+    MIDI_CMD_GM_ON = 0,
+    MIDI_CMD_GS_RESET,
+    MIDI_CMD_XG_ON,
+    MIDI_CMD_MT32_RESET,
+    MIDI_CMD_ALL_NOTES_OFF
+};
+
+extern int  midi_out_device_is_open(void);
+extern void midi_out_send_command(int cmd);
 
 extern void midi_in_handler(int set,
                             void (*msg)(void *priv, uint8_t *msg, uint32_t len),
@@ -112,9 +154,7 @@ extern void midi_in_sysex(uint8_t *buffer, uint32_t len);
 #ifdef EMU_DEVICE_H
 extern const device_t rtmidi_output_device;
 extern const device_t rtmidi_input_device;
-#    ifdef USE_OPL4ML
 extern const device_t opl4_midi_device;
-#    endif /* USE_OPL4ML */
 #    ifdef USE_FLUIDSYNTH
 extern const device_t fluidsynth_device;
 #    endif /* USE_FLUIDSYNTH */
@@ -126,6 +166,7 @@ extern const device_t cm32ln_device;
 #    endif /* USE_MUNT */
 #    ifdef USE_SOUNDCANVAS
 extern const device_t soundcanvas_device;
+extern const device_t emu88_device;
 #    endif /* USE_SOUNDCANVAS */
 #endif
 

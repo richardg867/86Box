@@ -59,7 +59,7 @@ class OpenGLRenderer : public QWindow, public RendererCommon {
 public:
     QOpenGLContext *context;
 
-    OpenGLRenderer(QWidget *parent = nullptr);
+    OpenGLRenderer(QWidget *parent, monitor_t *monitor);
     ~OpenGLRenderer();
 
     std::vector<std::tuple<uint8_t *, std::atomic_flag *>> getBuffers() override;
@@ -137,6 +137,7 @@ private:
     void delete_glsl(glsl_t *glsl);
     void read_shader_config();
     QRect sceneRenderRect() const;
+    int   destinationGLY() const;
 
     void render_pass(struct render_data *data);
 

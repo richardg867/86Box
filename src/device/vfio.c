@@ -10,15 +10,18 @@
  *
  * Authors: RichardG, <richardg867@gmail.com>
  *
- *          Copyright 2021-2025 RichardG.
+ *          Copyright 2021-2026 RichardG.
  */
 #define _FILE_OFFSET_BITS   64
 #define _LARGEFILE64_SOURCE 1
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <linux/vfio.h>
+#include <spawn.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,22 +30,31 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #define HAVE_STDARG_H
 #include "cpu.h"
 #include <86box/86box.h>
-#include <86box/ini.h>
-#include <86box/config.h>
 #include <86box/device.h>
 #include <86box/i2c.h> /* log2i */
 #include <86box/io.h>
 #include <86box/mem.h>
 #include <86box/path.h>
 #include <86box/pci.h>
+#include <86box/chipset.h>
+#include <86box/pic.h>
 #include <86box/plat.h>
+#include <86box/plat_dir.h>
 #include <86box/thread.h>
 #include <86box/timer.h>
+#include <86box/ui.h>
 #include <86box/video.h>
+#include <86box/vfio.h>
+#include "vfio_setup_sh.h" /* generated from vfio-setup.sh */
+
+extern char **environ;
 
 /* Just so we don't have to include Linux's pci.h, which
    has some defines that conflict with our own pci.h */
@@ -57,7 +69,20 @@ enum {
     NVIDIA_3D0_WRITE
 };
 
-typedef struct {
+#define VFIO_IOMIRROR_MAX 32
+
+typedef struct vfio_iomirror_t {
+    struct _vfio_region_ *bar;
+    uint32_t              offset;
+    uint16_t              base;
+} vfio_iomirror_t;
+
+typedef struct vfio_configmirror_t {
+    struct _vfio_region_ *bar;
+    uint32_t              base;
+} vfio_configmirror_t;
+
+typedef struct _vfio_region_ {
     int                   fd;
     uint64_t              precalc_offset;
     uint64_t              offset;
@@ -76,13 +101,10 @@ typedef struct {
     struct {
         mem_mapping_t mem_mappings[2];
 
-        struct {
-            uint32_t offset;
-        } iomirror;
+        vfio_iomirror_t iomirrors[VFIO_IOMIRROR_MAX];
+        uint8_t         iomirror_count;
 
-        struct {
-            uint32_t offset;
-        } configmirror;
+        vfio_configmirror_t configmirrors[2];
 
         struct {
             struct {
@@ -97,9 +119,6 @@ typedef struct {
 typedef struct {
     struct _vfio_device_ *dev;
     int                   fd;
-    int                   type;
-    int                   vector;
-    uint16_t              msix_offset;
 } vfio_irq_t;
 
 typedef struct _vfio_device_ {
@@ -107,17 +126,23 @@ typedef struct _vfio_device_ {
     uint8_t  mem_enabled   : 1;
     uint8_t  io_enabled    : 1;
     uint8_t  rom_enabled   : 1;
+    uint8_t  rom_from_dev  : 1;
+    uint8_t  rom_check     : 1;
     uint8_t  can_reset     : 1;
     uint8_t  can_flr_reset : 1;
     uint8_t  can_pm_reset  : 1;
     uint8_t  can_hot_reset : 1;
-    uint8_t  slot;
+    uint8_t  multifunction : 1;
+    uint16_t host_domain;
+    uint8_t  host_bus;
+    uint8_t  host_dev;
+    uint8_t  host_func;
     uint8_t  bar_count;
     uint8_t  pm_cap;
-    uint8_t  msi_cap;
-    uint8_t  msix_cap;
     uint8_t  pcie_cap;
     uint8_t  af_cap;
+    uint8_t  hidden_cap_links;
+    uint8_t  hidden_cap_link[4][2]; /* capability pointer address, pointer skipping the hidden capabilities */
     char    *name;
     char    *rom_fn;
 
@@ -134,37 +159,15 @@ typedef struct _vfio_device_ {
         vfio_irq_t *vectors;
 
         struct {
-            int     raised;
-            uint8_t pin;
-            uint8_t state;
+            int        raised; /* line held high until a resample finds it deasserted */
+            uint8_t    pin;
+            uint8_t    state;
+            atomic_int triggered;
+            atomic_int status_hidden; /* Interrupt Status reads clear while INTx is masked */
+            int        status_misses;
+            double     retry_delay;
+            pc_timer_t retry_timer;
         } intx;
-        struct {
-            uint32_t address;
-            uint32_t address_upper;
-            uint32_t pending;
-            uint32_t mask;
-            uint16_t ctl;
-            uint16_t data;
-            uint16_t vector_enable_mask;
-            uint8_t  vector_count;
-            uint8_t  vector_enable_count;
-        } msi;
-        struct {
-            mem_mapping_t table_mapping;
-            mem_mapping_t pba_mapping;
-            uint32_t      table_offset;
-            uint32_t      pba_offset;
-            uint32_t      table_offset_precalc;
-            uint32_t      pba_offset_precalc;
-            uint16_t      ctl;
-            uint16_t      vector_count;
-            uint16_t      table_size;
-            uint16_t      pba_size;
-            uint8_t       table_bar;
-            uint8_t       pba_bar;
-            uint8_t      *table;
-            uint8_t      *pba;
-        } msix;
     } irq;
 
     struct {
@@ -185,12 +188,24 @@ typedef struct _vfio_device_ {
         };
     } quirks;
 
+    struct _vfio_slot_   *vslot;
     struct _vfio_device_ *next;
 } vfio_device_t;
+
+typedef struct _vfio_slot_ {
+    uint16_t       domain;
+    uint8_t        bus;
+    uint8_t        dev;
+    uint8_t        pci_slot;
+    vfio_device_t *funcs[8]; /* indexed by emulated function */
+
+    struct _vfio_slot_ *next;
+} vfio_slot_t;
 
 typedef struct _vfio_group_ {
     int id;
     int fd;
+    int error; /* errno from opening the group, -1 if not viable, 0 for other failures */
 
     vfio_device_t *first_device;
     vfio_device_t *current_device;
@@ -203,7 +218,8 @@ static int             container_fd       = -1;
 static int             epoll_fd           = -1;
 static int             irq_thread_wake_fd = -1;
 static int             closing            = 0;
-static int             intx_high          = 0;
+static atomic_int      intx_triggered     = 0;
+static int             intx_asserted      = 0;
 static int             timing_readb       = 0;
 static int             timing_readw       = 0;
 static int             timing_readl       = 0;
@@ -212,14 +228,13 @@ static int             timing_writew      = 0;
 static int             timing_writel      = 0;
 static vfio_group_t   *first_group        = NULL;
 static vfio_group_t   *current_group;
+static vfio_slot_t    *first_slot         = NULL;
 static thread_t       *irq_thread;
-static event_t        *irq_event;
 static event_t        *irq_thread_resume;
 static pc_timer_t      irq_timer;
-static vfio_irq_t     *current_irq = NULL;
 static const device_t  vfio_device;
 
-#define ENABLE_VFIO_LOG 2
+#define ENABLE_VFIO_LOG 1
 #ifdef ENABLE_VFIO_LOG
 int vfio_do_log = ENABLE_VFIO_LOG;
 
@@ -238,25 +253,66 @@ vfio_log(const char *fmt, ...)
 #    if ENABLE_VFIO_LOG == 2
 #        define vfio_log_op vfio_log
 #    else
-#        define vfio_log_op(fmt, ...)
+/* Keep the arguments referenced, as some variables only exist for these logs. */
+#        define vfio_log_op(fmt, ...)             \
+            do {                                  \
+                if (0)                            \
+                    vfio_log(fmt, ##__VA_ARGS__); \
+            } while (0)
 #    endif
 #else
 #    define vfio_log(fmt, ...)
 #    define vfio_log_op(fmt, ...)
 #endif
 
+/* Problems the user can act on, shown together once initialization is done,
+   unless they all follow from one which has already been shown. */
+static char *vfio_msgs       = NULL;
+static int   vfio_msgs_quiet = 0;
+
+static void
+vfio_msg(int id, ...)
+{
+    char    line[1024];
+    va_list ap;
+
+    va_start(ap, id);
+    vsnprintf(line, sizeof(line), plat_get_string(id), ap);
+    va_end(ap);
+    pclog("%s\n", line);
+    if (vfio_msgs_quiet)
+        return;
+
+    size_t len = vfio_msgs ? strlen(vfio_msgs) : 0;
+    char  *p   = (char *) realloc(vfio_msgs, len + strlen(line) + 2);
+    if (!p)
+        return;
+    vfio_msgs = p;
+    if (len)
+        vfio_msgs[len++] = '\n';
+    strcpy(&vfio_msgs[len], line);
+}
+
+static void
+vfio_msg_show(int flags)
+{
+    if (!vfio_msgs)
+        return;
+
+    ui_msgbox(flags, vfio_msgs);
+    free(vfio_msgs);
+    vfio_msgs = NULL;
+}
+
 static uint8_t  vfio_bar_gettype(vfio_device_t *dev, vfio_region_t *bar);
-static uint8_t  vfio_config_readb(int func, int addr, int len, void *priv);
-static uint16_t vfio_config_readw(int func, int addr, int len, void *priv);
-static uint32_t vfio_config_readl(int func, int addr, int len, void *priv);
-static void     vfio_config_writeb(int func, int addr, int len, uint8_t val, void *priv);
-static void     vfio_config_writew(int func, int addr, int len, uint16_t val, void *priv);
-static void     vfio_config_writel(int func, int addr, int len, uint32_t val, void *priv);
+static uint8_t  vfio_dev_config_readb(vfio_device_t *dev, int addr);
+static uint16_t vfio_dev_config_readw(vfio_device_t *dev, int addr);
+static uint32_t vfio_dev_config_readl(vfio_device_t *dev, int addr);
+static void     vfio_dev_config_writeb(vfio_device_t *dev, int addr, uint8_t val);
+static void     vfio_dev_config_writew(vfio_device_t *dev, int addr, uint16_t val);
+static void     vfio_dev_config_writel(vfio_device_t *dev, int addr, uint32_t val);
 static void     vfio_irq_intx_setpin(vfio_device_t *dev);
-static void     vfio_irq_msi_disable(vfio_device_t *dev);
-static void     vfio_irq_msix_disable(vfio_device_t *dev);
-static void     vfio_irq_msix_updatemask(vfio_device_t *dev, uint16_t offset);
-static void     vfio_irq_enable(vfio_device_t *dev, int type);
+static void     vfio_rom_sync(vfio_device_t *dev);
 
 #define VFIO_RW(space, length_char, addr_type, addr_slength, val_type, val_slength)                                                                     \
     static val_type                                                                                                                                     \
@@ -268,7 +324,6 @@ static void     vfio_irq_enable(vfio_device_t *dev, int type);
             ret = -1;                                                                                                                                   \
         vfio_log_op("[%04X:%08X] VFIO: " #space "_read" #length_char "_fd(%0" #addr_slength "X) = %0" #val_slength "X\n", CS, cpu_state.pc, addr, ret); \
         cycles -= timing_read##length_char;                                                                                                             \
-        intx_high = 0;                                                                                                                                  \
         return ret;                                                                                                                                     \
     }                                                                                                                                                   \
                                                                                                                                                         \
@@ -279,7 +334,6 @@ static void     vfio_irq_enable(vfio_device_t *dev, int type);
         vfio_log_op("[%04X:%08X] VFIO: " #space "_write" #length_char "_fd(%0" #addr_slength "X, %0" #val_slength "X)\n", CS, cpu_state.pc, addr, val); \
         (void) !pwrite(region->fd, &val, sizeof(val), region->precalc_offset + addr);                                                                  \
         cycles -= timing_write##length_char;                                                                                                            \
-        intx_high = 0;                                                                                                                                  \
     }                                                                                                                                                   \
                                                                                                                                                         \
     static val_type                                                                                                                                     \
@@ -288,7 +342,6 @@ static void     vfio_irq_enable(vfio_device_t *dev, int type);
         register val_type ret = *((val_type *) &((uint8_t *) priv)[addr]);                                                                              \
         vfio_log_op("[%04X:%08X] VFIO: " #space "_read" #length_char "_mm(%0" #addr_slength "X) = %0" #val_slength "X\n", CS, cpu_state.pc, addr, ret); \
         cycles -= timing_read##length_char;                                                                                                             \
-        intx_high = 0;                                                                                                                                  \
         return ret;                                                                                                                                     \
     }                                                                                                                                                   \
                                                                                                                                                         \
@@ -298,7 +351,6 @@ static void     vfio_irq_enable(vfio_device_t *dev, int type);
         vfio_log_op("[%04X:%08X] VFIO: " #space "_write" #length_char "_mm(%0" #addr_slength "X, %0" #val_slength "X)\n", CS, cpu_state.pc, addr, val); \
         *((val_type *) &((uint8_t *) priv)[addr]) = val;                                                                                                \
         cycles -= timing_write##length_char;                                                                                                            \
-        intx_high = 0;                                                                                                                                  \
     }
 
 VFIO_RW(mem, b, uint32_t, 8, uint8_t, 2)
@@ -361,105 +413,68 @@ vfio_quirk_capture_io(vfio_device_t *dev, vfio_region_t *bar,
     }
 }
 
-static uint8_t
-vfio_quirk_configmirror_readb(uint32_t addr, void *priv)
-{
-    vfio_region_t *bar = (vfio_region_t *) priv;
-    vfio_device_t *dev = bar->dev;
+/* Memory mappings cover whole pages, so a configuration space mirror's
+   mapping also catches the rest of its page, which goes to the BAR. */
+#define VFIO_CONFIGMIRROR_RW(length_char, val_type)                                                     \
+    static val_type                                                                                     \
+    vfio_quirk_configmirror_read##length_char(uint32_t addr, void *priv)                                \
+    {                                                                                                   \
+        const vfio_configmirror_t *mirror = (vfio_configmirror_t *) priv;                               \
+        vfio_region_t             *bar    = mirror->bar;                                                \
+        uint32_t                   index  = addr - mirror->base;                                        \
+                                                                                                        \
+        /* Cascade to the main handler. */                                                              \
+        val_type ret = bar->mmap_base ? vfio_mem_read##length_char##_mm(addr, bar->mmap_precalc) :     \
+                                        vfio_mem_read##length_char##_fd(addr, bar);                     \
+        if (index > (256 - sizeof(val_type)))                                                           \
+            return ret;                                                                                 \
+                                                                                                        \
+        /* Read configuration register. */                                                              \
+        ret = vfio_dev_config_read##length_char(bar->dev, index);                                       \
+        vfio_log_op("VFIO %s: Config mirror: Read %0*X from index %02X\n",                              \
+                    bar->dev->name, (int) (sizeof(val_type) << 1), ret, index);                         \
+        return ret;                                                                                     \
+    }                                                                                                   \
+                                                                                                        \
+    static void                                                                                         \
+    vfio_quirk_configmirror_write##length_char(uint32_t addr, val_type val, void *priv)                 \
+    {                                                                                                   \
+        const vfio_configmirror_t *mirror = (vfio_configmirror_t *) priv;                               \
+        vfio_region_t             *bar    = mirror->bar;                                                \
+        uint32_t                   index  = addr - mirror->base;                                        \
+                                                                                                        \
+        if (index > (256 - sizeof(val_type))) {                                                         \
+            if (bar->mmap_base)                                                                         \
+                vfio_mem_write##length_char##_mm(addr, val, bar->mmap_precalc);                         \
+            else                                                                                        \
+                vfio_mem_write##length_char##_fd(addr, val, bar);                                       \
+            return;                                                                                     \
+        }                                                                                               \
+                                                                                                        \
+        /* Write configuration register. */                                                             \
+        vfio_log_op("VFIO %s: Config mirror: Write %0*X to index %02X\n",                               \
+                    bar->dev->name, (int) (sizeof(val_type) << 1), val, index);                         \
+        vfio_dev_config_write##length_char(bar->dev, index, val);                                       \
+    }
 
-    /* Cascade to the main handler. */
-    vfio_mem_readb_fd(addr, bar);
-
-    /* Read configuration register. */
-    uint8_t ret = vfio_config_readb(0, addr - bar->quirks.configmirror.offset, 1, dev);
-    vfio_log_op("VFIO %s: Config mirror: Read %02X from index %02X\n",
-                dev->name, ret, addr - bar->quirks.configmirror.offset);
-
-    return ret;
-}
-
-static uint16_t
-vfio_quirk_configmirror_readw(uint32_t addr, void *priv)
-{
-    vfio_region_t *bar = (vfio_region_t *) priv;
-    vfio_device_t *dev = bar->dev;
-
-    /* Cascade to the main handler. */
-    vfio_mem_readw_fd(addr, bar);
-
-    /* Read configuration register. */
-    uint16_t ret = vfio_config_readw(0, addr - bar->quirks.configmirror.offset, 2, dev);
-    vfio_log_op("VFIO %s: Config mirror: Read %04X from index %02X\n",
-                dev->name, ret, addr - bar->quirks.configmirror.offset);
-
-    return ret;
-}
-
-static uint32_t
-vfio_quirk_configmirror_readl(uint32_t addr, void *priv)
-{
-    vfio_region_t *bar = (vfio_region_t *) priv;
-    vfio_device_t *dev = bar->dev;
-
-    /* Cascade to the main handler. */
-    vfio_mem_readl_fd(addr, bar);
-
-    /* Read configuration register. */
-    uint32_t ret = vfio_config_readl(0, addr - bar->quirks.configmirror.offset, 4, dev);
-    vfio_log_op("VFIO %s: Config mirror: Read %08X from index %02X\n",
-                dev->name, ret, addr - bar->quirks.configmirror.offset);
-
-    return ret;
-}
-
-static void
-vfio_quirk_configmirror_writeb(uint32_t addr, uint8_t val, void *priv)
-{
-    vfio_region_t *bar = (vfio_region_t *) priv;
-    vfio_device_t *dev = bar->dev;
-
-    /* Write configuration register. */
-    vfio_log_op("VFIO %s: Config mirror: Write %02X to index %02X\n",
-                dev->name, val, addr - bar->quirks.configmirror.offset);
-    vfio_config_writeb(0, addr - bar->quirks.configmirror.offset, 1, val, dev);
-}
-
-static void
-vfio_quirk_configmirror_writew(uint32_t addr, uint16_t val, void *priv)
-{
-    vfio_region_t *bar = (vfio_region_t *) priv;
-    vfio_device_t *dev = bar->dev;
-
-    /* Write configuration register. */
-    vfio_log_op("VFIO %s: Config mirror: Write %04X to index %02X\n",
-                dev->name, val, addr - bar->quirks.configmirror.offset);
-    vfio_config_writew(0, addr - bar->quirks.configmirror.offset, 2, val, dev);
-}
-
-static void
-vfio_quirk_configmirror_writel(uint32_t addr, uint32_t val, void *priv)
-{
-    vfio_region_t *bar = (vfio_region_t *) priv;
-    vfio_device_t *dev = bar->dev;
-
-    /* Write configuration register. */
-    vfio_log_op("VFIO %s: Config mirror: Write %08X to index %02X\n",
-                dev->name, val, addr - bar->quirks.configmirror.offset);
-    vfio_config_writel(0, addr - bar->quirks.configmirror.offset, 4, val, dev);
-}
+VFIO_CONFIGMIRROR_RW(b, uint8_t)
+VFIO_CONFIGMIRROR_RW(w, uint16_t)
+VFIO_CONFIGMIRROR_RW(l, uint32_t)
 
 static void
 vfio_quirk_configmirror(vfio_device_t *dev, vfio_region_t *bar,
                         uint32_t offset, uint8_t mapping_slot, uint8_t enable)
 {
-    /* Get the additional memory mapping structure. */
-    mem_mapping_t *mapping = &bar->quirks.mem_mappings[mapping_slot];
+    /* Get the additional memory mapping structure and its mirror. */
+    mem_mapping_t       *mapping = &bar->quirks.mem_mappings[mapping_slot];
+    vfio_configmirror_t *mirror  = &bar->quirks.configmirrors[mapping_slot];
 
     vfio_log("VFIO %s: %sapping configuration space mirror for %s @ %08X\n",
              dev->name, enable ? "M" : "Unm", bar->name, bar->emulated_offset + offset);
 
     /* Add mapping if it wasn't already added.
        Being added after region setup, it should override the main BAR mapping. */
+    mirror->bar = bar;
     if (!mapping->base)
         mem_mapping_add(mapping, 0, 0,
                         vfio_quirk_configmirror_readb,
@@ -468,14 +483,14 @@ vfio_quirk_configmirror(vfio_device_t *dev, vfio_region_t *bar,
                         vfio_quirk_configmirror_writeb,
                         vfio_quirk_configmirror_writew,
                         vfio_quirk_configmirror_writel,
-                        NULL, MEM_MAPPING_EXTERNAL, bar);
+                        NULL, MEM_MAPPING_EXTERNAL, mirror);
 
-    /* Store start offset. */
-    bar->quirks.configmirror.offset = bar->emulated_offset + offset;
+    /* Store start address. */
+    mirror->base = bar->emulated_offset + offset;
 
     /* Enable or disable mapping. */
     if (enable)
-        mem_mapping_set_addr(mapping, bar->emulated_offset + offset, 256);
+        mem_mapping_set_addr(mapping, mirror->base, 256);
     else
         mem_mapping_disable(mapping);
 }
@@ -541,11 +556,11 @@ vfio_quirk_configwindow_data_readb(uint16_t addr, void *priv)
     /* Read configuration register if part of the main PCI configuration space. */
     uint32_t index = bar->quirks.configwindow.index;
     if ((index >= bar->quirks.configwindow.offset[0].start) && (index <= bar->quirks.configwindow.offset[0].end)) {
-        ret = vfio_config_readb(0, index - bar->quirks.configwindow.offset[0].start, 1, dev);
+        ret = vfio_dev_config_readb(dev, index - bar->quirks.configwindow.offset[0].start);
         vfio_log_op("VFIO %s: Config window: Read %02X from primary index %08X\n",
                     dev->name, ret, index);
     } else if ((index >= bar->quirks.configwindow.offset[1].start) && (index <= bar->quirks.configwindow.offset[1].end)) {
-        ret = vfio_config_readb(0, index - bar->quirks.configwindow.offset[1].start, 1, dev);
+        ret = vfio_dev_config_readb(dev, index - bar->quirks.configwindow.offset[1].start);
         vfio_log_op("VFIO %s: Config window: Read %02X from secondary index %08X\n",
                     dev->name, ret, index);
     }
@@ -565,11 +580,11 @@ vfio_quirk_configwindow_data_readw(uint16_t addr, void *priv)
     /* Read configuration register if part of the main PCI configuration space. */
     uint32_t index = bar->quirks.configwindow.index;
     if ((index >= bar->quirks.configwindow.offset[0].start) && (index <= bar->quirks.configwindow.offset[0].end)) {
-        ret = vfio_config_readw(0, index - bar->quirks.configwindow.offset[0].start, 2, dev);
+        ret = vfio_dev_config_readw(dev, index - bar->quirks.configwindow.offset[0].start);
         vfio_log_op("VFIO %s: Config window: Read %04X from primary index %08X\n",
                     dev->name, ret, index);
     } else if ((index >= bar->quirks.configwindow.offset[1].start) && (index <= bar->quirks.configwindow.offset[1].end)) {
-        ret = vfio_config_readw(0, index - bar->quirks.configwindow.offset[1].start, 2, dev);
+        ret = vfio_dev_config_readw(dev, index - bar->quirks.configwindow.offset[1].start);
         vfio_log_op("VFIO %s: Config window: Read %04X from secondary index %08X\n",
                     dev->name, ret, index);
     }
@@ -589,11 +604,11 @@ vfio_quirk_configwindow_data_readl(uint16_t addr, void *priv)
     /* Read configuration register if part of the main PCI configuration space. */
     uint32_t index = bar->quirks.configwindow.index;
     if ((index >= bar->quirks.configwindow.offset[0].start) && (index <= bar->quirks.configwindow.offset[0].end)) {
-        ret = vfio_config_readl(0, index - bar->quirks.configwindow.offset[0].start, 4, dev);
+        ret = vfio_dev_config_readl(dev, index - bar->quirks.configwindow.offset[0].start);
         vfio_log_op("VFIO %s: Config window: Read %08X from primary index %08X\n",
                     dev->name, ret, index);
     } else if ((index >= bar->quirks.configwindow.offset[1].start) && (index <= bar->quirks.configwindow.offset[1].end)) {
-        ret = vfio_config_readl(0, index - bar->quirks.configwindow.offset[1].start, 4, dev);
+        ret = vfio_dev_config_readl(dev, index - bar->quirks.configwindow.offset[1].start);
         vfio_log_op("VFIO %s: Config window: Read %08X from secondary index %08X\n",
                     dev->name, ret, index);
     }
@@ -612,12 +627,12 @@ vfio_quirk_configwindow_data_writeb(uint16_t addr, uint8_t val, void *priv)
     if ((index >= bar->quirks.configwindow.offset[0].start) && (index <= bar->quirks.configwindow.offset[0].end)) {
         vfio_log_op("VFIO %s: Config window: Write %02X to primary index %08X\n",
                     dev->name, val, index);
-        vfio_config_writeb(0, index - bar->quirks.configwindow.offset[0].start, 1, val, dev);
+        vfio_dev_config_writeb(dev, index - bar->quirks.configwindow.offset[0].start, val);
         return;
     } else if ((index >= bar->quirks.configwindow.offset[1].start) && (index <= bar->quirks.configwindow.offset[1].end)) {
         vfio_log_op("VFIO %s: Config window: Write %02X to secondary index %08X\n",
                     dev->name, val, index);
-        vfio_config_writeb(0, index - bar->quirks.configwindow.offset[1].start, 1, val, dev);
+        vfio_dev_config_writeb(dev, index - bar->quirks.configwindow.offset[1].start, val);
         return;
     }
 
@@ -636,12 +651,12 @@ vfio_quirk_configwindow_data_writew(uint16_t addr, uint16_t val, void *priv)
     if ((index >= bar->quirks.configwindow.offset[0].start) && (index <= bar->quirks.configwindow.offset[0].end)) {
         vfio_log_op("VFIO %s: Config window: Write %04X to primary index %08X\n",
                     dev->name, val, index);
-        vfio_config_writew(0, index - bar->quirks.configwindow.offset[0].start, 2, val, dev);
+        vfio_dev_config_writew(dev, index - bar->quirks.configwindow.offset[0].start, val);
         return;
     } else if ((index >= bar->quirks.configwindow.offset[1].start) && (index <= bar->quirks.configwindow.offset[1].end)) {
         vfio_log_op("VFIO %s: Config window: Write %04X to secondary index %08X\n",
                     dev->name, val, index);
-        vfio_config_writew(0, index - bar->quirks.configwindow.offset[1].start, 2, val, dev);
+        vfio_dev_config_writew(dev, index - bar->quirks.configwindow.offset[1].start, val);
         return;
     }
 
@@ -660,12 +675,12 @@ vfio_quirk_configwindow_data_writel(uint16_t addr, uint32_t val, void *priv)
     if ((index >= bar->quirks.configwindow.offset[0].start) && (index <= bar->quirks.configwindow.offset[0].end)) {
         vfio_log_op("VFIO %s: Config window: Write %08X to primary index %08X\n",
                     dev->name, val, index);
-        vfio_config_writel(0, index - bar->quirks.configwindow.offset[0].start, 4, val, dev);
+        vfio_dev_config_writel(dev, index - bar->quirks.configwindow.offset[0].start, val);
         return;
     } else if ((index >= bar->quirks.configwindow.offset[1].start) && (index <= bar->quirks.configwindow.offset[1].end)) {
         vfio_log_op("VFIO %s: Config window: Write %08X to secondary index %08X\n",
                     dev->name, val, index);
-        vfio_config_writel(0, index - bar->quirks.configwindow.offset[1].start, 4, val, dev);
+        vfio_dev_config_writel(dev, index - bar->quirks.configwindow.offset[1].start, val);
         return;
     }
 
@@ -709,14 +724,15 @@ vfio_quirk_configwindow(vfio_device_t *dev, vfio_region_t *bar,
 static uint8_t
 vfio_quirk_iomirror_readb(uint16_t addr, void *priv)
 {
-    vfio_region_t *bar = (vfio_region_t *) priv;
+    const vfio_iomirror_t *mirror = (vfio_iomirror_t *) priv;
+    vfio_region_t         *bar    = mirror->bar;
 
     /* Read I/O port mirror from memory-mapped space. */
-    uint8_t ret = vfio_mem_readb_fd(bar->emulated_offset + bar->quirks.iomirror.offset + addr, bar);
+    uint8_t ret = vfio_mem_readb_fd(bar->emulated_offset + mirror->offset + addr, bar);
 #ifdef ENABLE_VFIO_LOG
     vfio_device_t *dev = bar->dev;
     vfio_log_op("VFIO %s: I/O mirror: Read %02X from %04X (%08X)\n", dev->name,
-                ret, addr, bar->quirks.iomirror.offset + addr);
+                ret, addr, mirror->offset + addr);
 #endif
     return ret;
 }
@@ -724,14 +740,15 @@ vfio_quirk_iomirror_readb(uint16_t addr, void *priv)
 static uint16_t
 vfio_quirk_iomirror_readw(uint16_t addr, void *priv)
 {
-    vfio_region_t *bar = (vfio_region_t *) priv;
+    const vfio_iomirror_t *mirror = (vfio_iomirror_t *) priv;
+    vfio_region_t         *bar    = mirror->bar;
 
     /* Read I/O port mirror from memory-mapped space. */
-    uint16_t ret = vfio_mem_readw_fd(bar->emulated_offset + bar->quirks.iomirror.offset + addr, bar);
+    uint16_t ret = vfio_mem_readw_fd(bar->emulated_offset + mirror->offset + addr, bar);
 #ifdef ENABLE_VFIO_LOG
     vfio_device_t *dev = bar->dev;
     vfio_log_op("VFIO %s: I/O mirror: Read %04X from %04X (%08X)\n", dev->name,
-                ret, addr, bar->quirks.iomirror.offset + addr);
+                ret, addr, mirror->offset + addr);
 #endif
     return ret;
 }
@@ -739,14 +756,15 @@ vfio_quirk_iomirror_readw(uint16_t addr, void *priv)
 static uint32_t
 vfio_quirk_iomirror_readl(uint16_t addr, void *priv)
 {
-    vfio_region_t *bar = (vfio_region_t *) priv;
+    const vfio_iomirror_t *mirror = (vfio_iomirror_t *) priv;
+    vfio_region_t         *bar    = mirror->bar;
 
     /* Read I/O port mirror from memory-mapped space. */
-    uint32_t ret = vfio_mem_readl_fd(bar->emulated_offset + bar->quirks.iomirror.offset + addr, bar);
+    uint32_t ret = vfio_mem_readl_fd(bar->emulated_offset + mirror->offset + addr, bar);
 #ifdef ENABLE_VFIO_LOG
     vfio_device_t *dev = bar->dev;
     vfio_log_op("VFIO %s: I/O mirror: Read %08X from %04X (%08X)\n", dev->name,
-                ret, addr, bar->quirks.iomirror.offset + addr);
+                ret, addr, mirror->offset + addr);
 #endif
     return ret;
 }
@@ -754,43 +772,46 @@ vfio_quirk_iomirror_readl(uint16_t addr, void *priv)
 static void
 vfio_quirk_iomirror_writeb(uint16_t addr, uint8_t val, void *priv)
 {
-    vfio_region_t *bar = (vfio_region_t *) priv;
+    const vfio_iomirror_t *mirror = (vfio_iomirror_t *) priv;
+    vfio_region_t         *bar    = mirror->bar;
 
     /* Write I/O port mirror to memory-mapped space. */
 #ifdef ENABLE_VFIO_LOG
     vfio_device_t *dev = bar->dev;
     vfio_log_op("VFIO %s: I/O mirror: Write %02X to %04X (%08X)\n", dev->name,
-                val, addr, bar->quirks.iomirror.offset + addr);
+                val, addr, mirror->offset + addr);
 #endif
-    vfio_mem_writeb_fd(bar->emulated_offset + bar->quirks.iomirror.offset + addr, val, bar);
+    vfio_mem_writeb_fd(bar->emulated_offset + mirror->offset + addr, val, bar);
 }
 
 static void
 vfio_quirk_iomirror_writew(uint16_t addr, uint16_t val, void *priv)
 {
-    vfio_region_t *bar = (vfio_region_t *) priv;
+    const vfio_iomirror_t *mirror = (vfio_iomirror_t *) priv;
+    vfio_region_t         *bar    = mirror->bar;
 
     /* Write I/O port mirror to memory-mapped space. */
 #ifdef ENABLE_VFIO_LOG
     vfio_device_t *dev = bar->dev;
     vfio_log_op("VFIO %s: I/O mirror: Write %04X to %04X (%08X)\n", dev->name,
-                val, addr, bar->quirks.iomirror.offset + addr);
+                val, addr, mirror->offset + addr);
 #endif
-    vfio_mem_writew_fd(bar->emulated_offset + bar->quirks.iomirror.offset + addr, val, bar);
+    vfio_mem_writew_fd(bar->emulated_offset + mirror->offset + addr, val, bar);
 }
 
 static void
 vfio_quirk_iomirror_writel(uint16_t addr, uint32_t val, void *priv)
 {
-    vfio_region_t *bar = (vfio_region_t *) priv;
+    const vfio_iomirror_t *mirror = (vfio_iomirror_t *) priv;
+    vfio_region_t         *bar    = mirror->bar;
 
     /* Write I/O port mirror to memory-mapped space. */
 #ifdef ENABLE_VFIO_LOG
     vfio_device_t *dev = bar->dev;
     vfio_log_op("VFIO %s: I/O mirror: Write %08X to %04X (%08X)\n", dev->name,
-                val, addr, bar->quirks.iomirror.offset + addr);
+                val, addr, mirror->offset + addr);
 #endif
-    vfio_mem_writel_fd(bar->emulated_offset + bar->quirks.iomirror.offset + addr, val, bar);
+    vfio_mem_writel_fd(bar->emulated_offset + mirror->offset + addr, val, bar);
 }
 
 static void
@@ -800,8 +821,26 @@ vfio_quirk_iomirror(vfio_device_t *dev, vfio_region_t *bar,
     vfio_log("VFIO %s: %sapping I/O mirror for %s @ %08X\n",
              dev->name, enable ? "M" : "Unm", bar->name, bar->emulated_offset + offset);
 
-    /* Save I/O mirror offset, only one per BAR for now. */
-    bar->quirks.iomirror.offset = offset;
+    /* Find this port range's mirror, or set up a new one. */
+    vfio_iomirror_t *mirror = NULL;
+    for (uint8_t i = 0; i < bar->quirks.iomirror_count; i++) {
+        if (bar->quirks.iomirrors[i].base == base) {
+            mirror = &bar->quirks.iomirrors[i];
+            break;
+        }
+    }
+    if (!mirror) {
+        if (!enable)
+            return;
+        if (bar->quirks.iomirror_count >= VFIO_IOMIRROR_MAX) {
+            pclog("VFIO %s: Too many I/O mirrors for %s\n", dev->name, bar->name);
+            return;
+        }
+        mirror       = &bar->quirks.iomirrors[bar->quirks.iomirror_count++];
+        mirror->bar  = bar;
+        mirror->base = base;
+    }
+    mirror->offset = offset;
 
     /* Add or remove quirk handler from port range. */
     if (enable)
@@ -812,7 +851,7 @@ vfio_quirk_iomirror(vfio_device_t *dev, vfio_region_t *bar,
                       bar->write ? vfio_quirk_iomirror_writeb : NULL,
                       bar->write ? vfio_quirk_iomirror_writew : NULL,
                       bar->write ? vfio_quirk_iomirror_writel : NULL,
-                      bar);
+                      mirror);
     else
         io_removehandler(base, length,
                          bar->read ? vfio_quirk_iomirror_readb : NULL,
@@ -821,7 +860,7 @@ vfio_quirk_iomirror(vfio_device_t *dev, vfio_region_t *bar,
                          bar->write ? vfio_quirk_iomirror_writeb : NULL,
                          bar->write ? vfio_quirk_iomirror_writew : NULL,
                          bar->write ? vfio_quirk_iomirror_writel : NULL,
-                         bar);
+                         mirror);
 }
 
 static uint8_t
@@ -841,7 +880,7 @@ vfio_quirk_nvidiabar5(vfio_device_t *dev)
 {
     /* Remap config window based on BAR enable status and the master/enable registers. */
     vfio_quirk_configwindow(dev, &dev->bars[5], 0x08, 4, 0x0c, 4, 0x1800, 0x88000,
-                            dev->quirks.nvidiabar5.bar_enable && ((dev->quirks.nvidiabar5.master_enable & 0x0000000100000001) == 0x0000000100000001));
+                            dev->quirks.nvidiabar5.bar_enable && ((dev->quirks.nvidiabar5.master_enable & 0x0000000100000001ULL) == 0x0000000100000001ULL));
 }
 
 static void
@@ -853,8 +892,8 @@ vfio_quirk_nvidiabar5_writeb(uint16_t addr, uint8_t val, void *priv)
     vfio_log_op("VFIO %s: NVIDIA BAR 5: Write [%d] %02X\n",
                 dev->name, addr & 7, val);
     uint8_t offset = (addr & 7) << 3;
-    dev->quirks.nvidiabar5.master_enable &= ~(0x00000000000000ff << offset);
-    dev->quirks.nvidiabar5.master_enable |= val << offset;
+    dev->quirks.nvidiabar5.master_enable &= ~(0x00000000000000ffULL << offset);
+    dev->quirks.nvidiabar5.master_enable |= ((uint64_t) val) << offset;
 
     /* Update window to account for changes in master/enable registers. */
     vfio_quirk_nvidiabar5(dev);
@@ -872,8 +911,8 @@ vfio_quirk_nvidiabar5_writew(uint16_t addr, uint16_t val, void *priv)
     vfio_log_op("VFIO %s: NVIDIA BAR 5: Write [%d] %04X\n",
                 dev->name, addr & 7, val);
     uint8_t offset = (addr & 6) << 3;
-    dev->quirks.nvidiabar5.master_enable &= ~(0x000000000000ffff << offset);
-    dev->quirks.nvidiabar5.master_enable |= val << offset;
+    dev->quirks.nvidiabar5.master_enable &= ~(0x000000000000ffffULL << offset);
+    dev->quirks.nvidiabar5.master_enable |= ((uint64_t) val) << offset;
 
     /* Update window to account for changes in master/enable registers. */
     vfio_quirk_nvidiabar5(dev);
@@ -891,8 +930,8 @@ vfio_quirk_nvidiabar5_writel(uint16_t addr, uint32_t val, void *priv)
     vfio_log_op("VFIO %s: NVIDIA BAR 5: Write [%d] %08X\n",
                 dev->name, addr & 7, val);
     uint8_t offset = (addr & 4) << 3;
-    dev->quirks.nvidiabar5.master_enable &= ~(0x00000000ffffffff << offset);
-    dev->quirks.nvidiabar5.master_enable |= val << offset;
+    dev->quirks.nvidiabar5.master_enable &= ~(0x00000000ffffffffULL << offset);
+    dev->quirks.nvidiabar5.master_enable |= ((uint64_t) val) << offset;
 
     /* Update window to account for changes in master/enable registers. */
     vfio_quirk_nvidiabar5(dev);
@@ -1037,7 +1076,7 @@ vfio_quirk_nvidia3d0_data_readb(uint16_t addr, void *priv)
 
     /* Read configuration register if part of the main PCI configuration space. */
     if ((prev_state == NVIDIA_3D0_READ) && (((dev->quirks.nvidia3d0.index & 0xffffff00) == 0x00001800) || ((dev->quirks.nvidia3d0.index & 0xffffff00) == 0x00088000))) {
-        ret = vfio_config_readb(0, dev->quirks.nvidia3d0.index, 1, dev);
+        ret = vfio_dev_config_readb(dev, dev->quirks.nvidia3d0.index);
         vfio_log_op("VFIO %s: NVIDIA 3D0: Read %02X from index %08X\n", dev->name,
                     ret, dev->quirks.nvidia3d0.index);
     }
@@ -1057,7 +1096,7 @@ vfio_quirk_nvidia3d0_data_readw(uint16_t addr, void *priv)
 
     /* Read configuration register if part of the main PCI configuration space. */
     if ((prev_state == NVIDIA_3D0_READ) && (((dev->quirks.nvidia3d0.index & 0xffffff00) == 0x00001800) || ((dev->quirks.nvidia3d0.index & 0xffffff00) == 0x00088000))) {
-        ret = vfio_config_readw(0, dev->quirks.nvidia3d0.index, 2, dev);
+        ret = vfio_dev_config_readw(dev, dev->quirks.nvidia3d0.index);
         vfio_log_op("VFIO %s: NVIDIA 3D0: Read %04X from index %08X\n", dev->name,
                     ret, dev->quirks.nvidia3d0.index);
     }
@@ -1077,7 +1116,7 @@ vfio_quirk_nvidia3d0_data_readl(uint16_t addr, void *priv)
 
     /* Read configuration register if part of the main PCI configuration space. */
     if ((prev_state == NVIDIA_3D0_READ) && (((dev->quirks.nvidia3d0.index & 0xffffff00) == 0x00001800) || ((dev->quirks.nvidia3d0.index & 0xffffff00) == 0x00088000))) {
-        ret = vfio_config_readl(0, dev->quirks.nvidia3d0.index, 4, dev);
+        ret = vfio_dev_config_readl(dev, dev->quirks.nvidia3d0.index);
         vfio_log_op("VFIO %s: NVIDIA 3D0: Read %08X from index %08X\n", dev->name,
                     ret, dev->quirks.nvidia3d0.index);
     }
@@ -1104,7 +1143,7 @@ vfio_quirk_nvidia3d0_data_writeb(uint16_t addr, uint8_t val, void *priv)
             /* Write configuration register. */
             vfio_log_op("VFIO %s: NVIDIA 3D0: Write %02X to index %08X\n", dev->name,
                         val, dev->quirks.nvidia3d0.index);
-            vfio_config_writeb(0, dev->quirks.nvidia3d0.index, val, 1, dev);
+            vfio_dev_config_writeb(dev, dev->quirks.nvidia3d0.index, val);
             return;
         }
     }
@@ -1131,7 +1170,7 @@ vfio_quirk_nvidia3d0_data_writew(uint16_t addr, uint16_t val, void *priv)
         if (((dev->quirks.nvidia3d0.index & 0xffffff00) == 0x00001800) || ((dev->quirks.nvidia3d0.index & 0xffffff00) == 0x00088000)) {
             vfio_log_op("VFIO %s: NVIDIA 3D0: Write %04X to index %08X\n", dev->name,
                         val, dev->quirks.nvidia3d0.index);
-            vfio_config_writew(0, dev->quirks.nvidia3d0.index, val, 2, dev);
+            vfio_dev_config_writew(dev, dev->quirks.nvidia3d0.index, val);
             return;
         }
     }
@@ -1159,7 +1198,7 @@ vfio_quirk_nvidia3d0_data_writel(uint16_t addr, uint32_t val, void *priv)
             /* Write configuration register. */
             vfio_log_op("VFIO %s: NVIDIA 3D0: Write %08X to index %08X\n", dev->name,
                         val, dev->quirks.nvidia3d0.index);
-            vfio_config_writel(0, dev->quirks.nvidia3d0.index, val, 4, dev);
+            vfio_dev_config_writel(dev, dev->quirks.nvidia3d0.index, val);
             return;
         }
     }
@@ -1198,7 +1237,7 @@ vfio_quirk_remap(vfio_device_t *dev, vfio_region_t *bar, uint8_t enable)
             /* BAR 2 configuration space mirror, and BAR 1/4 configuration space window. */
             if (j && !i) {
                 /* QEMU only enables the mirror here if BAR 2 is 64-bit capable. */
-                if ((bar->bar_id == 2) && ((vfio_config_readb(0, 0x18, 1, dev) & 0x07) == 0x04))
+                if ((bar->bar_id == 2) && ((vfio_dev_config_readb(dev, 0x18) & 0x07) == 0x04))
                     vfio_quirk_configmirror(dev, bar, 0x4000, 0, enable);
                 else if (bar->bar_id == 4)
                     vfio_quirk_configwindow(dev, bar, 0x00, 4, 0x04, 4, 0x4000, 0x4000, enable);
@@ -1267,18 +1306,23 @@ vfio_quirk_remap(vfio_device_t *dev, vfio_region_t *bar, uint8_t enable)
                VGA decode policy doesn't allow those to be forwarded directly to the real card. */
             if (vfio_bar_gettype(dev, &dev->bars[0]) != 0x00)
                 break;
-            if ((dev->bars[0].size == 33554432) && (dev->bar_count == 1)) {
-                /* Older chips can only remap to VGA A0000. We can tell
-                   those through BAR 0 being 32M and the only BAR. */
-                if (bar == &dev->vga_mem) {
-                    i = 0;
+            if ((dev->bars[0].size == 67108864) && (dev->bar_count == 1)) {
+                /* Vision968, Trio64V+ and ViRGE chips can remap to BAR 0 + 16M. We can tell those
+                   through BAR 0 being 64M = ((16M linear + 16M MMIO) * both endians) and the only BAR. */
+                if (bar->bar_id == 0) {
+                    i = 0x1000000; /* 16M MMIO offset */
+
+                    /* There's a configuration space mirror in here as well. */
+                    vfio_quirk_configmirror(dev, bar, i + 0x8000, 0, enable);
+
+                    /* Setup Option Select (a Vision968 sleeps after reset until its BIOS sets bit 0),
+                       Subsystem Control/Status, Video Subsystem Enable and Advanced Function Control. */
+                    vfio_quirk_iomirror(dev, bar, i + 0x8502 - 0x0102, 0x0102, 1, enable);
+                    vfio_quirk_iomirror(dev, bar, i + 0x8504 - 0x42e8, 0x42e8, 2, enable);
+                    vfio_quirk_iomirror(dev, bar, i + 0x8508 - 0x46e8, 0x46e8, 2, enable);
+                    vfio_quirk_iomirror(dev, bar, i + 0x850c - 0x4ae8, 0x4ae8, 2, enable);
 
                     /* Main port list from vid_s3.c */
-                    vfio_quirk_iomirror(dev, bar, i, 0x42e8, 2, enable);
-                    vfio_quirk_iomirror(dev, bar, i, 0x46e8, 2, enable);
-                    vfio_quirk_iomirror(dev, bar, i, 0x4ae8, 2, enable);
-
-s3_old_mmio:
                     vfio_quirk_iomirror(dev, bar, i, 0x82e8, 4, enable);
                     vfio_quirk_iomirror(dev, bar, i, 0x86e8, 4, enable);
                     vfio_quirk_iomirror(dev, bar, i, 0x8ae8, 4, enable);
@@ -1305,29 +1349,6 @@ s3_old_mmio:
                     vfio_quirk_iomirror(dev, bar, i, 0xe6e8, 4, enable);
                     vfio_quirk_iomirror(dev, bar, i, 0xeae8, 4, enable);
                     vfio_quirk_iomirror(dev, bar, i, 0xeee8, 4, enable);
-                }
-            } else if ((dev->bars[0].size == 67108864) && (dev->bar_count == 1)) {
-                /* Trio64V+ and ViRGE chips can remap to BAR 0 + 16M. We can tell those through
-                   BAR 0 being 64M = ((16M linear + 16M MMIO) * both endians) and the only BAR. */
-                if (bar->bar_id == 0) {
-                    i = 0x1000000; /* 16M MMIO offset */
-
-s3_new_mmio: /* There's a configuration space mirror in here as well. */
-                    vfio_quirk_configmirror(dev, bar, i + 0x8000, 0, enable);
-
-                    /* Subsystem Control/Status and Advanced Function Control. */
-                    vfio_quirk_iomirror(dev, bar, i + 0x8504 - 0x42e8, 0x42e8, 2, enable);
-                    vfio_quirk_iomirror(dev, bar, i + 0x850c - 0x4ae8, 0x4ae8, 2, enable);
-
-                    /* The rest maps exactly as older chips. */
-                    goto s3_old_mmio;
-                }
-            } else if ((dev->bars[0].size >= 524288) && (vfio_bar_gettype(dev, &dev->bars[1]) == 0x00)) {
-                /* Savage chips break the linear framebuffer out to
-                   BAR 1+, eliminating the 16M MMIO offset from BAR 0. */
-                if (bar->bar_id == 0) {
-                    i = 0;
-                    goto s3_new_mmio;
                 }
             }
             break;
@@ -1368,15 +1389,13 @@ vfio_bar_remap(vfio_device_t *dev, vfio_region_t *bar, uint32_t new_offset)
 
             /* Disable memory mapping. */
             mem_mapping_disable(&bar->mem_mapping);
-
-            /* Disable MSI-X table and PBA mappings if applicable to this BAR. */
-            if (dev->irq.msix.table_bar == bar->bar_id)
-                mem_mapping_disable(&dev->irq.msix.table_mapping);
-            if (dev->irq.msix.pba_bar == bar->bar_id)
-                mem_mapping_disable(&dev->irq.msix.pba_mapping);
         }
 
-        bar->mmap_precalc = bar->mmap_base - new_offset;
+        /* Set new emulated and precalculated offsets now, as the quirks are mapped through them.
+           The precalculated offsets speed up read/write operations. */
+        bar->emulated_offset = new_offset;
+        bar->precalc_offset  = bar->offset - new_offset;
+        bar->mmap_precalc    = bar->mmap_base - new_offset;
         /* Expansion ROM requires both ROM enable and memory enable. */
         if (((bar->bar_id != 0xff) || dev->rom_enabled) && dev->mem_enabled && new_offset) {
             vfio_log("VFIO %s: Mapping %s memory @ %08X-%08X\n", dev->name,
@@ -1389,20 +1408,6 @@ vfio_bar_remap(vfio_device_t *dev, vfio_region_t *bar, uint32_t new_offset)
 
             /* Map any quirks. */
             vfio_quirk_remap(dev, bar, 1);
-
-            /* Enable MSI-X table and PBA mappings if applicable to this BAR. */
-            if (dev->irq.msix.table_bar == bar->bar_id) {
-                dev->irq.msix.table_offset_precalc = new_offset + dev->irq.msix.table_offset;
-                mem_mapping_set_addr(&dev->irq.msix.table_mapping,
-                                     dev->irq.msix.table_offset_precalc,
-                                     dev->irq.msix.table_size);
-            }
-            if (dev->irq.msix.pba_bar == bar->bar_id) {
-                dev->irq.msix.pba_offset_precalc = new_offset + dev->irq.msix.pba_offset;
-                mem_mapping_set_addr(&dev->irq.msix.pba_mapping,
-                                     dev->irq.msix.pba_offset_precalc,
-                                     dev->irq.msix.pba_size);
-            }
         }
     } else if (bar_type == 0x01) { /* I/O BAR */
         if (bar->emulated_offset) {
@@ -1433,7 +1438,11 @@ vfio_bar_remap(vfio_device_t *dev, vfio_region_t *bar, uint32_t new_offset)
                                  bar);
         }
 
-        bar->mmap_precalc = bar->mmap_base - new_offset;
+        /* Set new emulated and precalculated offsets now, as the quirks are mapped through them.
+           The precalculated offsets speed up read/write operations. */
+        bar->emulated_offset = new_offset;
+        bar->precalc_offset  = bar->offset - new_offset;
+        bar->mmap_precalc    = bar->mmap_base - new_offset;
         if (dev->io_enabled && new_offset) {
             vfio_log("VFIO %s: Mapping %s I/O @ %04X-%04X\n", dev->name,
                      bar->name, new_offset, new_offset + bar->size - 1);
@@ -1462,11 +1471,6 @@ vfio_bar_remap(vfio_device_t *dev, vfio_region_t *bar, uint32_t new_offset)
             vfio_quirk_remap(dev, bar, 1);
         }
     }
-
-    /* Set new emulated and precalculated offsets.
-       The precalculated offsets speed up read/write operations. */
-    bar->emulated_offset = new_offset;
-    bar->precalc_offset  = bar->offset - new_offset;
 }
 
 static uint32_t
@@ -1479,26 +1483,31 @@ ceilpow2(uint32_t size)
 }
 
 static uint8_t
-vfio_config_readb(int func, int addr, UNUSED(int len), void *priv)
+vfio_dev_config_readb(vfio_device_t *dev, int addr)
 {
-    vfio_device_t *dev = (vfio_device_t *) priv;
-    if (func)
-        return 0xff;
-
-    intx_high = 0;
-
     /* Read register from device. */
     addr &= 0xff;
     uint8_t ret;
     if (pread(dev->config.fd, &ret, 1, dev->config.offset + addr) != 1) {
-        vfio_log("VFIO %s: config_readb(%d, %02X) failed\n", dev->name,
-                 func, addr);
+        vfio_log("VFIO %s: config_readb(%02X) failed\n", dev->name, addr);
         return 0xff;
     }
 
     /* Change value accordingly. */
     uint8_t bar_id, offset, new;
     switch (addr) {
+        case 0x06: /* Status */
+            /* Clear the Capabilities List bit if every capability is hidden. */
+            if (dev->hidden_cap_links && (dev->hidden_cap_link[0][0] == 0x34) && !dev->hidden_cap_link[0][1])
+                ret &= ~0x10;
+            break;
+
+        case 0x0e: /* Header Type */
+            /* Hardwire the multifunction bit to the emulated view of the device,
+               which may have fewer functions than the host's. */
+            ret = (ret & 0x7f) | (dev->multifunction ? 0x80 : 0x00);
+            break;
+
         case 0x10 ... 0x27: /* BARs */
             /* Stop if this BAR is absent. */
             bar_id = (addr - 0x10) >> 2;
@@ -1538,60 +1547,14 @@ vfio_config_readb(int func, int addr, UNUSED(int len), void *priv)
                 ret = (ret & ~0x01) | dev->rom_enabled;
             break;
 
-        default:                                          /* other (capabilities) */
-            if (dev->msi_cap && (addr >= dev->msi_cap)) { /* MSI */
-                /* Adjust register offset to account for different structure levels. */
-                offset = addr - dev->msi_cap;
-                if (!(dev->irq.msi.ctl & 0x0080) && (offset >= 0x08))
-                    offset += 4;
-                switch (offset) {
-                    case 0x02 ... 0x03: /* Message Control */
-                        offset = (offset - 0x02) << 3;
-                        ret    = dev->irq.msi.ctl >> offset;
-                        goto end;
-
-                    case 0x04 ... 0x07: /* Message Address */
-                        offset = (offset - 0x04) << 3;
-                        ret    = dev->irq.msi.address >> offset;
-                        goto end;
-
-                    case 0x08 ... 0x0b: /* Message Upper Address */
-                        offset = (offset - 0x08) << 3;
-                        ret    = dev->irq.msi.address_upper >> offset;
-                        goto end;
-
-                    case 0x0c ... 0x0d: /* Message Data */
-                        offset = (offset - 0x0c) << 3;
-                        ret    = dev->irq.msi.data >> offset;
-                        goto end;
-
-                    case 0x10 ... 0x13: /* Mask Bits */
-                        if (dev->irq.msi.ctl & 0x0100) {
-                            offset = (offset - 0x10) << 3;
-                            ret    = dev->irq.msi.mask >> offset;
-                            goto end;
-                        }
-                        break;
-
-                    case 0x14 ... 0x17: /* Pending Bits */
-                        if (dev->irq.msi.ctl & 0x0100) {
-                            offset = (offset - 0x14) << 3;
-                            ret    = dev->irq.msi.pending >> offset;
-                            goto end;
-                        }
-                        break;
+        default: /* other (capability pointers) */
+            /* Skip any hidden capabilities in the list. */
+            for (uint8_t i = 0; i < dev->hidden_cap_links; i++) {
+                if (addr == dev->hidden_cap_link[i][0]) {
+                    ret = dev->hidden_cap_link[i][1];
+                    break;
                 }
             }
-            if (dev->msix_cap && (addr >= dev->msix_cap)) { /* MSI-X */
-                offset = addr - dev->msix_cap;
-                switch (offset) {
-                    case 0x02 ... 0x03: /* Message Control */
-                        offset = (offset - 0x02) << 3;
-                        ret    = dev->irq.msix.ctl >> offset;
-                        goto end;
-                }
-            }
-end:
             break;
     }
 
@@ -1602,28 +1565,22 @@ end:
 }
 
 static uint16_t
-vfio_config_readw(int func, int addr, UNUSED(int len), void *priv)
+vfio_dev_config_readw(vfio_device_t *dev, int addr)
 {
-    return vfio_config_readb(func, addr, 2, priv) | (vfio_config_readb(func, addr + 1, 2, priv) << 8);
+    return vfio_dev_config_readb(dev, addr) | (vfio_dev_config_readb(dev, addr + 1) << 8);
 }
 
 static uint32_t
-vfio_config_readl(int func, int addr, UNUSED(int len), void *priv)
+vfio_dev_config_readl(vfio_device_t *dev, int addr)
 {
-    return vfio_config_readb(func, addr, 4, priv) | (vfio_config_readb(func, addr + 1, 4, priv) << 8) | (vfio_config_readb(func, addr + 2, 4, priv) << 16) | (vfio_config_readb(func, addr + 3, 4, priv) << 24);
+    return vfio_dev_config_readb(dev, addr) | (vfio_dev_config_readb(dev, addr + 1) << 8) | (vfio_dev_config_readb(dev, addr + 2) << 16) | (vfio_dev_config_readb(dev, addr + 3) << 24);
 }
 
 static void
-vfio_config_writeb(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
+vfio_dev_config_writeb(vfio_device_t *dev, int addr, uint8_t val)
 {
-    vfio_device_t *dev = (vfio_device_t *) priv;
-    if (func)
-        return;
-
     addr &= 0xff;
     vfio_log("VFIO %s: config_writeb(%02X, %02X)\n", dev->name, addr, val);
-
-    intx_high = 0;
 
     /* VFIO should block anything we shouldn't write to, such as BARs. */
     (void) !pwrite(dev->config.fd, &val, 1, dev->config.offset + addr);
@@ -1631,10 +1588,10 @@ vfio_config_writeb(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
     /* Act on some written values. */
     uint8_t  new_mem_enabled;
     uint8_t  new_io_enabled;
+    uint8_t  rom_sync;
     uint8_t  bar_id;
     uint8_t  offset;
     uint32_t new_value;
-    uint64_t val64;
 
     switch (addr) {
         case 0x04: /* Command */
@@ -1716,7 +1673,9 @@ vfio_config_writeb(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
 
             /* Set ROM enable bit. */
             offset = (addr & 3) << 3;
+            rom_sync = 0;
             if (!offset) {
+                rom_sync         = (val & 0x01) && !dev->rom_enabled;
                 dev->rom_enabled = val & 0x01;
                 val &= 0xfe;
             }
@@ -1726,143 +1685,239 @@ vfio_config_writeb(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
             new_value |= val << offset;
             new_value &= ~(ceilpow2(dev->rom.size) - 1);
             vfio_bar_remap(dev, &dev->rom, new_value);
+
+            /* Read the ROM again whenever it is enabled. */
+            if (rom_sync)
+                vfio_rom_sync(dev);
             break;
 
         case 0x3d: /* Interrupt Pin */
             if (val != dev->irq.intx.pin)
                 vfio_irq_intx_setpin(dev);
             break;
-
-        default:                                          /* other (capabilities) */
-            if (dev->msi_cap && (addr >= dev->msi_cap)) { /* MSI */
-                /* Adjust register offset to account for different structure levels. */
-                offset = addr - dev->msi_cap;
-                if (!(dev->irq.msi.ctl & 0x0080) && (offset >= 0x08))
-                    offset += 4;
-                switch (offset) {
-                    case 0x00 ... 0x01: /* Capability */
-                        goto end;
-
-                    case 0x02 ... 0x03: /* Message Control */
-                        offset    = (offset - 0x02) << 3;
-                        new_value = dev->irq.msi.ctl & ~(0x00ff << offset);
-                        new_value |= val << offset;
-
-                        /* Enable or disable MSI if requested and not conflicting with MSI-X. */
-                        if (dev->irq.type != VFIO_PCI_MSIX_IRQ_INDEX) {
-                            if (!(dev->irq.msi.ctl & 0x0001) && (new_value & 0x0001))
-                                vfio_irq_enable(dev, VFIO_PCI_MSI_IRQ_INDEX);
-                            else if ((dev->irq.msi.ctl & 0x0001) && !(new_value & 0x0001))
-                                vfio_irq_msi_disable(dev);
-                        }
-
-                        /* Update control register. */
-                        dev->irq.msi.ctl = (new_value & 0x0071) | (dev->irq.msi.ctl & 0xff8e);
-
-                        /* Update enabled vector count and mask. */
-                        dev->irq.msi.vector_enable_count = MIN(1 << ((dev->irq.msi.ctl >> 1) & 3), dev->irq.msi.vector_count);
-                        dev->irq.msi.vector_enable_mask  = dev->irq.msi.vector_enable_count - 1;
-                        goto end;
-
-                    case 0x04 ... 0x07: /* Message Address */
-                        offset    = (offset - 0x04) << 3;
-                        new_value = dev->irq.msi.address & ~(0x000000ff << offset);
-                        new_value |= val << offset;
-                        dev->irq.msi.address = new_value & 0xfffffffc;
-                        goto end;
-
-                    case 0x08 ... 0x0b: /* Message Upper Address */
-                        offset    = (offset - 0x08) << 3;
-                        new_value = dev->irq.msi.address_upper & ~(0x000000ff << offset);
-                        new_value |= val << offset;
-                        dev->irq.msi.address_upper = new_value;
-                        goto end;
-
-                    case 0x0c ... 0x0d: /* Message Data */
-                        offset    = (offset - 0x0c) << 3;
-                        new_value = dev->irq.msi.data & ~(0x00ff << offset);
-                        new_value |= val << offset;
-                        dev->irq.msi.data = new_value;
-                        goto end;
-
-                    case 0x0e ... 0x0f: /* Reserved */
-                    case 0x14 ... 0x17: /* Pending Bits */
-                        if (dev->irq.msi.ctl & 0x0100)
-                            goto end;
-                        break;
-
-                    case 0x10 ... 0x13: /* Mask Bits */
-                        if (dev->irq.msi.ctl & 0x0100) {
-                            offset    = (offset - 0x10) << 3;
-                            new_value = dev->irq.msi.mask & ~(0x000000ff << offset);
-                            new_value |= val << offset;
-                            dev->irq.msi.mask = new_value;
-
-                            /* Service any unmasked pending interrupts if MSI is enabled. */
-                            if (dev->irq.msi.ctl & 0x0001) {
-                                new_value = ~new_value;
-                                val64     = 1;
-                                for (uint8_t i = 0; i < dev->irq.msi.vector_enable_count; i++) {
-                                    if (dev->irq.msi.pending & ((1 << i) & new_value))
-                                        (void) !write(dev->irq.vectors[i].fd, &val64, sizeof(val64));
-                                }
-                                dev->irq.msi.pending &= new_value;
-                            }
-
-                            goto end;
-                        }
-                        break;
-                }
-            }
-            if (dev->msix_cap && (addr >= dev->msix_cap)) { /* MSI-X */
-                offset = addr - dev->msix_cap;
-                switch (offset) {
-                    case 0x00 ... 0x01: /* Capability */
-                    case 0x04 ... 0x0b: /* Table/PBA Offset */
-                        goto end;
-
-                    case 0x02 ... 0x03: /* Message Control */
-                        offset    = (offset - 0x02) << 3;
-                        new_value = dev->irq.msix.ctl & ~(0x00ff << offset);
-                        new_value |= val << offset;
-
-                        /* Enable or disable MSI-X if requested. */
-                        if (!(dev->irq.msix.ctl & 0x8000) && (new_value & 0x8000))
-                            vfio_irq_enable(dev, VFIO_PCI_MSIX_IRQ_INDEX);
-                        else if ((dev->irq.msix.ctl & 0x8000) && !(new_value & 0x8000))
-                            vfio_irq_msix_disable(dev);
-
-                        /* Update control register. */
-                        dev->irq.msix.ctl = (new_value & 0xc000) | (dev->irq.msix.ctl & 0x3fff);
-
-                        /* Service any unmasked pending interrupts if MSI-X
-                           is enabled and the global mask bit was cleared. */
-                        if ((dev->irq.msix.ctl & 0xc000) == 0x8000) {
-                            for (uint16_t i = 0x000c; i < dev->irq.msix.table_size; i += 0x0010)
-                                vfio_irq_msix_updatemask(dev, i);
-                        }
-                        goto end;
-                }
-            }
-end:
-            break;
     }
 }
 
 static void
-vfio_config_writew(int func, int addr, UNUSED(int len), uint16_t val, void *priv)
+vfio_dev_config_writew(vfio_device_t *dev, int addr, uint16_t val)
 {
-    vfio_config_writeb(func, addr, 2, val, priv);
-    vfio_config_writeb(func, addr | 1, 2, val >> 8, priv);
+    vfio_dev_config_writeb(dev, addr, val);
+    vfio_dev_config_writeb(dev, addr | 1, val >> 8);
 }
 
 static void
-vfio_config_writel(int func, int addr, UNUSED(int len), uint32_t val, void *priv)
+vfio_dev_config_writel(vfio_device_t *dev, int addr, uint32_t val)
 {
-    vfio_config_writeb(func, addr, 4, val, priv);
-    vfio_config_writeb(func, addr | 1, 4, val >> 8, priv);
-    vfio_config_writeb(func, addr | 2, 4, val >> 16, priv);
-    vfio_config_writeb(func, addr | 3, 4, val >> 24, priv);
+    vfio_dev_config_writeb(dev, addr, val);
+    vfio_dev_config_writeb(dev, addr | 1, val >> 8);
+    vfio_dev_config_writeb(dev, addr | 2, val >> 16);
+    vfio_dev_config_writeb(dev, addr | 3, val >> 24);
+}
+
+static uint8_t
+vfio_slot_config_readb(int func, int addr, UNUSED(int len), void *priv)
+{
+    const vfio_slot_t *slot = (vfio_slot_t *) priv;
+
+    /* Absent functions read as all ones. */
+    if (!slot->funcs[func & 7])
+        return 0xff;
+
+    return vfio_dev_config_readb(slot->funcs[func & 7], addr);
+}
+
+static void
+vfio_slot_config_writeb(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
+{
+    const vfio_slot_t *slot = (vfio_slot_t *) priv;
+
+    if (slot->funcs[func & 7])
+        vfio_dev_config_writeb(slot->funcs[func & 7], addr, val);
+}
+
+/* Unmask INTx through VFIO, and return whether the device is still asserting. The
+   unmask is synchronous: if the device is still asserting, VFIO masks it again and
+   signals the eventfd before returning. */
+static int
+vfio_irq_intx_unmask(vfio_device_t *dev)
+{
+    struct vfio_irq_set irq_set = {
+        .argsz = sizeof(irq_set),
+        .flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_UNMASK,
+        .index = VFIO_PCI_INTX_IRQ_INDEX,
+        .start = 0,
+        .count = 1
+    };
+    uint64_t buf;
+
+    ioctl(dev->fd, VFIO_DEVICE_SET_IRQS, &irq_set);
+    return read(dev->irq.vectors[0].fd, &buf, sizeof(buf)) == sizeof(buf);
+}
+
+/* Let the IRQ thread see the next trigger of a deasserted source. */
+static void
+vfio_irq_intx_rearm(vfio_device_t *dev)
+{
+    struct epoll_event event = { .events = EPOLLIN | EPOLLONESHOT };
+
+    event.data.ptr = &dev->irq.vectors[0];
+    epoll_ctl(epoll_fd, EPOLL_CTL_MOD, dev->irq.vectors[0].fd, &event);
+}
+
+/* Raise the lines of INTx sources which triggered. VFIO masks INTx as it triggers,
+   so a source stays asserted until vfio_irq_intx_sample finds it deasserted. */
+static void
+vfio_irq_intx_service(void)
+{
+    uint64_t buf;
+    uint8_t  line;
+
+    for (vfio_group_t *group = first_group; group; group = group->next) {
+        for (vfio_device_t *dev = group->first_device; dev; dev = dev->next) {
+            if (!atomic_exchange(&dev->irq.intx.triggered, 0) ||
+                (dev->irq.type != VFIO_PCI_INTX_IRQ_INDEX) || !dev->irq.vectors)
+                continue;
+
+            /* Reset eventfd counter. */
+            (void) !read(dev->irq.vectors[0].fd, &buf, sizeof(buf));
+
+            if (!dev->irq.intx.raised) {
+                vfio_log_op("VFIO %s: Raising IRQ on pin INT%c\n", dev->name,
+                            '@' + dev->irq.intx.pin);
+
+                /* The trigger is up to a timer period old, and a shared handler may have
+                   serviced the device since, so have the level resampled before delivery.
+                   A device which hides its Interrupt Status while masked would always be
+                   found deasserted, which would drop every one of its interrupts. */
+                if (!atomic_load(&dev->irq.intx.status_hidden)) {
+                    /* The I/O APIC delivers as soon as the line goes up. */
+                    if (ioapic_intins_unmasked(pci_get_irq_intins(dev->vslot->pci_slot, dev->irq.intx.pin)) &&
+                        !vfio_irq_intx_unmask(dev)) {
+                        vfio_log_op("VFIO %s: IRQ deasserted before delivery\n", dev->name);
+                        vfio_irq_intx_rearm(dev);
+                        continue;
+                    }
+
+                    line = pci_get_irq_line(dev->vslot->pci_slot, dev->irq.intx.pin);
+                    if (line != 0xff)
+                        pic_resample_mark((line == 2) ? 9 : line);
+                }
+
+                /* Mark it asserted first, as raising the line may resample it right away. */
+                dev->irq.intx.raised = 1;
+                intx_asserted++;
+                pci_set_irq(dev->vslot->pci_slot, dev->irq.intx.pin, &dev->irq.intx.state);
+            }
+        }
+    }
+}
+
+/* Check whether an asserted INTx source is still asserted, lowering its line if not.
+   Some devices, such as the GeForce 6200 TurboCache, clear the Interrupt Status bit
+   while INTx is masked, so they look deasserted here; their interrupt then fires again
+   as soon as it is unmasked, and the IRQ thread has the line raised once more (see
+   vfio_irq_intx_check_status). */
+static int
+vfio_irq_intx_sample(vfio_device_t *dev)
+{
+    if (vfio_irq_intx_unmask(dev)) {
+        vfio_log_op("VFIO %s: IRQ still asserted\n", dev->name);
+        return 1;
+    }
+
+    vfio_log_op("VFIO %s: Lowering IRQ on pin INT%c\n", dev->name,
+                '@' + dev->irq.intx.pin);
+    pci_clear_irq(dev->vslot->pci_slot, dev->irq.intx.pin, &dev->irq.intx.state);
+    dev->irq.intx.raised = 0;
+    intx_asserted--;
+    timer_stop(&dev->irq.intx.retry_timer);
+    vfio_irq_intx_rearm(dev);
+    return 0;
+}
+
+/* Poll a source on an edge-triggered input until it deasserts, as only
+   then can VFIO catch the device's next interrupt. */
+static void
+vfio_irq_intx_retry(void *priv)
+{
+    vfio_device_t *dev = (vfio_device_t *) priv;
+
+    if (!dev->irq.intx.raised || (dev->irq.type != VFIO_PCI_INTX_IRQ_INDEX) || !dev->irq.vectors)
+        return;
+
+    if (vfio_irq_intx_sample(dev)) {
+        dev->irq.intx.retry_delay = MIN(dev->irq.intx.retry_delay * 2.0, 16000.0);
+        timer_on_auto(&dev->irq.intx.retry_timer, dev->irq.intx.retry_delay);
+    }
+}
+
+/* Called by the PIC before it relies on the level of an IRQ which was already
+   delivered, and when an edge-triggered IRQ is serviced. */
+void
+vfio_irq_intx_resample(int irq)
+{
+    uint8_t line;
+
+    if (!intx_asserted)
+        return;
+
+    for (vfio_group_t *group = first_group; group; group = group->next) {
+        for (vfio_device_t *dev = group->first_device; dev; dev = dev->next) {
+            if (!dev->irq.intx.raised || (dev->irq.type != VFIO_PCI_INTX_IRQ_INDEX) || !dev->irq.vectors)
+                continue;
+
+            /* Match the IRQ this device's pin currently reaches. IRQ 2 is cascaded to 9. */
+            line = pci_get_irq_line(dev->vslot->pci_slot, dev->irq.intx.pin);
+            if (line == 2)
+                line = 9;
+            if (line != irq)
+                continue;
+
+            if (vfio_irq_intx_sample(dev) && !picint_is_level(irq) &&
+                !timer_is_on(&dev->irq.intx.retry_timer)) {
+                dev->irq.intx.retry_delay = 1000.0;
+                timer_on_auto(&dev->irq.intx.retry_timer, dev->irq.intx.retry_delay);
+            }
+        }
+    }
+}
+
+/* Check whether a device which just triggered shows its Interrupt Status bit, which
+   VFIO relies on to find it still asserting while INTx is masked. A device can only be
+   serviced in between by chance, so several triggers in a row without the bit set
+   mean that the device hides it while masked. */
+static void
+vfio_irq_intx_check_status(vfio_device_t *dev)
+{
+    uint8_t status;
+
+    if (atomic_load(&dev->irq.intx.status_hidden) ||
+        (pread(dev->config.fd, &status, sizeof(status), dev->config.offset + 0x06) != sizeof(status)))
+        return;
+
+    if (status & 0x08)
+        dev->irq.intx.status_misses = 0;
+    else if (++dev->irq.intx.status_misses >= 4) {
+        vfio_log("VFIO %s: Interrupt Status is hidden while INTx is masked\n", dev->name);
+        atomic_store(&dev->irq.intx.status_hidden, 1);
+    }
+}
+
+/* Called by the I/O APIC before it relies on the level of an input which was
+   already delivered. */
+void
+vfio_irq_intx_resample_intin(uint8_t intin)
+{
+    if (!intx_asserted || (intin >= 32))
+        return;
+
+    for (vfio_group_t *group = first_group; group; group = group->next) {
+        for (vfio_device_t *dev = group->first_device; dev; dev = dev->next) {
+            if (dev->irq.intx.raised && (dev->irq.type == VFIO_PCI_INTX_IRQ_INDEX) && dev->irq.vectors &&
+                (pci_get_irq_intins(dev->vslot->pci_slot, dev->irq.intx.pin) & (1u << intin)))
+                (void) vfio_irq_intx_sample(dev);
+        }
+    }
 }
 
 static void
@@ -1871,12 +1926,6 @@ vfio_irq_thread(void *priv)
     int                 nfds, i;
     uint64_t            buf;
     struct epoll_event  events[16];
-    struct vfio_irq_set irq_set = {
-        .argsz = sizeof(irq_set),
-        .index = VFIO_PCI_INTX_IRQ_INDEX,
-        .start = 0,
-        .count = 1
-    };
     vfio_device_t *dev;
     vfio_irq_t    *irq;
 
@@ -1905,78 +1954,12 @@ vfio_irq_thread(void *priv)
             }
             dev = irq->dev;
 
-            /* Reset eventfd counter. */
-            (void) !read(irq->fd, &buf, sizeof(buf));
-
-            /* Don't hang waiting for the timer if we're closing. */
-            if (closing)
-                continue;
-
-            /* Log VFIO IRQ type and vector. */
-            vfio_log_op("VFIO %s: %s IRQ on vector %d\n", dev->name,
-                        ((irq->type == VFIO_PCI_INTX_IRQ_INDEX) ? "INTx" : (((irq->type == VFIO_PCI_MSI_IRQ_INDEX) ? "MSI" : ((irq->type == VFIO_PCI_MSIX_IRQ_INDEX) ? "MSI-X" : NULL)))),
-                        irq->vector);
-
-            /* Perform pre-checks for specific IRQ types. */
-            switch (irq->type) {
-                case VFIO_PCI_INTX_IRQ_INDEX:
-                    /* Mask host IRQ. */
-                    irq_set.flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_MASK;
-                    ioctl(dev->fd, VFIO_DEVICE_SET_IRQS, &irq_set);
-                    break;
-
-                case VFIO_PCI_MSI_IRQ_INDEX:
-                    /* Ignore MSI if this vector is not enabled. */
-                    if (irq->vector >= dev->irq.msi.vector_enable_count) {
-                        vfio_log_op("VFIO %s: MSI vector not enabled (%d >= %d)\n", dev->name,
-                                    irq->vector, dev->irq.msi.vector_enable_count);
-                        continue;
-                    }
-
-                    /* Ignore MSI if the upper 32 bits of a 64-bit address are non-zero. */
-                    if (dev->irq.msi.address_upper) {
-                        vfio_log_op("VFIO %s: MSI 64-bit address %08X%08X\n", dev->name,
-                                    dev->irq.msi.address_upper, dev->irq.msi.address);
-                        continue;
-                    }
-
-                    /* Mark MSI as pending if this vector is masked through per-vector masking. */
-                    if (dev->irq.msi.mask & (1 << irq->vector)) {
-                        vfio_log_op("VFIO %s: MSI masked\n", dev->name);
-                        dev->irq.msi.pending |= 1 << irq->vector;
-                        continue;
-                    }
-                    break;
-
-                case VFIO_PCI_MSIX_IRQ_INDEX:
-                    /* Ignore MSI-X if the upper 32 bits of a 64-bit address are non-zero. */
-                    if (*((uint32_t *) &dev->irq.msix.table[irq->msix_offset | 0x4])) {
-                        vfio_log_op("VFIO %s: MSI-X 64-bit address %016X\n", dev->name,
-                                    *((uint64_t *) &dev->irq.msix.table[irq->msix_offset]));
-                        continue;
-                    }
-
-                    /* Mark MSI-X as pending if this vector or all vectors are masked. */
-                    if ((dev->irq.msix.ctl & 0x4000) || (dev->irq.msix.table[irq->msix_offset | 0xc] & 0x01)) {
-                        vfio_log_op("VFIO %s: MSI-X masked\n", dev->name);
-                        dev->irq.msix.pba[irq->vector >> 3] |= 1 << (irq->vector & 0x07);
-                        continue;
-                    }
-                    break;
-            }
-
-            /* Tell the timer to service this interrupt. */
-            current_irq = irq;
-
-            /* Wait for the timer to do its job. */
-            thread_wait_event(irq_event, -1);
-            thread_reset_event(irq_event);
-            vfio_log_op("VFIO %s: IRQ serviced\n", dev->name);
-
-            /* Unmask host IRQ if this is INTx. */
-            if (irq->type == VFIO_PCI_INTX_IRQ_INDEX) {
-                irq_set.flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_UNMASK;
-                ioctl(dev->fd, VFIO_DEVICE_SET_IRQS, &irq_set);
+            /* Leave INTx to the CPU thread, which raises the line and later resamples it.
+               The eventfd is one-shot, so it stays quiet until the source is rearmed. */
+            if (!closing) {
+                vfio_irq_intx_check_status(dev);
+                atomic_store(&dev->irq.intx.triggered, 1);
+                atomic_store(&intx_triggered, 1);
             }
         }
 
@@ -1994,63 +1977,9 @@ vfio_irq_timer(void *priv)
     /* Schedule next run. */
     timer_on_auto(&irq_timer, 100.0);
 
-    /* Stop if we're not servicing an IRQ at the moment. */
-    if (!current_irq)
-        return;
-    vfio_device_t *dev = current_irq->dev;
-
-    /* Act according to the IRQ type. */
-    uint16_t val;
-    switch (current_irq->type) {
-        case VFIO_PCI_INTX_IRQ_INDEX:
-            if (!dev->irq.intx.raised) { /* rising edge */
-                vfio_log_op("VFIO %s: Raising IRQ on pin INT%c\n", dev->name,
-                            '@' + dev->irq.intx.pin);
-
-                /* Raise IRQ. */
-                pci_set_irq(dev->slot, dev->irq.intx.pin, &dev->irq.intx.state);
-
-                /* Mark the IRQ as active, so that a BAR read/write can lower it. */
-                dev->irq.intx.raised = intx_high = 1;
-            } else if (!intx_high) { /* falling edge */
-                vfio_log_op("VFIO %s: Lowering IRQ on pin INT%c\n", dev->name,
-                            '@' + dev->irq.intx.pin);
-
-                /* Lower IRQ. */
-                pci_clear_irq(dev->slot, dev->irq.intx.pin, &dev->irq.intx.state);
-
-                /* Mark the IRQ as no longer high. */
-                dev->irq.intx.raised = intx_high = 0;
-
-                /* Allow the IRQ thread to be unblocked. */
-                break;
-            }
-
-            /* Don't unblock the IRQ thread unless otherwise stated. */
-            return;
-
-        case VFIO_PCI_MSI_IRQ_INDEX:
-            /* Insert the vector number into the value's lower bits. */
-            val = (dev->irq.msi.data & ~dev->irq.msi.vector_enable_mask) | (current_irq->vector & dev->irq.msi.vector_enable_mask);
-
-            /* Write value. */
-            vfio_log_op("VFIO %s: Writing MSI value %04X to %04X\n", dev->name, val, dev->irq.msi.address);
-            mem_writew_phys(dev->irq.msi.address, val);
-            break;
-
-        case VFIO_PCI_MSIX_IRQ_INDEX:
-            /* Write value. */
-            vfio_log_op("VFIO %s: Writing MSI-X value %08X to %08X\n", dev->name,
-                        *((uint32_t *) &dev->irq.msix.table[current_irq->msix_offset | 0x8]),
-                        *((uint32_t *) &dev->irq.msix.table[current_irq->msix_offset]));
-            mem_writel_phys(*((uint32_t *) &dev->irq.msix.table[current_irq->msix_offset]),
-                            *((uint32_t *) &dev->irq.msix.table[current_irq->msix_offset | 0x8]));
-            break;
-    }
-
-    /* Unblock the IRQ thread. */
-    current_irq = NULL;
-    thread_set_event(irq_event);
+    /* Raise the lines of INTx sources which triggered. */
+    if (atomic_exchange(&intx_triggered, 0))
+        vfio_irq_intx_service();
 }
 
 static void
@@ -2073,9 +2002,13 @@ vfio_irq_intx_disable(vfio_device_t *dev)
     vfio_irq_disabletype(dev, VFIO_PCI_INTX_IRQ_INDEX);
 
     /* Clear pending interrupts. */
-    dev->irq.intx.raised = intx_high = 0;
+    if (dev->irq.intx.raised)
+        intx_asserted--;
+    dev->irq.intx.raised = 0;
+    atomic_store(&dev->irq.intx.triggered, 0);
+    timer_stop(&dev->irq.intx.retry_timer);
     if (dev->irq.intx.pin)
-        pci_clear_irq(dev->slot, dev->irq.intx.pin, &dev->irq.intx.state);
+        pci_clear_irq(dev->vslot->pci_slot, dev->irq.intx.pin, &dev->irq.intx.state);
 
     /* Disable interrupts altogether. */
     dev->irq.type = VFIO_PCI_NUM_IRQS;
@@ -2091,84 +2024,6 @@ vfio_irq_intx_setpin(vfio_device_t *dev)
 }
 
 static void
-vfio_irq_msi_disable(vfio_device_t *dev)
-{
-    /* Clear pending interrupts. */
-    dev->irq.msi.pending = 0;
-
-    /* Disable MSI on VFIO. */
-    vfio_irq_disabletype(dev, VFIO_PCI_MSI_IRQ_INDEX);
-
-    /* Re-enable INTx interrupts. */
-    vfio_irq_enable(dev, VFIO_PCI_INTX_IRQ_INDEX);
-}
-
-static void
-vfio_irq_msix_disable(vfio_device_t *dev)
-{
-    /* Clear pending interrupts. */
-    memset(dev->irq.msix.pba, 0, dev->irq.vector_count);
-
-    /* Disable MSI-X on VFIO. */
-    vfio_irq_disabletype(dev, VFIO_PCI_MSIX_IRQ_INDEX);
-
-    /* Re-enable INTx interrupts. */
-    vfio_irq_enable(dev, VFIO_PCI_INTX_IRQ_INDEX);
-}
-
-static void
-vfio_irq_msix_updatemask(vfio_device_t *dev, uint16_t offset)
-{
-    /* Service any unmasked pending interrupts. */
-    if (((dev->irq.msix.ctl & 0xc000) == 0x8000) && !(dev->irq.msix.table[offset] & 0x01) && (dev->irq.msix.pba[offset >> 7] & (1 << (offset & 0x07)))) {
-        uint64_t val = 1;
-        (void) !write(dev->irq.vectors[offset >> 4].fd, &val, sizeof(val));
-        dev->irq.msix.pba[offset >> 7] &= ~(1 << (offset & 0x07));
-    }
-}
-
-#define VFIO_RW_MSIX(length_char, val_type, val_slength)                                                                                           \
-    static val_type                                                                                                                                \
-        vfio_irq_msix_table_read##length_char(uint32_t addr, void *priv)                                                                           \
-    {                                                                                                                                              \
-        vfio_device_t *dev = (vfio_device_t *) priv;                                                                                               \
-        val_type       ret = dev->irq.msix.table[addr - dev->irq.msix.table_offset_precalc];                                                       \
-        vfio_log_op("[%08X:%04X] VFIO %s: msix_table_read" #length_char "(%08X) = %0" #val_slength "X\n", CS, cpu_state.pc, dev->name, addr, ret); \
-        return ret;                                                                                                                                \
-    }                                                                                                                                              \
-                                                                                                                                                   \
-    static void                                                                                                                                    \
-        vfio_irq_msix_table_write##length_char(uint32_t addr, val_type val, void *priv)                                                            \
-    {                                                                                                                                              \
-        vfio_device_t *dev = (vfio_device_t *) priv;                                                                                               \
-        vfio_log_op("[%08X:%04X] VFIO %s: msix_table_write" #length_char "(%08X, %0" #val_slength "X)\n", CS, cpu_state.pc, dev->name, addr, val); \
-        uint16_t offset             = addr - dev->irq.msix.table_offset_precalc;                                                                   \
-        dev->irq.msix.table[offset] = val;                                                                                                         \
-        if ((offset & 0x000f) == 0x000c)                                                                                                           \
-            vfio_irq_msix_updatemask(dev, offset);                                                                                                 \
-    }                                                                                                                                              \
-                                                                                                                                                   \
-    static val_type                                                                                                                                \
-        vfio_irq_msix_pba_read##length_char(uint32_t addr, void *priv)                                                                             \
-    {                                                                                                                                              \
-        vfio_device_t *dev = (vfio_device_t *) priv;                                                                                               \
-        val_type       ret = dev->irq.msix.table[addr - dev->irq.msix.pba_offset_precalc];                                                         \
-        vfio_log_op("[%08X:%04X] VFIO %s: msix_pba_read" #length_char "(%08X) = %0" #val_slength "X\n", CS, cpu_state.pc, dev->name, addr, ret);   \
-        return ret;                                                                                                                                \
-    }                                                                                                                                              \
-                                                                                                                                                   \
-    static void                                                                                                                                    \
-        vfio_irq_msix_pba_write##length_char(uint32_t addr, val_type val, void *priv)                                                              \
-    {                                                                                                                                              \
-        vfio_device_t *dev = (vfio_device_t *) priv;                                                                                               \
-        vfio_log_op("[%08X:%04X] VFIO %s: msix_pba_write" #length_char "(%08X, %0" #val_slength "X)\n", CS, cpu_state.pc, dev->name, addr, val);   \
-    }
-
-VFIO_RW_MSIX(b, uint8_t, 2)
-VFIO_RW_MSIX(w, uint16_t, 4)
-VFIO_RW_MSIX(l, uint32_t, 8)
-
-static void
 vfio_irq_disable(vfio_device_t *dev)
 {
     /* Do nothing if IRQs are already disabled. */
@@ -2181,13 +2036,7 @@ vfio_irq_disable(vfio_device_t *dev)
     uint64_t val = 1;
     (void) !write(irq_thread_wake_fd, &val, sizeof(val));
 
-    /* Always disable INTx after disabling MSI/MSI-X. */
-    if (dev->irq.type == VFIO_PCI_MSIX_IRQ_INDEX)
-        vfio_irq_msix_disable(dev);
-    else if (dev->irq.type == VFIO_PCI_MSI_IRQ_INDEX)
-        vfio_irq_msi_disable(dev);
-    if (dev->irq.type == VFIO_PCI_INTX_IRQ_INDEX)
-        vfio_irq_intx_disable(dev);
+    vfio_irq_intx_disable(dev);
 
     /* Invalidate all IRQ vectors. */
     if (dev->irq.vectors) {
@@ -2207,50 +2056,34 @@ vfio_irq_disable(vfio_device_t *dev)
     thread_set_event(irq_thread_resume);
 }
 
+/* Enable INTx, the only interrupt type passed through, as MSI and MSI-X are hidden. */
 static void
-vfio_irq_enable(vfio_device_t *dev, int type)
+vfio_irq_enable(vfio_device_t *dev)
 {
     /* Disable any existing IRQs. */
     vfio_irq_disable(dev);
 
-    vfio_log("VFIO %s: irq_enable(%d)\n", dev->name, type);
-
-    /* Determine the number of vectors needed. */
-    switch (type) {
-        case VFIO_PCI_INTX_IRQ_INDEX:
-            /* Only one vector needed. */
-            dev->irq.vector_count = 1;
-            break;
-
-        case VFIO_PCI_MSI_IRQ_INDEX:
-            /* Up to the number of vectors read during init is needed. */
-            dev->irq.vector_count = dev->irq.msi.vector_count;
-            break;
-
-        case VFIO_PCI_MSIX_IRQ_INDEX:
-            /* The number of vectors read during init is needed. */
-            dev->irq.vector_count = dev->irq.msix.vector_count;
-            break;
-    }
+    vfio_log("VFIO %s: irq_enable(%d)\n", dev->name, VFIO_PCI_INTX_IRQ_INDEX);
 
     /* Prepare structure for enabling the interrupt type. */
+    dev->irq.vector_count = 1;
     size_t irq_set_size = sizeof(struct vfio_irq_set) + (dev->irq.vector_count * sizeof(int32_t));
     struct vfio_irq_set *irq_set = (struct vfio_irq_set *) calloc(1, irq_set_size);
     irq_set->argsz = irq_set_size;
     irq_set->flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER;
-    irq_set->index = type;
+    irq_set->index = VFIO_PCI_INTX_IRQ_INDEX;
     irq_set->start = 0;
     irq_set->count = dev->irq.vector_count;
     int32_t           *fd_list = (int32_t *) &irq_set->data;
-    struct epoll_event event   = { .events = EPOLLIN };
+    struct epoll_event event   = { .events = EPOLLIN | EPOLLONESHOT };
 
     /* Create interrupt vectors with their respective eventfds. */
     dev->irq.vectors = (vfio_irq_t *) calloc(dev->irq.vector_count, sizeof(vfio_irq_t));
     for (int i = 0; i < dev->irq.vector_count; i++) {
-        dev->irq.vectors[i].dev    = dev;
-        dev->irq.vectors[i].type   = type;
-        dev->irq.vectors[i].vector = i;
-        fd_list[i] = dev->irq.vectors[i].fd = eventfd(0, 0);
+        dev->irq.vectors[i].dev = dev;
+        /* INTx eventfds are read by the CPU thread without blocking, and woken up on only once
+           per trigger, as VFIO keeps INTx masked until vfio_irq_intx_sample unmasks it. */
+        fd_list[i] = dev->irq.vectors[i].fd = eventfd(0, EFD_NONBLOCK);
         if (fd_list[i] < 0)
             pclog("VFIO %s: IRQ eventfd %d failed (%d)\n", dev->name, i, errno);
         else {
@@ -2258,15 +2091,101 @@ vfio_irq_enable(vfio_device_t *dev, int type)
             event.data.ptr = &dev->irq.vectors[i];
             epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd_list[i], &event);
         }
-        dev->irq.vectors[i].msix_offset = i << 4; /* pre-calculated value to save operations on MSI-X processing */
     }
 
     /* Enable interrupt type on VFIO. */
     if (ioctl(dev->fd, VFIO_DEVICE_SET_IRQS, irq_set))
         pclog("VFIO %s: SET_IRQS(%d, %d) failed (%d)\n", dev->name,
-              type, dev->irq.vector_count, errno);
+              VFIO_PCI_INTX_IRQ_INDEX, dev->irq.vector_count, errno);
     free(irq_set);
-    dev->irq.type = type;
+    dev->irq.type = VFIO_PCI_INTX_IRQ_INDEX;
+}
+
+/* Copy the device's expansion ROM into the ROM shadow area. */
+static void
+vfio_rom_read(vfio_device_t *dev)
+{
+    ssize_t  i;
+    uint64_t j = 0;
+
+    memset(dev->rom.mmap_base, 0xff, dev->rom.size);
+    while ((j < dev->rom.size) &&
+           ((i = pread(dev->fd, dev->rom.mmap_base + j, dev->rom.size - j, dev->rom.offset + j)) > 0))
+        j += i;
+}
+
+/* Read a device's own expansion ROM again, as it may have been reflashed or been
+   unreadable when first read. A ROM loaded from file is left as it is. */
+static void
+vfio_rom_sync(vfio_device_t *dev)
+{
+    if (!dev->rom_from_dev || !dev->rom.mmap_base)
+        return;
+
+    vfio_log("VFIO %s: Reading expansion ROM again\n", dev->name);
+    vfio_rom_read(dev);
+
+    /* Code recompiled from the previous contents is not invalidated by itself. */
+    if (dev->rom.emulated_offset)
+        mem_invalidate_range(dev->rom.emulated_offset, dev->rom.emulated_offset + dev->rom.size - 1);
+}
+
+/* Perform a few sanity checks on the ROM, starting with the signature.
+   Returns 1 if the ROM has no signature or a bad checksum. */
+static int
+vfio_rom_check(vfio_device_t *dev)
+{
+    const uint8_t *rom  = dev->rom.mmap_base;
+    uint64_t       size = dev->rom.size;
+
+    if ((size < 3) || (*((uint16_t *) &rom[0x00]) != 0xaa55)) {
+        pclog("VFIO %s: Warning: ROM has no 55 AA signature\n", dev->name);
+        return 1;
+    }
+
+    /* Check ROM length. */
+    uint32_t rom_len = rom[0x02] << 9; /* 512-byte blocks */
+    if (rom_len > size)
+        pclog("VFIO %s: Warning: ROM length (%d bytes) is larger than ROM region (%" PRIu64 " bytes)\n",
+              dev->name, rom_len, size);
+
+    /* Check PCI pointer. */
+    uint16_t pci_ptr = (size >= 0x1a) ? *((uint16_t *) &rom[0x18]) : 0;
+    if (pci_ptr && (pci_ptr != 0xffff)) {
+        /* Check PCI pointer bounds. */
+        if ((pci_ptr + 0x12) <= size) {
+            /* Check PCI header ROM length only if <= 130048 bytes, as the
+               ROM length is 8 bits in the main header and 16 bits in here. */
+            uint32_t pci_len = *((uint16_t *) &rom[pci_ptr + 0x10]) << 9; /* image length, 512-byte blocks */
+            if ((pci_len <= (254 << 9)) && (pci_len != rom_len))
+                pclog("VFIO %s: Warning: ROM length in main header (%d bytes) is "
+                      "different from length in PCI header (%d bytes)\n",
+                      dev->name, rom_len, pci_len);
+        } else {
+            pclog("VFIO %s: Warning: ROM has invalid PCI header pointer: %04X\n",
+                  dev->name, pci_ptr);
+        }
+    } else {
+        pclog("VFIO %s: Warning: ROM has no PCI header pointer\n", dev->name);
+    }
+
+    /* Compare checksum. */
+    if (rom_len > size) /* don't go out of bounds */
+        rom_len = size;
+    if (!rom_len) {
+        pclog("VFIO %s: Warning: ROM length is zero\n", dev->name);
+        return 1;
+    }
+    uint8_t checksum = 0;
+    for (uint32_t i = 0; i < rom_len; i++)
+        checksum += rom[i];
+    if (checksum) {
+        pclog("VFIO %s: Warning: ROM has bad checksum; expected %02X, got %02X\n",
+              dev->name, (uint8_t) (rom[rom_len - 1] - checksum), rom[rom_len - 1]);
+        return 1;
+    }
+
+    return 0;
 }
 
 static void
@@ -2319,12 +2238,11 @@ vfio_region_init(vfio_device_t *dev, struct vfio_region_info *reg, vfio_region_t
                 }
             } else {
                 /* Fall back to the device's ROM if it has one. */
-                pclog("VFIO %s: Could not read ROM file, ", dev->name);
                 if (region->size) {
-                    pclog("falling back to device ROM\n");
+                    vfio_msg(STRING_VFIO_ROM_FILE_FALLBACK, dev->name, dev->rom_fn);
                 } else {
                     /* Disable ROM. */
-                    pclog("not enabling ROM\n");
+                    vfio_msg(STRING_VFIO_ROM_FILE_DISABLED, dev->name, dev->rom_fn);
                     region->read = region->write = 0;
                     goto end;
                 }
@@ -2357,72 +2275,12 @@ vfio_region_init(vfio_device_t *dev, struct vfio_region_info *reg, vfio_region_t
             fclose(fp);
         } else {
             /* Read ROM from device. */
-            while ((i = pread(dev->fd, region->mmap_precalc,
-                              region->size - j,
-                              region->offset + j))
-                   != 0) {
-                region->mmap_precalc += i;
-                j += i;
-            }
+            dev->rom_from_dev = 1;
+            vfio_rom_read(dev);
         }
 
-        /* Perform a few sanity checks on the ROM, starting with the signature. */
-        j = 0;
-        if (*((uint16_t *) &region->mmap_base[0x00]) == 0xaa55) {
-            /* Check ROM length. */
-            uint32_t rom_len = region->mmap_base[0x02] << 9; /* 512-byte blocks */
-            if (rom_len > region->size) {
-                pclog("VFIO %s: Warning: ROM length (%d bytes) is larger than ROM region (%" PRIu64 " bytes)\n",
-                      dev->name, rom_len, region->size);
-                j = 1;
-            }
-
-            /* Check PCI pointer. */
-            uint16_t pci_ptr = *((uint16_t *) &region->mmap_base[0x18]);
-            if (pci_ptr && (pci_ptr != 0xffff)) {
-                /* Check PCI pointer bounds. */
-                if (pci_ptr <= (region->size - 0x12)) {
-                    /* Check PCI header ROM length only if <= 130048 bytes, as the
-                       ROM length is 8 bits in the main header and 16 bits in here. */
-                    uint32_t pci_len = *((uint16_t *) &region->mmap_base[pci_ptr + 0x18]) << 9; /* 512-byte blocks */
-                    if ((pci_len <= (254 << 9)) && (pci_len != rom_len)) {
-                        pclog("VFIO %s: Warning: ROM length in main header (%d bytes) is "
-                              "different from length in PCI header (%d bytes)\n",
-                              dev->name, rom_len, pci_len);
-                        j = 1;
-                    }
-                } else {
-                    pclog("VFIO %s: Warning: ROM has invalid PCI header pointer: %04X\n",
-                          dev->name, pci_ptr);
-                    j = 1;
-                }
-            } else {
-                pclog("VFIO %s: Warning: ROM has no PCI header pointer\n",
-                      dev->name);
-                j = 1;
-            }
-
-            /* Compare checksum. */
-            uint8_t checksum = 0;
-            if (rom_len > region->size) /* don't go out of bounds */
-                rom_len = region->size;
-            rom_len -= 1;
-            for (i = 0; i < rom_len; i++)
-                checksum -= region->mmap_base[i];
-            if (checksum != region->mmap_base[i]) {
-                pclog("VFIO %s: Warning: ROM has bad checksum; expected %02X, got %02X\n",
-                      dev->name, checksum, region->mmap_base[i]);
-                j = 1;
-            }
-        } else {
-            pclog("VFIO %s: Warning: ROM has no 55 AA signature\n", dev->name);
-            j = 1;
-        }
-
-        /* Add a helpful reminder if a sanity check warning was printed
-           and no ROM file was specified in this device's configuration. */
-        if (j && !dev->rom_fn)
-            pclog("VFIO %s: A custom ROM can be loaded with the _rom_fn directive.\n", dev->name);
+        /* Check the ROM after the device's first reset, as its own ROM may only be readable then. */
+        dev->rom_check = 1;
     } else {
         /* Attempt to mmap the region. */
         region->mmap_base = mmap(NULL, region->size,
@@ -2447,7 +2305,8 @@ end:
                         region->write ? vfio_mem_writeb_mm : NULL,
                         region->write ? vfio_mem_writew_mm : NULL,
                         region->write ? vfio_mem_writel_mm : NULL,
-                        NULL, MEM_MAPPING_EXTERNAL, region->mmap_precalc);
+                        (region == &dev->rom) ? region->mmap_base : NULL,
+                        MEM_MAPPING_EXTERNAL, region->mmap_precalc);
     } else if (region->fd >= 0) { /* mmap not available, but fd is */
         vfio_log("(FD)");
         mem_mapping_add(&region->mem_mapping, 0, 0,
@@ -2510,7 +2369,8 @@ vfio_group_get(int id, uint8_t add)
     snprintf(group_file, sizeof(group_file), "/dev/vfio/%d", group->id);
     group->fd = open(group_file, O_RDWR);
     if (group->fd < 0) {
-        pclog("VFIO: Group %d not found\n", group->id);
+        group->error = errno;
+        pclog("VFIO: Group %d could not be opened (%d)\n", group->id, group->error);
         goto end;
     }
 
@@ -2521,6 +2381,7 @@ vfio_group_get(int id, uint8_t add)
         goto close_fd;
     } else if (!(group_status.flags & VFIO_GROUP_FLAGS_VIABLE)) {
         pclog("VFIO: Group %d not viable\n", group->id);
+        group->error = -1;
         goto close_fd;
     }
 
@@ -2550,13 +2411,13 @@ vfio_dev_prereset(vfio_device_t *dev)
     /* Extra steps for devices with power management capability. */
     if (dev->pm_cap) {
         /* Make sure the device is in D0 state. */
-        uint8_t pm_ctrl = vfio_config_readb(0, dev->pm_cap + 4, 1, dev),
+        uint8_t pm_ctrl = vfio_dev_config_readb(dev, dev->pm_cap + 4),
                 state   = pm_ctrl & 0x03;
         if (state) {
             pm_ctrl &= ~0x03;
-            vfio_config_writeb(0, dev->pm_cap + 4, pm_ctrl, 1, dev);
+            vfio_dev_config_writeb(dev, dev->pm_cap + 4, pm_ctrl);
 
-            pm_ctrl = vfio_config_readb(0, dev->pm_cap + 4, 1, dev);
+            pm_ctrl = vfio_dev_config_readb(dev, dev->pm_cap + 4);
             state   = pm_ctrl & 0x03;
             if (state)
                 vfio_log("VFIO %s: Device stuck in D%d state\n", dev->name, state);
@@ -2567,10 +2428,10 @@ vfio_dev_prereset(vfio_device_t *dev)
     }
 
     /* Enable function-level reset if supported. */
-    dev->can_flr_reset = (dev->pcie_cap && (vfio_config_readb(0, dev->pcie_cap + 7, 1, dev) & 0x10)) || (dev->af_cap && (vfio_config_readb(0, dev->af_cap + 3, 1, dev) & 0x02));
+    dev->can_flr_reset = (dev->pcie_cap && (vfio_dev_config_readb(dev, dev->pcie_cap + 7) & 0x10)) || (dev->af_cap && (vfio_dev_config_readb(dev, dev->af_cap + 3) & 0x02));
 
     /* Disable bus master, BARs, expansion ROM and VGA regions; also enable INTx. */
-    vfio_config_writew(0, 0x04, 2, vfio_config_readw(0, 0x04, 2, dev) & ~0x0407, dev);
+    vfio_dev_config_writew(dev, 0x04, vfio_dev_config_readw(dev, 0x04) & ~0x0407);
 }
 
 static void
@@ -2578,14 +2439,18 @@ vfio_dev_postreset(vfio_device_t *dev)
 {
     vfio_log("VFIO %s: postreset()\n", dev->name);
 
-    /* Enable INTx interrupts. MSI(-X) can be enabled by the OS later. */
+    /* Enable INTx interrupts. */
     if (!closing)
-        vfio_irq_enable(dev, VFIO_PCI_INTX_IRQ_INDEX);
+        vfio_irq_enable(dev);
 
     /* Reset BARs, whatever this does. */
     uint32_t val = 0;
     for (uint8_t i = 0x10; i < 0x28; i++)
         (void) !pwrite(dev->config.fd, &val, sizeof(val), dev->config.offset + i);
+
+    /* Read the ROM again now that the device is reset and in D0. */
+    if (!closing)
+        vfio_rom_sync(dev);
 }
 
 static int
@@ -2660,13 +2525,19 @@ vfio_dev_init(vfio_device_t *dev)
                 if ((dev->config.fd > 0) && (pread(dev->config.fd, &cls, sizeof(cls), dev->config.offset + 0x0b) == sizeof(cls)) && (cls != 0x03))
                     break;
 
+                /* The legacy VGA ranges belong to the emulated video card if there is one, as
+                   a bridge's VGA Enable would route them; the passthrough card is secondary. */
+                if (gfxcard[0] != VID_NONE) {
+                    vfio_log("VFIO %s: Not mapping VGA regions, as a video card is emulated\n", dev->name);
+                    break;
+                }
+
                 vfio_region_init(dev, &reg, &dev->vga_io_lo); /* I/O [3B0:3BB] */
                 vfio_region_init(dev, &reg, &dev->vga_io_hi); /* I/O [3C0:3DF] */
                 vfio_region_init(dev, &reg, &dev->vga_mem);   /* memory [A0000:BFFFF] */
 
-                /* Inform that a PCI VGA video card is attached if no video card is emulated. */
-                if (gfxcard[0] == VID_NONE)
-                    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_default);
+                /* Inform that a PCI VGA video card is attached. */
+                video_inform_card(NULL, &timing_default, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
                 break;
 
             default:
@@ -2693,7 +2564,6 @@ vfio_dev_init(vfio_device_t *dev)
     }
 
     /* Go through PCI capability list if the device declares one. */
-    dev->irq.msix.table_bar = dev->irq.msix.pba_bar = 0x07;
     uint8_t cap_ptr;
     uint8_t cap_id;
     if ((pread(dev->config.fd, &cap_ptr, sizeof(cap_ptr), dev->config.offset + 0x06) == sizeof(cap_ptr)) && (cap_ptr & 0x10)) {
@@ -2702,10 +2572,13 @@ vfio_dev_init(vfio_device_t *dev)
         /* Read pointer to the first capability. */
         if (pread(dev->config.fd, &cap_ptr, sizeof(cap_ptr), dev->config.offset + 0x34) != sizeof(cap_ptr))
             cap_ptr = 0;
+        uint8_t cap_link   = 0x34; /* pointer to the current capability */
+        uint8_t cap_hidden = 0;    /* whether any capability since the last shown one is hidden */
         while (cap_ptr && (cap_ptr != 0xff)) { /* check 0xff just in case */
             /* Read capability ID, and store pointers to ones we care about. */
             if (pread(dev->config.fd, &cap_id, sizeof(cap_id), dev->config.offset + cap_ptr) != sizeof(cap_id))
                 cap_id = 0;
+            uint8_t hide = 0;
             switch (cap_id) {
                 case 0x01:
                     vfio_log(" PM");
@@ -2713,90 +2586,16 @@ vfio_dev_init(vfio_device_t *dev)
                     break;
 
                 case 0x05:
-                    vfio_log(" MSI");
-                    if (dev->msi_cap) /* multiple copies not permitted by spec */
-                        break;
-                    dev->msi_cap = cap_ptr;
-
-                    /* Read control register. */
-                    if (pread(dev->config.fd, &dev->irq.msi.ctl, sizeof(dev->irq.msi.ctl),
-                              dev->config.offset + dev->msi_cap + 2)
-                        != sizeof(dev->irq.msi.ctl))
-                        dev->irq.msi.ctl = 0;
-
-                    /* Set vector count. */
-                    dev->irq.msi.vector_count = (dev->irq.msi.ctl >> 1) & 0x07;
+                case 0x11:
+                    /* Hide MSI and MSI-X: no emulated chipset delivers a message to the processor,
+                       and a guest which enables them anyway would never see an interrupt. */
+                    vfio_log((cap_id == 0x05) ? " MSI(hidden)" : " MSI-X(hidden)");
+                    hide = 1;
                     break;
 
                 case 0x10:
                     vfio_log(" PCIe");
                     dev->pcie_cap = cap_ptr;
-                    break;
-
-                case 0x11:
-                    vfio_log(" MSI-X");
-                    if (dev->msix_cap) /* multiple copies not permitted by spec */
-                        break;
-                    dev->msix_cap = cap_ptr;
-
-                    /* Read control register. */
-                    if (pread(dev->config.fd, &dev->irq.msix.ctl, sizeof(dev->irq.msix.ctl),
-                              dev->config.offset + dev->msix_cap + 2)
-                        != sizeof(dev->irq.msix.ctl))
-                        dev->irq.msix.ctl = 0;
-
-                    /* Set vector count. */
-                    dev->irq.msix.vector_count = (dev->irq.msix.ctl & 0x07ff) + 1;
-
-                    /* Read table and PBA BARs and offsets. */
-                    if (pread(dev->config.fd, &dev->irq.msix.table_offset, sizeof(dev->irq.msix.table_offset),
-                              dev->config.offset + dev->msix_cap + 4)
-                        != sizeof(dev->irq.msix.table_offset))
-                        dev->irq.msix.table_offset = 0x00000007;
-                    dev->irq.msix.table_bar = dev->irq.msix.table_offset & 0x00000007;
-                    dev->irq.msix.table_offset &= 0xfffffff8;
-
-                    if (pread(dev->config.fd, &dev->irq.msix.pba_offset, sizeof(dev->irq.msix.pba_offset),
-                              dev->config.offset + dev->msix_cap + 8)
-                        != sizeof(dev->irq.msix.pba_offset))
-                        dev->irq.msix.pba_offset = 0x00000007;
-                    dev->irq.msix.pba_bar = dev->irq.msix.pba_offset & 0x00000007;
-                    dev->irq.msix.pba_offset &= 0xfffffff8;
-
-                    /* Allocate table and PBA structures. */
-                    dev->irq.msix.table_size = dev->irq.msix.vector_count << 4;
-                    dev->irq.msix.table      = calloc(1, dev->irq.msix.table_size);
-                    if (!dev->irq.msix.table) {
-                        pclog("VFIO %s: MSI-X table calloc(1, %d) failed\n", dev->name, dev->irq.msix.table_size);
-                        dev->irq.msix.table_size = dev->irq.msix.vector_count = 0;
-                    }
-
-                    dev->irq.msix.pba_size = ((dev->irq.msix.vector_count - 1) >> 3) + 1;
-                    dev->irq.msix.pba      = calloc(1, dev->irq.msix.pba_size);
-                    if (!dev->irq.msix.pba) {
-                        pclog("VFIO %s: MSI-X PBA calloc(1, %d) failed\n", dev->name, dev->irq.msix.pba_size);
-                        dev->irq.msix.pba_size = dev->irq.msix.vector_count = 0;
-                    }
-
-                    /* Add table and PBA mappings.
-                       Being added after region setup, they should override the main BAR mapping. */
-                    mem_mapping_add(&dev->irq.msix.table_mapping, 0, 0,
-                                    vfio_irq_msix_table_readb,
-                                    vfio_irq_msix_table_readw,
-                                    vfio_irq_msix_table_readl,
-                                    vfio_irq_msix_table_writeb,
-                                    vfio_irq_msix_table_writew,
-                                    vfio_irq_msix_table_writel,
-                                    NULL, MEM_MAPPING_EXTERNAL, dev);
-
-                    mem_mapping_add(&dev->irq.msix.pba_mapping, 0, 0,
-                                    vfio_irq_msix_pba_readb,
-                                    vfio_irq_msix_pba_readw,
-                                    vfio_irq_msix_pba_readl,
-                                    vfio_irq_msix_pba_writeb,
-                                    vfio_irq_msix_pba_writew,
-                                    vfio_irq_msix_pba_writel,
-                                    NULL, MEM_MAPPING_EXTERNAL, dev);
                     break;
 
                 case 0x13:
@@ -2809,9 +2608,27 @@ vfio_dev_init(vfio_device_t *dev)
                     break;
             }
 
+            /* Point the last shown capability past any hidden ones before this one. */
+            if (hide) {
+                cap_hidden = 1;
+            } else {
+                if (cap_hidden && (dev->hidden_cap_links < (sizeof(dev->hidden_cap_link) / sizeof(dev->hidden_cap_link[0])))) {
+                    dev->hidden_cap_link[dev->hidden_cap_links][0]   = cap_link;
+                    dev->hidden_cap_link[dev->hidden_cap_links++][1] = cap_ptr;
+                }
+                cap_hidden = 0;
+                cap_link   = cap_ptr + 1;
+            }
+
             /* Read pointer to the next capability. */
             if (pread(dev->config.fd, &cap_ptr, sizeof(cap_ptr), dev->config.offset + cap_ptr + 1) != sizeof(cap_ptr))
                 cap_ptr = 0;
+        }
+
+        /* End the list at the last shown capability if the hidden ones were last. */
+        if (cap_hidden && (dev->hidden_cap_links < (sizeof(dev->hidden_cap_link) / sizeof(dev->hidden_cap_link[0])))) {
+            dev->hidden_cap_link[dev->hidden_cap_links][0]   = cap_link;
+            dev->hidden_cap_link[dev->hidden_cap_links++][1] = 0x00;
         }
 
         vfio_log("\n");
@@ -2819,9 +2636,7 @@ vfio_dev_init(vfio_device_t *dev)
 
     /* Read INTx IRQ pin. */
     vfio_irq_intx_setpin(dev);
-
-    /* Add PCI card while mapping the configuration space. */
-    pci_add_card(PCI_ADD_NORMAL, vfio_config_readb, vfio_config_writeb, dev, &dev->slot);
+    timer_add(&dev->irq.intx.retry_timer, vfio_irq_intx_retry, dev, 0);
 
     return 0;
 
@@ -2835,6 +2650,8 @@ static void
 vfio_dev_close(vfio_device_t *dev)
 {
     vfio_log("VFIO %s: close()\n", dev->name);
+
+    timer_stop(&dev->irq.intx.retry_timer);
 
     /* Close all regions. */
     for (uint8_t i = 0; i < 6; i++)
@@ -2852,10 +2669,6 @@ vfio_dev_close(vfio_device_t *dev)
     }
 
     /* Clean up. */
-    if (dev->irq.msix.table)
-        free(dev->irq.msix.table);
-    if (dev->irq.msix.pba)
-        free(dev->irq.msix.pba);
     free(dev->name);
 }
 
@@ -2902,6 +2715,7 @@ vfio_map_dma(uint8_t *ptr, uint32_t offset, uint32_t size)
     }
 
     pclog("VFIO: map_dma(%08X, %d) failed (%d)\n", offset, size, errno);
+    vfio_msg(STRING_VFIO_DMA_ERROR, strerror(errno));
 }
 
 static void
@@ -3064,6 +2878,562 @@ next2:
         }
         group = group->next;
     }
+
+    /* Check ROMs after the first reset, which is when a device's own ROM was read again. */
+    if (!closing) {
+        for (group = first_group; group; group = group->next) {
+            for (dev = group->first_device; dev; dev = dev->next) {
+                if (dev->rom_check) {
+                    dev->rom_check = 0;
+                    if (vfio_rom_check(dev))
+                        vfio_msg(STRING_VFIO_ROM_INVALID, dev->name);
+                }
+            }
+        }
+        vfio_msg_show(MBX_WARNING);
+    }
+}
+
+static vfio_device_t *
+vfio_dev_find(uint16_t domain, uint8_t bus, uint8_t dev_id, uint8_t func)
+{
+    vfio_device_t *dev;
+
+    for (vfio_group_t *group = first_group; group; group = group->next) {
+        for (dev = group->first_device; dev; dev = dev->next) {
+            if ((dev->host_domain == domain) && (dev->host_bus == bus) &&
+                (dev->host_dev == dev_id) && (dev->host_func == func))
+                return dev;
+        }
+    }
+
+    return NULL;
+}
+
+static void
+vfio_slots_init(void)
+{
+    vfio_slot_t   *slot;
+    vfio_slot_t   *prev_slot = NULL;
+    vfio_device_t *dev;
+    int            first;
+    int            count;
+
+    /* Gather the functions of each host slot, mapping function numbers 1:1. */
+    for (vfio_group_t *group = first_group; group; group = group->next) {
+        for (dev = group->first_device; dev; dev = dev->next) {
+            for (slot = first_slot; slot; slot = slot->next) {
+                if ((slot->domain == dev->host_domain) && (slot->bus == dev->host_bus) &&
+                    (slot->dev == dev->host_dev))
+                    break;
+            }
+
+            if (!slot) {
+                slot         = (vfio_slot_t *) calloc(1, sizeof(vfio_slot_t));
+                slot->domain = dev->host_domain;
+                slot->bus    = dev->host_bus;
+                slot->dev    = dev->host_dev;
+                if (prev_slot)
+                    prev_slot->next = slot;
+                else
+                    first_slot = slot;
+                prev_slot = slot;
+            }
+
+            slot->funcs[dev->host_func] = dev;
+            dev->vslot                  = slot;
+        }
+    }
+
+    for (slot = first_slot; slot; slot = slot->next) {
+        first = -1;
+        count = 0;
+        for (int i = 0; i < 8; i++) {
+            if (slot->funcs[i]) {
+                if (first < 0)
+                    first = i;
+                count++;
+            }
+        }
+
+        /* The guest only looks for other functions if function 0 is present,
+           so move the first function to 0 if the host's own is not passed through. */
+        if (first > 0) {
+            slot->funcs[0]     = slot->funcs[first];
+            slot->funcs[first] = NULL;
+        }
+
+        for (int i = 0; i < 8; i++) {
+            if (slot->funcs[i]) {
+                slot->funcs[i]->multifunction = (count > 1);
+                pclog("VFIO %s: Emulated as function %d of a %s device\n", slot->funcs[i]->name,
+                      i, (count > 1) ? "multi-function" : "single-function");
+            }
+        }
+
+        /* Add PCI card while mapping the configuration space. */
+        pci_add_card(PCI_ADD_NORMAL, vfio_slot_config_readb, vfio_slot_config_writeb, slot, &slot->pci_slot);
+    }
+}
+
+int
+vfio_parse_location(const char *location, char *out, int out_size)
+{
+    int domain_id;
+    int bus_id;
+    int dev_id;
+    int func_id;
+
+    /* sysfs path: the basename is the location. */
+    if (location[0] == '/')
+        location = path_get_basename(location);
+
+    /* Don't take a name that starts with hex digits as a location. */
+    if (!location[0] || (location[strspn(location, "0123456789abcdefABCDEF:.")] != '\0'))
+        return 0;
+
+    /* Read domain/bus/device/function, with domain, bus and function optional. */
+    int i = sscanf(location, "%x:%x:%x.%x", &domain_id, &bus_id, &dev_id, &func_id);
+    if (i < 3) {
+        domain_id = 0;
+        i         = sscanf(location, "%x:%x.%x", &bus_id, &dev_id, &func_id);
+        if (i < 2) {
+            bus_id = 0;
+            i      = sscanf(location, "%x.%x", &dev_id, &func_id);
+            if (i < 1)
+                return 0;
+            else if (i == 1)
+                func_id = 0;
+        } else if (i == 2) {
+            func_id = 0;
+        }
+    } else if (i == 3) {
+        func_id = 0;
+    }
+
+    if ((domain_id < 0) || (domain_id > 0xffff) || (bus_id < 0) || (bus_id > 0xff) ||
+        (dev_id < 0) || (dev_id > 0x1f) || (func_id < 0) || (func_id > 7))
+        return 0;
+
+    /* Output as dddd:bb:dd.f */
+    snprintf(out, out_size, "%04x:%02x:%02x.%1x", domain_id, bus_id, dev_id, func_id);
+    return 1;
+}
+
+/* Device preparation: bind the configured devices' IOMMU groups to vfio-pci, give the
+   user access to them and raise the locked memory limit, through vfio-setup.sh as root. */
+#define VFIO_SETUP_TEXT_MAX  4096
+#define VFIO_SETUP_LSPCI_MAX 65536
+#define VFIO_SETUP_GROUP_MAX 64
+
+static int vfio_setup_declined = 0;
+
+static void
+vfio_setup_append(char *buf, const char *fmt, ...)
+{
+    size_t  len = strlen(buf);
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(&buf[len], VFIO_SETUP_TEXT_MAX - len, fmt, ap);
+    va_end(ap);
+}
+
+static void
+vfio_setup_driver(const char *location, char *buf, size_t size)
+{
+    char    path[PATH_MAX];
+    char    link[PATH_MAX];
+    ssize_t len;
+
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/driver", location);
+    len = readlink(path, link, sizeof(link) - 1);
+    if (len <= 0) {
+        snprintf(buf, size, "none");
+        return;
+    }
+    link[len] = '\0';
+    snprintf(buf, size, "%s", path_get_basename(link));
+}
+
+static unsigned int
+vfio_setup_read_hex(const char *location, const char *attr)
+{
+    char         path[PATH_MAX];
+    unsigned int val = 0;
+    FILE        *fp;
+
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/%s", location, attr);
+    if ((fp = fopen(path, "r"))) {
+        if (fscanf(fp, "%x", &val) != 1)
+            val = 0;
+        fclose(fp);
+    }
+    return val;
+}
+
+static int
+vfio_setup_compare(const void *a, const void *b)
+{
+    return strcmp((const char *) a, (const char *) b);
+}
+
+static int
+vfio_setup_configured(const char *location)
+{
+    char loc[13];
+
+    for (vfio_device_conf_t *conf = vfio_device_conf; (conf < &vfio_device_conf[VFIO_DEVICE_MAX]) && conf->location[0]; conf++) {
+        if (vfio_parse_location(conf->location, loc, sizeof(loc)) && !strcmp(loc, location))
+            return 1;
+    }
+    return 0;
+}
+
+/* Run a program with the given standard input, capturing its output, and return
+   its exit status or -1 if it could not be run. */
+static int
+vfio_setup_spawn(char **argv, const char *input, size_t input_len, char *out, size_t out_size)
+{
+    int   in[2]   = { -1, -1 };
+    int   outp[2] = { -1, -1 };
+    int   status  = -1;
+    pid_t child;
+
+    out[0] = '\0';
+    if (pipe(in) || pipe(outp))
+        goto end;
+    for (int j = 0; j < 2; j++) {
+        fcntl(in[j], F_SETFD, FD_CLOEXEC);
+        fcntl(outp[j], F_SETFD, FD_CLOEXEC);
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, outp[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, outp[1], STDERR_FILENO);
+    errno = posix_spawnp(&child, argv[0], &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(in[0]);
+    close(outp[1]);
+    in[0] = outp[1] = -1;
+    if (errno) {
+        pclog("VFIO: Could not run %s (%d)\n", argv[0], errno);
+        goto end;
+    }
+
+    /* The input fits in a pipe's buffer, so writing it all first cannot block. */
+    if (input_len)
+        (void) !write(in[1], input, input_len);
+    close(in[1]);
+    in[1] = -1;
+
+    size_t  len = 0;
+    ssize_t i;
+    char    discard[256];
+    while ((i = read(outp[0], (len < (out_size - 1)) ? &out[len] : discard,
+                     (len < (out_size - 1)) ? (out_size - 1 - len) : sizeof(discard)))
+           > 0) {
+        if (len < (out_size - 1))
+            len += i;
+    }
+    out[len] = '\0';
+    while ((len > 0) && (out[len - 1] == '\n'))
+        out[--len] = '\0';
+
+    if ((waitpid(child, &status, 0) == child) && WIFEXITED(status))
+        status = WEXITSTATUS(status);
+    else
+        status = -1;
+
+end:
+    for (int j = 0; j < 2; j++) {
+        if (in[j] >= 0)
+            close(in[j]);
+        if (outp[j] >= 0)
+            close(outp[j]);
+    }
+    return status;
+}
+
+/* Get a device's name as lspci gives it, like the VFIO settings do, from the
+   output of "lspci -D". */
+static int
+vfio_setup_lspci_name(const char *lspci, const char *location, char *buf, size_t size)
+{
+    size_t      loc_len = strlen(location);
+    const char *line    = lspci;
+
+    while (line && *line) {
+        if (!strncmp(line, location, loc_len) && (line[loc_len] == ' ')) {
+            line += loc_len + 1;
+            size_t len = strcspn(line, "\n");
+            if (len >= size)
+                len = size - 1;
+            memcpy(buf, line, len);
+            buf[len] = '\0';
+            return 1;
+        }
+        if ((line = strchr(line, '\n')))
+            line++;
+    }
+    return 0;
+}
+
+/* Run vfio-setup.sh as root, returning its exit status or -1 if it could not be run. */
+static int
+vfio_setup_run(char **args, int nargs, char *out, size_t out_size)
+{
+    char *argv[8 + VFIO_DEVICE_MAX];
+    int   argc      = 0;
+    int   installed = 0;
+    int   status;
+
+#ifdef VFIO_SETUP_HELPER
+    /* Prefer the installed helper, which comes with a polkit policy. */
+    struct stat st;
+    installed = !stat(VFIO_SETUP_HELPER, &st) && S_ISREG(st.st_mode) && !st.st_uid &&
+                (st.st_mode & S_IXUSR) && !(st.st_mode & (S_IWGRP | S_IWOTH));
+#endif
+
+    if (geteuid()) {
+        /* Never fall back to pkexec's own agent on the terminal, which may not be
+           there or be in use by something else, and is broken on polkit 0.105. */
+        argv[argc++] = "pkexec";
+        argv[argc++] = "--disable-internal-agent";
+    }
+#ifdef VFIO_SETUP_HELPER
+    if (installed)
+        argv[argc++] = VFIO_SETUP_HELPER;
+#endif
+    if (!installed) {
+        /* Feed the embedded script through standard input, as authentication
+           dialogs show the command line and would show the whole script. */
+        argv[argc++] = "/bin/sh";
+        argv[argc++] = "-s";
+    }
+    for (int i = 0; i < nargs; i++)
+        argv[argc++] = args[i];
+    argv[argc] = NULL;
+
+    status = vfio_setup_spawn(argv, installed ? NULL : (const char *) vfio_setup_sh, installed ? 0 : vfio_setup_sh_size, out, out_size);
+    if (status >= 0)
+        pclog("VFIO: %s exited with %d%s%s\n", installed ? "vfio-setup" : "Embedded vfio-setup", status, out[0] ? ":\n" : "", out);
+    return status;
+}
+
+/* Tell the user how to run vfio-setup.sh themselves, when it could not be run as root. */
+static void
+vfio_setup_manual(char **args, int nargs)
+{
+    char cmd[VFIO_SETUP_TEXT_MAX] = "";
+
+#ifdef VFIO_SETUP_HELPER
+    if (!access(VFIO_SETUP_HELPER, X_OK))
+        vfio_setup_append(cmd, "sudo %s", VFIO_SETUP_HELPER);
+#endif
+    if (!cmd[0]) {
+        /* Write the embedded script out, somewhere only this user can change it. */
+        const char *dir = getenv("XDG_RUNTIME_DIR");
+        char        path[PATH_MAX];
+        int         fd;
+        if (dir && dir[0]) {
+            snprintf(path, sizeof(path), "%s/86box-vfio-setup.sh", dir);
+            fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        } else {
+            snprintf(path, sizeof(path), "/tmp/86box-vfio-setup-XXXXXX");
+            fd = mkstemp(path);
+        }
+        if (fd < 0)
+            return;
+        (void) !write(fd, vfio_setup_sh, vfio_setup_sh_size);
+        close(fd);
+        vfio_setup_append(cmd, "sudo sh %s", path);
+    }
+    for (int i = 0; i < nargs; i++)
+        vfio_setup_append(cmd, " %s", args[i]);
+    vfio_msg(STRING_VFIO_SETUP_MANUAL, cmd);
+}
+
+/* Returns 1 if the devices could not be prepared, which the user has been told about. */
+static int
+vfio_setup(void)
+{
+    char     list[VFIO_SETUP_TEXT_MAX] = "";
+    char     others[VFIO_SETUP_TEXT_MAX] = "";
+    char     locs[VFIO_DEVICE_MAX][13];
+    int      groups[VFIO_DEVICE_MAX];
+    int      nlocs   = 0;
+    int      ngroups = 0;
+    int      need    = 0;
+    int      rebind  = 0;
+    char     path[PATH_MAX];
+    char     members[VFIO_SETUP_GROUP_MAX][16];
+    char     drv[64];
+    char     name[256];
+    char    *lspci = NULL;
+    char    *p;
+    int      group;
+
+    if (vfio_setup_declined)
+        return 0;
+
+    /* The vfio-pci module may not be loaded yet. */
+    if (access("/dev/vfio/vfio", F_OK))
+        need = 1;
+
+    for (vfio_device_conf_t *conf = vfio_device_conf; (conf < &vfio_device_conf[VFIO_DEVICE_MAX]) && conf->location[0]; conf++) {
+        /* Invalid or missing devices are reported later. */
+        if (!vfio_parse_location(conf->location, locs[nlocs], sizeof(locs[nlocs])))
+            continue;
+        snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/iommu_group", locs[nlocs]);
+        if (!(p = realpath(path, NULL)))
+            continue;
+        group = atoi(path_get_basename(p));
+        free(p);
+
+        /* Look at each group once. */
+        int seen = 0;
+        for (int i = 0; i < ngroups; i++)
+            seen |= (groups[i] == group);
+        if (seen) {
+            nlocs++;
+            continue;
+        }
+        groups[ngroups++] = group;
+
+        /* Find the group's devices which have to be bound to vfio-pci. */
+        char group_list[VFIO_SETUP_TEXT_MAX] = "";
+        char group_others[VFIO_SETUP_TEXT_MAX] = "";
+        int  refused = 0;
+        snprintf(path, sizeof(path), "/sys/kernel/iommu_groups/%d/devices", group);
+        plat_dir_t dir      = PLAT_DIR_INIT;
+        int        nmembers = 0;
+        if (plat_dir_open(&dir, path)) {
+            while ((nmembers < VFIO_SETUP_GROUP_MAX) && plat_dir_read(&dir)) {
+                if (strlen(plat_dir_get_name(&dir)) < sizeof(members[0]))
+                    strcpy(members[nmembers++], plat_dir_get_name(&dir));
+            }
+        }
+        plat_dir_close(&dir);
+        if (!nmembers)
+            continue;
+
+        /* List them in order, which sysfs does not. */
+        qsort(members, nmembers, sizeof(members[0]), vfio_setup_compare);
+        for (int i = 0; (i < nmembers) && !refused; i++) {
+            const char *loc = members[i];
+            vfio_setup_driver(loc, drv, sizeof(drv));
+            unsigned int cls = vfio_setup_read_hex(loc, "class");
+
+            /* Drivers which never claim DMA ownership keep the group viable,
+               but the configured devices themselves need vfio-pci. */
+            if (!strcmp(drv, "vfio-pci") || !strcmp(drv, "pci-stub") || !strcmp(drv, "pcieport") || ((cls >> 8) == 0x0604))
+                continue;
+            int configured = vfio_setup_configured(loc);
+            if (!strcmp(drv, "none") && !configured)
+                continue;
+
+            /* Never take a host or ISA bridge away from the host. */
+            if (((cls >> 8) == 0x0600) || ((cls >> 8) == 0x0601)) {
+                vfio_msg(STRING_VFIO_SETUP_REFUSED, locs[nlocs], group, loc);
+                refused = 1;
+                continue;
+            }
+
+            /* Name the device like the VFIO settings do, if lspci is there. */
+            if (!lspci && (lspci = calloc(1, VFIO_SETUP_LSPCI_MAX))) {
+                char *argv[] = { "lspci", "-D", NULL };
+                if (vfio_setup_spawn(argv, NULL, 0, lspci, VFIO_SETUP_LSPCI_MAX))
+                    lspci[0] = '\0';
+            }
+            if (lspci && vfio_setup_lspci_name(lspci, loc, name, sizeof(name)))
+                vfio_setup_append(configured ? group_list : group_others, "%s %s\n", loc, name);
+            else
+                vfio_setup_append(configured ? group_list : group_others, "%s\n", loc);
+        }
+        if (refused)
+            continue;
+
+        if (group_list[0] || group_others[0]) {
+            vfio_setup_append(list, "%s", group_list);
+            vfio_setup_append(others, "%s", group_others);
+            rebind = need = 1;
+        }
+
+        /* The user has to be able to open the group. */
+        snprintf(path, sizeof(path), "/dev/vfio/%d", group);
+        if (geteuid() && access(path, R_OK | W_OK))
+            need = 1;
+
+        nlocs++;
+    }
+    free(lspci);
+
+    /* Guest memory is locked for DMA, which the locked memory limit has to allow.
+       Raise it ourselves if the hard limit allows, otherwise only root can. */
+    struct rlimit rl;
+    uint64_t      memlock = ((uint64_t) mem_size << 10) + (64ULL << 20);
+    if (geteuid() && !getrlimit(RLIMIT_MEMLOCK, &rl) && (rl.rlim_cur != RLIM_INFINITY) && (rl.rlim_cur < memlock)) {
+        if ((rl.rlim_max == RLIM_INFINITY) || (rl.rlim_max >= memlock)) {
+            rl.rlim_cur = memlock;
+            if (setrlimit(RLIMIT_MEMLOCK, &rl))
+                need = 1;
+        } else {
+            need = 1;
+        }
+    }
+
+    if (!need || !nlocs)
+        return 0;
+
+    /* Ask first, listing what will be taken away from the host, including
+       devices which were not selected but share a group with one that was. */
+    char question[VFIO_SETUP_TEXT_MAX * 2];
+    if (rebind) {
+        if (others[0]) {
+            if (list[0])
+                vfio_setup_append(list, "\n");
+            vfio_setup_append(list, "%s\n\n%s", plat_get_string(STRING_VFIO_SETUP_GROUP), others);
+        }
+        snprintf(question, sizeof(question), plat_get_string(STRING_VFIO_SETUP_QUESTION), list);
+    } else {
+        snprintf(question, sizeof(question), "%s", plat_get_string(STRING_VFIO_SETUP_ACCESS));
+    }
+    if (ui_msgbox(MBX_QUESTION_YN, question) != 1) {
+        pclog("VFIO: Device preparation declined\n");
+        vfio_setup_declined = 1;
+        return 0;
+    }
+
+    char  pid_str[16];
+    char  memlock_str[24];
+    char *args[2 + VFIO_DEVICE_MAX];
+    int   nargs = 0;
+    snprintf(pid_str, sizeof(pid_str), "%d", getpid());
+    snprintf(memlock_str, sizeof(memlock_str), "%" PRIu64, memlock);
+    args[nargs++] = pid_str;
+    args[nargs++] = memlock_str;
+    for (int i = 0; i < nlocs; i++)
+        args[nargs++] = locs[i];
+
+    char out[VFIO_SETUP_TEXT_MAX];
+    int  ret = vfio_setup_run(args, nargs, out, sizeof(out));
+    if (ret == 0)
+        return 0;
+
+    /* pkexec gives 126 if the user dismissed its dialog, and 127 if authorization
+       failed, which is also what it does without an authentication agent. */
+    if (ret == 126) {
+        vfio_setup_declined = 1;
+        return 0;
+    } else if ((ret < 0) || ((ret == 127) && strstr(out, "authentication agent"))) {
+        vfio_setup_manual(args, nargs);
+    } else {
+        vfio_msg(STRING_VFIO_SETUP_FAILED, out[0] ? out : "?");
+    }
+    return 1;
 }
 
 void
@@ -3072,16 +3442,18 @@ vfio_init(void)
     vfio_log("VFIO: init()\n");
 
     /* Stay quiet if VFIO is not configured. */
-    char *category = "VFIO",
-         *devices  = config_get_string(category, "devices", NULL);
-    if (!devices || !strlen(devices))
+    if (!vfio_device_conf[0].location[0])
         return;
+
+    /* Prepare the devices if they are not ready for passthrough. If that
+       failed, what goes wrong next is no news to the user. */
+    vfio_msgs_quiet = vfio_setup();
 
     /* Open VFIO container. */
     container_fd = open("/dev/vfio/vfio", O_RDWR);
     if (container_fd < 0) {
-        pclog("VFIO: Container not found (is vfio-pci loaded?)\n");
-        return;
+        vfio_msg(STRING_VFIO_NO_CONTAINER, strerror(errno));
+        goto close_container;
     }
 
     /* Check VFIO API version. */
@@ -3098,23 +3470,36 @@ vfio_init(void)
     }
 
     /* Parse device list. */
-    char          *strtok_save;
-    char          *token = strtok_r(devices, " ", &strtok_save);
-    char          *p;
-    char          *dev_name;
-    char          *sysfs_device;
-    char          *config_key;
-    int            i;
-    int            domain_id;
-    int            bus_id;
-    int            dev_id;
-    int            func_id;
-    vfio_device_t *dev = NULL;
-    vfio_device_t *prev_dev;
-    vfio_group_t  *group;
-    while (token) {
-        /* Determine if the device was specified by location or sysfs path. */
+    vfio_device_conf_t *conf;
+    char               *token;
+    char               *p;
+    char               *dev_name;
+    char               *sysfs_device;
+    char                location[13];
+    unsigned int        domain_id;
+    unsigned int        bus_id;
+    unsigned int        dev_id;
+    unsigned int        func_id;
+    int                 i;
+    vfio_device_t      *dev = NULL;
+    vfio_device_t      *prev_dev;
+    vfio_group_t       *group;
+    for (conf = vfio_device_conf; (conf < &vfio_device_conf[VFIO_DEVICE_MAX]) && conf->location[0]; conf++) {
+        token = conf->location;
+
+        /* Get the device's location, which is also the basename of a sysfs path. */
         dev_name = NULL;
+        if (!vfio_parse_location(token, location, sizeof(location)) ||
+            (sscanf(location, "%x:%x:%x.%x", &domain_id, &bus_id, &dev_id, &func_id) != 4)) {
+            vfio_msg(STRING_VFIO_INVALID_LOCATION, token);
+            goto next;
+        }
+        if (vfio_dev_find(domain_id, bus_id, dev_id, func_id)) {
+            pclog("VFIO %s: Skipping because it was already specified\n", location);
+            goto next;
+        }
+
+        /* Determine if the device was specified by location or sysfs path. */
         if (token[0] == '/') {
             /* sysfs path: use basename as device name. */
             i        = strlen(token);
@@ -3125,47 +3510,22 @@ vfio_init(void)
             sysfs_device = calloc(1, i + 13);
             snprintf(sysfs_device, i + 13,
                      "%s/iommu_group", token);
-        } else if (token[0]) {
-            /* Location: read domain/bus/device/function. */
-            i = sscanf(token, "%x:%x:%x.%x", &domain_id, &bus_id, &dev_id, &func_id);
-            if (i < 3) {
-                domain_id = 0;
-                i         = sscanf(token, "%x:%x.%x", &bus_id, &dev_id, &func_id);
-                if (i < 2) {
-                    bus_id = 0;
-                    i      = sscanf(token, "%x.%x", &dev_id, &func_id);
-                    if (i < 1) {
-                        pclog("VFIO: Invalid device location: %s\n", token);
-                        goto next;
-                    } else if (i == 1) {
-                        func_id = 0;
-                    }
-                } else if (i == 2) {
-                    func_id = 0;
-                }
-            } else if (i == 3) {
-                func_id = 0;
-            }
-
-            /* Use dddd:bb:dd.f as device name. */
-            dev_name = calloc(1, 13);
-            snprintf(dev_name, 13,
-                     "%04x:%02x:%02x.%1x", domain_id, bus_id, dev_id, func_id);
+        } else {
+            /* Location: use dddd:bb:dd.f as device name. */
+            dev_name = strdup(location);
 
             /* Generate sysfs path. */
             sysfs_device = calloc(1, 46);
             snprintf(sysfs_device, 46,
                      "/sys/bus/pci/devices/%s/iommu_group", dev_name);
-        } else {
-            /* Skip blank token. */
-            goto next;
         }
 
         pclog("VFIO %s: IOMMU group ", dev_name);
 
         p = realpath(sysfs_device, NULL);
-        free(sysfs_device);
         if (p) {
+            free(sysfs_device);
+
             /* Parse group ID. */
             if (sscanf(path_get_basename(p), "%d", &i) != 1) {
                 pclog("path could not be parsed: %s\n", p);
@@ -3176,8 +3536,11 @@ vfio_init(void)
             pclog("%d\n", i);
             free(p);
         } else {
-            /* No symlink found, move on to the next device. */
+            /* No symlink found: tell a missing device from a missing IOMMU. */
             pclog("not found (%d)\n", errno);
+            sysfs_device[strlen(sysfs_device) - 12] = '\0'; /* strip /iommu_group */
+            vfio_msg(access(sysfs_device, F_OK) ? STRING_VFIO_DEVICE_NOT_FOUND : STRING_VFIO_NO_IOMMU_GROUP, dev_name);
+            free(sysfs_device);
             goto next;
         }
 
@@ -3186,6 +3549,12 @@ vfio_init(void)
         group = vfio_group_get(i, 1);
         if (group->fd < 0) {
             pclog("VFIO %s: Skipping because group failed to initialize\n", dev_name);
+            if (group->error == ENOENT) /* no device in the group is bound to vfio-pci */
+                vfio_msg(STRING_VFIO_NOT_BOUND, dev_name);
+            else if (group->error == -1)
+                vfio_msg(STRING_VFIO_GROUP_NOT_VIABLE, dev_name, group->id);
+            else if (group->error)
+                vfio_msg(STRING_VFIO_GROUP_OPEN_ERROR, dev_name, group->id, strerror(group->error));
             goto next;
         }
 
@@ -3194,16 +3563,16 @@ vfio_init(void)
         dev = group->current_device = (vfio_device_t *) calloc(1, sizeof(vfio_device_t));
 
         /* Initialize device structure. */
-        dev->name     = dev_name;
-        dev_name      = NULL; /* don't free it further down */
-        dev->irq.type = VFIO_PCI_NUM_IRQS;
+        dev->name        = dev_name;
+        dev_name         = NULL; /* don't free it further down */
+        dev->irq.type    = VFIO_PCI_NUM_IRQS;
+        dev->host_domain = domain_id;
+        dev->host_bus    = bus_id;
+        dev->host_dev    = dev_id;
+        dev->host_func   = func_id;
 
-        /* Read device-specific settings. */
-        i          = strlen(token) + 8;
-        config_key = calloc(1, i);
-        snprintf(config_key, i, "%s_rom_fn", token);
-        dev->rom_fn = config_get_string(category, config_key, NULL);
-        free(config_key);
+        /* Apply device-specific settings. */
+        dev->rom_fn = (conf->rom_enable && conf->rom_fn[0]) ? conf->rom_fn : NULL;
 
         /* Add to linked device list. */
         if (prev_dev)
@@ -3214,9 +3583,6 @@ vfio_init(void)
 next: /* Clean up. */
         if (dev_name)
             free(dev_name);
-
-        /* Read next device name. */
-        token = strtok_r(NULL, " ", &strtok_save);
     }
 
     /* Stop if no devices were added. */
@@ -3252,7 +3618,6 @@ next: /* Clean up. */
     }
 
     /* Initialize and start IRQ thread. */
-    irq_event         = thread_create_event();
     irq_thread_resume = thread_create_event();
     thread_set_event(irq_thread_resume);
     irq_thread = thread_create(vfio_irq_thread, NULL);
@@ -3286,6 +3651,9 @@ next: /* Clean up. */
         current_group = current_group->next;
     }
 
+    /* Lay the initialized devices out as PCI slots and functions. */
+    vfio_slots_init();
+
     /* Reset all devices. */
     vfio_log("VFIO: Performing initial reset\n");
     closing = 0;
@@ -3296,6 +3664,9 @@ next: /* Clean up. */
 close_container:
     close(container_fd);
     container_fd = -1;
+
+    vfio_msg_show(MBX_WARNING);
+    vfio_msgs_quiet = 0;
 }
 
 void
@@ -3340,6 +3711,13 @@ vfio_close(void *priv)
         /* Deallocate group. */
         first_group = current_group->next;
         free(current_group);
+    }
+
+    /* Deallocate slots. */
+    while (first_slot) {
+        vfio_slot_t *slot = first_slot;
+        first_slot        = slot->next;
+        free(slot);
     }
 
     /* Close container. */

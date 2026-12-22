@@ -91,8 +91,10 @@ scsi_device_request_sense(scsi_device_t *dev, uint8_t *buffer, uint8_t alloc_len
 {
     if (dev->request_sense)
         dev->request_sense(dev->sc, buffer, alloc_length);
-    else
-        memcpy(buffer, scsi_null_device_sense, alloc_length);
+    else {
+        memset(buffer, 0, alloc_length);
+        memcpy(buffer, scsi_null_device_sense, MIN(alloc_length, sizeof(scsi_null_device_sense)));
+    }
 }
 
 void
@@ -109,6 +111,21 @@ scsi_device_present(scsi_device_t *dev)
         return 0;
     else
         return 1;
+}
+
+uint8_t
+scsi_device_lun_mask(scsi_device_t *dev)
+{
+    if (!scsi_device_present(dev))
+        return 0x00;
+
+    return dev->lun_mask ? dev->lun_mask : 0x01;
+}
+
+int
+scsi_device_lun_present(scsi_device_t *dev, uint8_t lun)
+{
+    return (lun < 8) && ((scsi_device_lun_mask(dev) & (1u << lun)) != 0);
 }
 
 int
@@ -491,8 +508,9 @@ scsi_bus_update(scsi_bus_t *scsi_bus, int bus)
         case STATE_MESSAGEOUT:
             if ((bus & BUS_ACK) && !(scsi_bus->bus_in & BUS_ACK)) {
                 scsi_bus->msgout[scsi_bus->msgout_pos++] = BUS_GETDATA(bus);
-                msglen                         = scsi_device_get_msg(scsi_bus->msgout, scsi_bus->msgout_pos);
+                msglen                         = scsi_bus->msgout_expected ? scsi_bus->msgout_expected : scsi_device_get_msg(scsi_bus->msgout, scsi_bus->msgout_pos);
                 if (scsi_bus->msgout_pos >= msglen) {
+                    scsi_bus->msgout_expected = 0;
                     if ((scsi_bus->msgout[0] & (0x80 | 0x20)) == 0x80)
                         scsi_bus->msglun = scsi_bus->msgout[0] & 7;
 

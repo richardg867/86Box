@@ -23,21 +23,14 @@ extern "C" {
 #include "qt_preferences.hpp"
 #include "qt_util.hpp"
 #include "qt_vmmanager_details.hpp"
+#include "qt_vmmanager_main.hpp"
 #include "ui_qt_vmmanager_details.h"
 
-#define TOOLBUTTON_STYLESHEET_LIGHT "QToolButton {background: transparent; border: none; padding: 5px} QToolButton:hover {background: palette(midlight)} QToolButton:pressed {background: palette(mid)}"
-#ifdef Q_OS_WINDOWS
-#    define TOOLBUTTON_STYLESHEET_DARK       "QToolButton {padding: 5px}"
-#    define SCREENSHOTBORDER_STYLESHEET_DARK "QLabel { border: 1px solid gray }"
-#else
-#    define TOOLBUTTON_STYLESHEET_DARK "QToolButton {background: transparent; border: none; padding: 5px} QToolButton:hover {background: palette(dark)} QToolButton:pressed {background: palette(mid)}"
-#endif
-#define SCROLLAREA_STYLESHEET_LIGHT  ""
-#define SYSTEMLABEL_STYLESHEET_LIGHT ""
+#define TOOLBUTTON_STYLESHEET "QToolButton {background: transparent; border: none; padding: 5px} QToolButton:hover {background: palette(midlight)} QToolButton:pressed {background: palette(mid)}"
 
 using namespace VMManager;
 
-VMManagerDetails::VMManagerDetails(QWidget *parent)
+VMManagerDetails::VMManagerDetails(QWidget *parent, QObject *vmm)
     : QWidget(parent)
     , ui(new Ui::VMManagerDetails)
 {
@@ -99,19 +92,7 @@ VMManagerDetails::VMManagerDetails(QWidget *parent)
     // Connect their signals
     connect(ui->screenshotNext, &QToolButton::clicked, this, &VMManagerDetails::nextScreenshot);
     connect(ui->screenshotPrevious, &QToolButton::clicked, this, &VMManagerDetails::previousScreenshot);
-    QString toolButtonStyleSheet;
-    // Simple method to try and determine if light mode is enabled
-#ifdef Q_OS_WINDOWS
-    const bool lightMode = util::isWindowsLightTheme();
-#else
-    const bool lightMode = QApplication::palette().window().color().value() > QApplication::palette().windowText().color().value();
-#endif
-    if (lightMode) {
-        toolButtonStyleSheet = TOOLBUTTON_STYLESHEET_LIGHT;
-    } else {
-        toolButtonStyleSheet = TOOLBUTTON_STYLESHEET_DARK;
-    }
-    ui->ssNavTBHolder->setStyleSheet(toolButtonStyleSheet);
+    ui->ssNavTBHolder->setStyleSheet(TOOLBUTTON_STYLESHEET);
 
     // Margins are a little different on macos
 #ifdef Q_OS_MACOS
@@ -123,13 +104,16 @@ VMManagerDetails::VMManagerDetails(QWidget *parent)
     pauseIcon = QIcon(":/menuicons/qt/icons/pause.ico");
     runIcon   = QIcon(":/menuicons/qt/icons/run.ico");
 
+    ui->welcomeScreenImage->setPixmap(QIcon(":/settings/qt/icons/86Box-gray.ico").pixmap(QSize(128, 128)));
+    connect(ui->welcomeScreenText, &QLabel::linkActivated, qobject_cast<VMManagerMain *>(vmm), &VMManagerMain::newMachineWizard);
+
     // Experimenting
     startPauseButton = new QToolButton();
     startPauseButton->setIcon(runIcon);
     startPauseButton->setAutoRaise(true);
     startPauseButton->setEnabled(false);
     startPauseButton->setToolTip(tr("Start"));
-    ui->toolButtonHolder->setStyleSheet(toolButtonStyleSheet);
+    ui->toolButtonHolder->setStyleSheet(TOOLBUTTON_STYLESHEET);
     resetButton = new QToolButton();
     resetButton->setIcon(QIcon(":/menuicons/qt/icons/hard_reset.ico"));
     resetButton->setEnabled(false);
@@ -154,6 +138,10 @@ VMManagerDetails::VMManagerDetails(QWidget *parent)
     ui->toolButtonHolder->layout()->addWidget(configureButton);
 
     ui->notesTextEdit->setEnabled(false);
+
+    ui->welcomeScreen->setVisible(true);
+    ui->systemLabel->setVisible(false);
+    ui->LeftRight->setVisible(false);
 
 #ifdef Q_OS_WINDOWS
     connect(this, &VMManagerDetails::styleUpdated, systemSection, &VMManagerDetailSection::updateStyle);
@@ -204,19 +192,16 @@ VMManagerDetails::reset()
     ui->screenshot->setText(tr("No screenshot"));
     ui->screenshot->setEnabled(false);
     ui->screenshot->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
-#ifdef Q_OS_WINDOWS
-    if (!util::isWindowsLightTheme()) {
-        ui->screenshot->setStyleSheet(SCREENSHOTBORDER_STYLESHEET_DARK);
-    } else {
-        ui->screenshot->setStyleSheet("");
-    }
-#endif
 
     startPauseButton->setEnabled(false);
     resetButton->setEnabled(false);
     stopButton->setEnabled(false);
     configureButton->setEnabled(false);
     cadButton->setEnabled(false);
+
+    ui->welcomeScreen->setVisible(true);
+    ui->systemLabel->setVisible(false);
+    ui->LeftRight->setVisible(false);
 
     ui->systemLabel->setText(tr("No Machines Found!"));
     ui->systemLabel->setStyleSheet("");
@@ -235,13 +220,8 @@ VMManagerDetails::updateData(VMManagerSystem *passed_sysconfig)
 
     // Set the scrollarea background but also set the scroll bar to none. Otherwise it will also
     // set the scrollbar background to the same.
-#ifdef Q_OS_WINDOWS
-    if (util::isWindowsLightTheme())
-#endif
-    {
-        ui->scrollArea->setStyleSheet(SCROLLAREA_STYLESHEET_LIGHT);
-        ui->systemLabel->setStyleSheet(SYSTEMLABEL_STYLESHEET_LIGHT);
-    }
+    ui->scrollArea->setStyleSheet("");
+    ui->systemLabel->setStyleSheet("");
 
     // disconnect old signals before assigning the passed systemconfig object
     disconnect(startPauseButton, &QToolButton::clicked, sysconfig, &VMManagerSystem::startButtonPressed);
@@ -270,6 +250,10 @@ VMManagerDetails::updateData(VMManagerSystem *passed_sysconfig)
     }
     startPauseButton->setEnabled(true);
     configureButton->setEnabled(true);
+
+    ui->welcomeScreen->setVisible(false);
+    ui->systemLabel->setVisible(true);
+    ui->LeftRight->setVisible(true);
 
     updateConfig(passed_sysconfig);
     updateScreenshots(passed_sysconfig);
@@ -402,13 +386,6 @@ VMManagerDetails::updateScreenshots(VMManagerSystem *passed_sysconfig)
         ui->screenshot->setText(tr("No screenshot"));
         ui->screenshot->setEnabled(false);
         ui->screenshot->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
-#ifdef Q_OS_WINDOWS
-        if (!util::isWindowsLightTheme()) {
-            ui->screenshot->setStyleSheet(SCREENSHOTBORDER_STYLESHEET_DARK);
-        } else {
-            ui->screenshot->setStyleSheet("");
-        }
-#endif
     }
 }
 
@@ -465,23 +442,11 @@ VMManagerDetails::updateWindowStatus()
 void
 VMManagerDetails::updateStyle()
 {
-    QString    toolButtonStyleSheet;
-    const bool lightMode = util::isWindowsLightTheme();
-    if (lightMode) {
-        toolButtonStyleSheet = TOOLBUTTON_STYLESHEET_LIGHT;
-        ui->scrollArea->setStyleSheet(SCROLLAREA_STYLESHEET_LIGHT);
-        ui->systemLabel->setStyleSheet(SYSTEMLABEL_STYLESHEET_LIGHT);
-        if (!ui->screenshot->isEnabled())
-            ui->screenshot->setStyleSheet("");
-    } else {
-        toolButtonStyleSheet = TOOLBUTTON_STYLESHEET_DARK;
-        ui->scrollArea->setStyleSheet("");
-        ui->systemLabel->setStyleSheet("");
-        if (!ui->screenshot->isEnabled())
-            ui->screenshot->setStyleSheet(SCREENSHOTBORDER_STYLESHEET_DARK);
-    }
-    ui->ssNavTBHolder->setStyleSheet(toolButtonStyleSheet);
-    ui->toolButtonHolder->setStyleSheet(toolButtonStyleSheet);
+    /* Reapply the stylesheets so that they pick up the new palette */
+    ui->ssNavTBHolder->setStyleSheet("");
+    ui->ssNavTBHolder->setStyleSheet(TOOLBUTTON_STYLESHEET);
+    ui->toolButtonHolder->setStyleSheet("");
+    ui->toolButtonHolder->setStyleSheet(TOOLBUTTON_STYLESHEET);
 
     emit styleUpdated();
 }

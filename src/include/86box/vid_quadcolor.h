@@ -67,6 +67,8 @@ typedef struct quadcolor_t {
 
     int fullchange;
 
+    struct monitor_t *monitor;
+
     uint8_t *vram;
     uint8_t *vram_2;
 

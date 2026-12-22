@@ -84,7 +84,6 @@
 #include <86box/pic.h>
 #include <86box/hdc.h>
 #include <86box/hdd.h>
-#include <86box/hdd_audio.h>
 
 #define ST506_XT_TYPE_XEBEC              0
 #define ST506_XT_TYPE_WDXT_GEN           1
@@ -216,10 +215,17 @@
 #define CMD_SET_GEOMETRY_DTC     0xfe /* DTC */
 #define CMD_GET_GEOMETRY_DTC     0xff /* DTC */
 
+/* The DTC parameter block written by CMD_SET_GEOMETRY_DTC and read back by
+   CMD_GET_GEOMETRY_DTC: "DTCCXD01", then cylinders, heads, reduced write
+   current and precompensation cylinders, and so on, padded to 64 bytes. The
+   CXD21A BIOS always transfers all 64 bytes. */
+#define DTC_GEOMETRY_SIZE        64
+
 enum {
     STATE_IDLE,
     STATE_RECEIVE_COMMAND,
     STATE_START_COMMAND,
+    STATE_WAIT_PIO,
     STATE_RECEIVE_DATA,
     STATE_RECEIVED_DATA,
     STATE_SEND_DATA,
@@ -488,6 +494,26 @@ get_chs_format(hdc_t *dev, drive_t *drive)
 }
 
 static void
+start_transfer(hdc_t *dev, drive_t *drive, uint32_t addr, uint8_t operation, uint8_t continuous)
+{
+    double delay = hdd_timing(drive->hdd_num, addr, 1, operation, continuous);
+
+    dev->status = STAT_BSY | (operation == HDD_OP_READ ? STAT_IO : 0);
+    if (!(dev->irq_dma & DMA_ENA) && delay > 0.0) {
+        dev->state = STATE_WAIT_PIO;
+        timer_advance_u64(&dev->timer, (uint64_t) (delay * TIMER_USEC));
+        return;
+    }
+
+    dev->status |= STAT_REQ;
+    dev->state = operation == HDD_OP_READ ? STATE_SEND_DATA : STATE_RECEIVE_DATA;
+    if (dev->irq_dma & DMA_ENA) {
+        timer_advance_u64(&dev->timer, (uint64_t) ((delay ? delay : HDD_OVERHEAD_TIME) * TIMER_USEC));
+        dma_set_drq(dev->dma, 1);
+    }
+}
+
+static void
 st506_callback(void *priv)
 {
     hdc_t   *dev = (hdc_t *) priv;
@@ -495,6 +521,13 @@ st506_callback(void *priv)
     off64_t  addr;
     uint32_t capac;
     int      val;
+    double   delay;
+
+    if (dev->state == STATE_WAIT_PIO) {
+        dev->status |= STAT_REQ;
+        dev->state = (dev->status & STAT_IO) ? STATE_SEND_DATA : STATE_RECEIVE_DATA;
+        return;
+    }
 
     /* Get the drive info. Note that the API supports up to 8 drives! */
     dev->drive_sel = (dev->command[1] >> 5) & 0x07;
@@ -524,11 +557,8 @@ st506_callback(void *priv)
                         st506_error(dev, dev->nr_err);
                         st506_complete(dev);
                     } else {
-                        double seek_us = hdd_seek_get_time(&hdd[drive->hdd_num], 0, HDD_OP_SEEK, 0, 0.0);
-                        timer_advance_u64(&dev->timer, (uint64_t)(seek_us * TIMER_USEC));
-
-                        hdd_audio_seek(&hdd[drive->hdd_num], 0);
-                        hdd[drive->hdd_num].cur_cylinder = 0;
+                        delay = hdd_timing(drive->hdd_num, 0, 1, HDD_OP_SEEK, 0);
+                        timer_advance_u64(&dev->timer, (uint64_t) ((delay ? delay : HDD_OVERHEAD_TIME) * TIMER_USEC));
 
                         dev->cylinder   = dev->cyl_off;
                         drive->cylinder = dev->cylinder;
@@ -598,7 +628,8 @@ st506_callback(void *priv)
                     hdd_image_zero(drive->hdd_num, addr, capac);
 
                     /* Wait 20msec per cylinder. */
-                    timer_advance_u64(&dev->timer, ST506_TIME_MS * 20);
+                    delay = hdd_timing(drive->hdd_num, addr, 1, HDD_OP_SEEK, 0);
+                    timer_advance_u64(&dev->timer, ST506_TIME_MS * 20 + (uint64_t) (delay * TIMER_USEC));
 
                     dev->state = STATE_SENT_DATA;
                     break;
@@ -626,9 +657,10 @@ st506_callback(void *priv)
                     break;
 
                 case STATE_SEND_DATA:
-                    if (dev->count-- == 0) {
+                    if (!dev->count) {
                         ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
                         st506_complete(dev);
+                        return;
                     }
 
                     if (!get_sector(dev, drive, &addr)) {
@@ -638,9 +670,11 @@ st506_callback(void *priv)
                         return;
                     }
 
+                    delay = hdd_timing(drive->hdd_num, addr, 1, HDD_OP_READ, dev->count != dev->command[4]);
+                    dev->count--;
                     next_sector(dev, drive);
 
-                    timer_advance_u64(&dev->timer, ST506_TIME);
+                    timer_advance_u64(&dev->timer, delay ? (uint64_t) (delay * TIMER_USEC) : ST506_TIME);
                     break;
 
                 default:
@@ -680,7 +714,8 @@ st506_callback(void *priv)
                                    addr, drive->cfg_spt);
 
                     /* Wait 20 msec per cylinder. */
-                    timer_advance_u64(&dev->timer, ST506_TIME_MS * 20);
+                    delay = hdd_timing(drive->hdd_num, addr, 1, HDD_OP_SEEK, 0);
+                    timer_advance_u64(&dev->timer, ST506_TIME_MS * 20 + (uint64_t) (delay * TIMER_USEC));
 
                     dev->state = STATE_SENT_DATA;
                     break;
@@ -734,13 +769,7 @@ read_error_start:
                     dev->buff_cnt = SECTOR_SIZE;
                     if (dev->command[0] == CMD_READ_LONG)
                         dev->buff_cnt += 4;
-                    dev->status = STAT_BSY | STAT_IO | STAT_REQ;
-                    if (dev->irq_dma & DMA_ENA) {
-                        double seek_us = hdd_seek_get_time(&hdd[drive->hdd_num], (uint32_t) addr, HDD_OP_READ, 0, 0.0);
-                        timer_advance_u64(&dev->timer, (uint64_t)(seek_us * TIMER_USEC));
-                        dma_set_drq(dev->dma, 1);
-                    }
-                    dev->state = STATE_SEND_DATA;
+                    start_transfer(dev, drive, addr, HDD_OP_READ, 0);
                     break;
 
                 case STATE_SEND_DATA:
@@ -787,13 +816,7 @@ read_error_sent:
                     /* Set up the data transfer. */
                     dev->buff_pos = 0;
                     dev->buff_cnt = SECTOR_SIZE;
-                    dev->status   = STAT_BSY | STAT_IO | STAT_REQ;
-                    if (dev->irq_dma & DMA_ENA) {
-                        double seek_us = hdd_seek_get_time(&hdd[drive->hdd_num], (uint32_t) addr, HDD_OP_READ, 1, 0.0);
-                        timer_advance_u64(&dev->timer, (uint64_t)(seek_us * TIMER_USEC));
-                        dma_set_drq(dev->dma, 1);
-                    }
-                    dev->state = STATE_SEND_DATA;
+                    start_transfer(dev, drive, addr, HDD_OP_READ, 1);
                     break;
 
                 default:
@@ -837,13 +860,7 @@ read_error_sent:
                     dev->buff_cnt = SECTOR_SIZE;
                     if (dev->command[0] == CMD_WRITE_LONG)
                         dev->buff_cnt += 4;
-                    dev->status = STAT_BSY | STAT_REQ;
-                    if (dev->irq_dma & DMA_ENA) {
-                        double seek_us = hdd_seek_get_time(&hdd[drive->hdd_num], (uint32_t) addr, HDD_OP_WRITE, 0, 0.0);
-                        timer_advance_u64(&dev->timer, (uint64_t)(seek_us * TIMER_USEC));
-                        dma_set_drq(dev->dma, 1);
-                    }
-                    dev->state = STATE_RECEIVE_DATA;
+                    start_transfer(dev, drive, addr, HDD_OP_WRITE, 0);
                     break;
 
                 case STATE_RECEIVE_DATA:
@@ -888,17 +905,13 @@ write_error:
                     }
 
                     next_sector(dev, drive);
+                    if (!get_sector(dev, drive, &addr))
+                        goto write_error;
 
                     /* Set up the data transfer. */
                     dev->buff_pos = 0;
                     dev->buff_cnt = SECTOR_SIZE;
-                    dev->status   = STAT_BSY | STAT_REQ;
-                    if (dev->irq_dma & DMA_ENA) {
-                        double seek_us = hdd_seek_get_time(&hdd[drive->hdd_num], (uint32_t) addr, HDD_OP_WRITE, 1, 0.0);
-                        timer_advance_u64(&dev->timer, (uint64_t)(seek_us * TIMER_USEC));
-                        dma_set_drq(dev->dma, 1);
-                    }
-                    dev->state = STATE_RECEIVE_DATA;
+                    start_transfer(dev, drive, addr, HDD_OP_WRITE, 1);
                     break;
 
                 default:
@@ -919,13 +932,8 @@ write_error:
 
                         if (val) {
                             if (get_sector(dev, drive, &addr)) {
-                                double seek_us = hdd_seek_get_time(&hdd[drive->hdd_num], addr, HDD_OP_SEEK, 0, 0.0);
-                                timer_advance_u64(&dev->timer, (uint64_t)(seek_us * TIMER_USEC));
-
-                                uint16_t new_cylinder = (uint16_t) dev->cylinder;
-                                hdd_audio_seek(&hdd[drive->hdd_num], new_cylinder);
-                                hdd[drive->hdd_num].cur_cylinder = new_cylinder;
-
+                                delay = hdd_timing(drive->hdd_num, addr, 1, HDD_OP_SEEK, 0);
+                                timer_advance_u64(&dev->timer, (uint64_t) ((delay ? delay : HDD_OVERHEAD_TIME) * TIMER_USEC));
                                 dev->state      = STATE_DONE;
                             } else {
                                 st506_error(dev, ERR_BAD_PARAMETER);
@@ -1252,7 +1260,7 @@ write_error:
                     st506_xt_log("ST506: DTC_GET_GEOMETRY(%i) %i\n",
                                  dev->drive_sel, val);
                     dev->buff_pos = 0;
-                    dev->buff_cnt = 16;
+                    dev->buff_cnt = DTC_GEOMETRY_SIZE;
                     dev->status   = STAT_BSY | STAT_REQ;
                     dev->state    = STATE_RECEIVE_DATA;
                     break;
@@ -1274,7 +1282,7 @@ write_error:
                     st506_xt_log("ST506: DTC_GET_GEOMETRY(%i) %i\n",
                                  dev->drive_sel, val);
                     dev->buff_pos = 0;
-                    dev->buff_cnt = 16;
+                    dev->buff_cnt = DTC_GEOMETRY_SIZE;
                     memset(dev->buff, 0x00, dev->buff_cnt);
                     dev->buff[4]  = drive->tracks & 0xff;
                     dev->buff[5]  = (drive->tracks >> 8) & 0xff;
@@ -1577,7 +1585,7 @@ loadhd(hdc_t *dev, int c, int d, UNUSED(const char *fn))
 {
     drive_t *drive = &dev->drives[c];
 
-    if (!hdd_image_load(d)) {
+    if (!hdd_image_load_with_preset(d)) {
         drive->present = 0;
         return;
     }
@@ -1599,6 +1607,8 @@ loadhd(hdc_t *dev, int c, int d, UNUSED(const char *fn))
         drive->present = 0;
         return;
     }
+
+    hdd_preset_apply(d);
 
     drive->spt    = (uint8_t) hdd[d].spt;
     drive->hpc    = (uint8_t) hdd[d].hpc;
@@ -1681,8 +1691,9 @@ st506_init(const device_t *info)
             break;
 
         case ST506_XT_TYPE_DTC_5150X: /* DTC5150 (MFM) */
-            fn            = DTC_BIOS_FILE;
-            dev->switches = 0xff;
+            fn             = DTC_BIOS_FILE;
+            dev->switches  = 0xff;
+            dev->bios_addr = device_get_config_hex20("bios_addr");
             break;
 
         case ST506_XT_TYPE_ST11R: /* Seagate ST-11R (RLL) */
@@ -1812,6 +1823,10 @@ st506_init(const device_t *info)
         default:
             break;
     }
+
+    /* A BIOS address of 0 means the BIOS ROM is disabled. */
+    if (dev->bios_addr == 0)
+        fn = NULL;
 
     /* Load the ROM BIOS. */
     loadrom(dev, fn);
@@ -2314,7 +2329,8 @@ const device_t st506_xt_xebec_device = {
     .available     = xebec_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "IBM/Xebec"
 };
 
 const device_t st506_xt_wdxt_gen_device = {
@@ -2328,7 +2344,8 @@ const device_t st506_xt_wdxt_gen_device = {
     .available     = wdxt_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "WDXT-GEN"
 };
 
 const device_t st506_xt_dtc5150x_device = {
@@ -2342,7 +2359,8 @@ const device_t st506_xt_dtc5150x_device = {
     .available     = dtc5150x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = dtc_config
+    .config        = dtc_config,
+    .short_name    = "DTC 5150X"
 };
 
 const device_t st506_xt_st11_m_device = {
@@ -2356,7 +2374,8 @@ const device_t st506_xt_st11_m_device = {
     .available     = st11_m_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = st11_config
+    .config        = st11_config,
+    .short_name    = "ST-11M"
 };
 
 const device_t st506_xt_st11_r_device = {
@@ -2370,7 +2389,8 @@ const device_t st506_xt_st11_r_device = {
     .available     = st11_r_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = st11_config
+    .config        = st11_config,
+    .short_name    = "ST-11R"
 };
 
 const device_t st506_xt_wd1002a_wx1_device = {
@@ -2384,7 +2404,8 @@ const device_t st506_xt_wd1002a_wx1_device = {
     .available     = wd1002a_wx1_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_config
+    .config        = wd_config,
+    .short_name    = "WD1002A-WX1"
 };
 
 const device_t st506_xt_wd1002a_wx1_nobios_device = {
@@ -2398,7 +2419,8 @@ const device_t st506_xt_wd1002a_wx1_nobios_device = {
     .available     = wd1002a_wx1_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_nobios_config
+    .config        = wd_nobios_config,
+    .short_name    = "WD1002A-WX1"
 };
 
 const device_t st506_xt_wd1002a_27x_device = {
@@ -2412,7 +2434,8 @@ const device_t st506_xt_wd1002a_27x_device = {
     .available     = wd1002a_27x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_rll_config
+    .config        = wd_rll_config,
+    .short_name    = "WD1002A-27X"
 };
 
 const device_t st506_xt_wd1004a_wx1_device = {
@@ -2426,7 +2449,8 @@ const device_t st506_xt_wd1004a_wx1_device = {
     .available     = wd1004a_wx1_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd1004a_config
+    .config        = wd1004a_config,
+    .short_name    = "WD1004A-WX1"
 };
 
 const device_t st506_xt_wd1004_27x_device = {
@@ -2440,7 +2464,8 @@ const device_t st506_xt_wd1004_27x_device = {
     .available     = wd1004_27x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd1004_rll_config
+    .config        = wd1004_rll_config,
+    .short_name    = "WD1004-27X"
 };
 
 const device_t st506_xt_wd1004a_27x_device = {
@@ -2454,7 +2479,8 @@ const device_t st506_xt_wd1004a_27x_device = {
     .available     = wd1004a_27x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_rll_config
+    .config        = wd_rll_config,
+    .short_name    = "WD1004a-27X"
 };
 
 const device_t st506_xt_victor_v86p_device = {
@@ -2468,7 +2494,8 @@ const device_t st506_xt_victor_v86p_device = {
     .available     = victor_v86p_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Victor V86P"
 };
 
 const device_t st506_xt_toshiba_t1200_device = {
@@ -2482,5 +2509,6 @@ const device_t st506_xt_toshiba_t1200_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Toshiba T1200"
 };

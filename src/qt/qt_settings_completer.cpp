@@ -17,9 +17,13 @@
 #include <QMetaEnum>
 #include <QStringBuilder>
 #include <QComboBox>
+#include <QAbstractItemView>
+#include <QKeyEvent>
 #include <QCompleter>
 #include <QLineEdit>
 #include <QStandardItemModel>
+#include <QTimer>
+#include <QProxyStyle>
 #include <utility>
 #include "qt_settings_completer.hpp"
 #ifdef Q_OS_WINDOWS
@@ -27,8 +31,6 @@
 #endif
 
 extern "C" {
-#include "../cpu/cpu.h"
-
 #include <86box/86box.h>
 #include <86box/config.h>
 #include <86box/device.h>
@@ -39,8 +41,30 @@ extern "C" {
 bool
 SettingsCompleter::eventFilter(QObject *watched, QEvent *event)
 {
+    if ((completer != nullptr) && (watched == completer->popup()) && (event->type() == QEvent::KeyPress)) {
+        const int key = static_cast<QKeyEvent *>(event)->key();
+        if ((key == Qt::Key_Return) || (key == Qt::Key_Enter) || (key == Qt::Key_Tab)) {
+            const QModelIndex idx = completer->popup()->currentIndex();
+            if (!idx.isValid())
+                return false;
+
+            const int     sort_id = idx.data(Qt::UserRole + 1).toInt();
+            const QString name    = idx.data(Qt::UserRole + 2).toString();
+            completer->popup()->hide();
+            select(sort_id, name);
+            if (comboBoxMain && comboBoxMain->lineEdit())
+                comboBoxMain->lineEdit()->setText(comboBoxMain->currentText());
+            return true;
+        }
+        return false;
+    }
+
     if (watched == comboBoxMain) {
-        if (event->type() == QEvent::FocusOut) {
+        if (event->type() == QEvent::FocusIn)
+            flush();
+        else if (event->type() == QEvent::StyleChange)
+            updateSizePolicy();
+        else if (event->type() == QEvent::FocusOut && comboBoxMain->lineEdit()) {
             int     i    = comboBoxMain->currentIndex();
             QString name = comboBoxMain->model()->data(comboBoxMain->model()->index(i, 0), Qt::DisplayRole).toString();
             comboBoxMain->lineEdit()->setText(name);
@@ -51,13 +75,14 @@ SettingsCompleter::eventFilter(QObject *watched, QEvent *event)
 }
 
 SettingsCompleter::SettingsCompleter(QComboBox *cb, QComboBox *cbSort)
+    : QObject(cb)
 {
     comboBoxMain = cb;
     comboBoxSort = cbSort;
 
     comboBoxMain->setEditable(true);
-    completer = new QCompleter(comboBoxMain->lineEdit());
-    model     = new QStandardItemModel(completer);
+    completer = new QCompleter(this);
+    model     = new QStandardItemModel(this);
     completer->setModel(model);
     comboBoxMain->lineEdit()->setCompleter(completer);
     completer->setCompletionMode(QCompleter::PopupCompletion);
@@ -66,33 +91,68 @@ SettingsCompleter::SettingsCompleter(QComboBox *cb, QComboBox *cbSort)
     completer->setCaseSensitivity(Qt::CaseInsensitive);
     completer->setMaxVisibleItems(30);
     comboBoxMain->lineEdit()->setClearButtonEnabled(true);
+    horizontalSizePolicy = comboBoxMain->sizePolicy().horizontalPolicy();
+    updateSizePolicy();
     comboBoxMain->setFocusPolicy(Qt::StrongFocus);
     comboBoxMain->installEventFilter(this);
 
     connect(completer, QOverload<const QModelIndex &>::of(&QCompleter::activated), this, [this](const QModelIndex &idx) {
-        int  sort_id = idx.model()->data(idx, Qt::UserRole + 1).toInt();
-        auto name    = idx.model()->data(idx, Qt::UserRole + 2).toString();
-        if ((sort_id != -1) && (comboBoxSort != nullptr))  for (int i = 0; i < comboBoxSort->model()->rowCount(); i++) {
+        if (idx.isValid() && (idx.model() != nullptr))
+            select(idx.data(Qt::UserRole + 1).toInt(), idx.data(Qt::UserRole + 2).toString());
+    });
+
+    /* QCompleter hands a key press to the line edit before completing, and
+       the combo box can then select the item itself and rebuild this list,
+       leaving QCompleter with an index into rows that are gone. Accepting
+       an item by key is done here instead, before QCompleter sees it. */
+    completer->popup()->installEventFilter(this);
+}
+
+void
+SettingsCompleter::select(int sort_id, const QString &name)
+{
+    if (comboBoxMain == nullptr)
+        return;
+
+    if ((sort_id != -1) && (comboBoxSort != nullptr)) {
+        for (int i = 0; i < comboBoxSort->model()->rowCount(); i++) {
             if (comboBoxSort->model()->data(comboBoxSort->model()->index(i, 0), Qt::UserRole).toInt() == sort_id) {
                 comboBoxSort->setCurrentIndex(i);
-
-                for (int j = 0; j < comboBoxMain->model()->rowCount(); j++) {
-                    if (comboBoxMain->model()->data(comboBoxMain->model()->index(j, 0), Qt::DisplayRole).toString() == name) {
-                        comboBoxMain->setCurrentIndex(j);
-                        break;
-                    }
-                }
-                break;
-            }
-        } else  for (int i = 0; i < comboBoxMain->model()->rowCount(); i++) {
-            if (comboBoxMain->model()->data(comboBoxMain->model()->index(i, 0), Qt::DisplayRole).toString() == name) {
-                comboBoxMain->setCurrentIndex(i);
                 break;
             }
         }
-    });
+    }
 
-    rows = 0;
+    for (int i = 0; i < comboBoxMain->model()->rowCount(); i++) {
+        if (comboBoxMain->model()->data(comboBoxMain->model()->index(i, 0), Qt::DisplayRole).toString() == name) {
+            comboBoxMain->setCurrentIndex(i);
+            break;
+        }
+    }
+}
+
+void
+SettingsCompleter::updateSizePolicy()
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
+    const QStyle *style = comboBoxMain->style();
+    if (const auto *proxy = qobject_cast<const QProxyStyle *>(style))
+        style = proxy->baseStyle();
+
+    auto policy = comboBoxMain->sizePolicy();
+    policy.setHorizontalPolicy(!style->name().compare("windows11", Qt::CaseInsensitive)
+                                   ? QSizePolicy::MinimumExpanding : horizontalSizePolicy);
+    comboBoxMain->setSizePolicy(policy);
+#endif
+}
+
+SettingsCompleter::~SettingsCompleter()
+{
+    /* Hiding the completion popup can send focus events during teardown. */
+    if (comboBoxMain)
+        comboBoxMain->removeEventFilter(this);
+    delete completer;
+    qDeleteAll(pending);
 }
 
 void
@@ -109,9 +169,27 @@ SettingsCompleter::addRow(QString name, QString alias, int special, int id)
     QStandardItem *item = new QStandardItem(stored_alias);
     item->setData(id);
     item->setData(name, Qt::UserRole + 2);
-    model->appendRow(item);
 
-    rows++;
+    /* A page adds a whole list at a time: the rows are appended together
+       once it is done, rather than the completer reworking its matches
+       for each one. */
+    if (pending.isEmpty())
+        QTimer::singleShot(0, this, [this]() { flush(); });
+    pending.append(item);
+
+}
+
+void
+SettingsCompleter::flush()
+{
+    if (pending.isEmpty())
+        return;
+
+    /* Model signals can re-enter the event filter or rebuild the list.
+       Detach the batch before the model takes ownership of its items. */
+    QList<QStandardItem *> batch;
+    batch.swap(pending);
+    model->invisibleRootItem()->appendRows(batch);
 }
 
 void
@@ -120,6 +198,8 @@ SettingsCompleter::addMachine(int i, int j)
     addRow(machines[j].name, machines[j].name, 0, machine_types[machine_get_type(j)].id);
 
     int k = 0;
+    if (machines[j].aliases[k] == NULL)
+        return;
     while (machines[j].aliases[k][0] != 0x00) {
         addRow(machines[j].name, machines[j].aliases[k], 0, machine_types[machine_get_type(j)].id);
         k++;
@@ -159,11 +239,10 @@ SettingsCompleter::addDevice(const void *device, QString name)
 void
 SettingsCompleter::removeRows()
 {
-    if (rows > 0) {
-        auto removeRows = model->rowCount();
+    qDeleteAll(pending);
+    pending.clear();
 
-        model->removeRows(0, removeRows);
-
-        rows = 0;
-    }
+    /* Use the actual model state: removal signals can queue a new batch. */
+    if (model != nullptr)
+        model->removeRows(0, model->rowCount());
 }

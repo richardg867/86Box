@@ -504,11 +504,39 @@ voodoo_filterline_v2(voodoo_t *voodoo, uint8_t *fil, int column, uint16_t *src, 
     fil3[(column - 1) * 3 + 2] = voodoo->thefilter[fil[(column - 1) * 3 + 2]][((src[column] >> 11) & 31) << 3];
 }
 
+/* The frame on a primary display that is not an svga_t: the Voodoo sets the
+   monitor's size itself, and blits the lines voodoo_callback drew. */
+static void
+voodoo_doblit(voodoo_t *voodoo, int dirty)
+{
+    monitor_t *monitor = voodoo->monitor;
+    int        x_add   = monitor->mon_overscan_x >> 1;
+    int        y_add   = monitor->mon_overscan_y >> 1;
+
+    if ((voodoo->h_disp <= 0) || (voodoo->v_disp <= 0))
+        return;
+
+    if ((voodoo->h_disp != monitor->mon_xsize) || (voodoo->v_disp != monitor->mon_ysize) ||
+        video_force_resize_get_monitor(voodoo->monitor)) {
+        monitor->mon_xsize = voodoo->h_disp;
+        monitor->mon_ysize = voodoo->v_disp;
+        set_screen_size_monitor(voodoo->h_disp, voodoo->v_disp, voodoo->monitor);
+        if (video_force_resize_get_monitor(voodoo->monitor))
+            video_force_resize_set_monitor(0, voodoo->monitor);
+        dirty = 1;
+    }
+
+    if (dirty)
+        video_blit_memtoscreen_monitor(x_add, y_add, voodoo->h_disp, voodoo->v_disp, voodoo->monitor);
+    else
+        monitor->mon_renderedframes++;
+}
+
 void
 voodoo_callback(void *priv)
 {
     voodoo_t        *voodoo  = (voodoo_t *) priv;
-    const monitor_t *monitor = &monitors[voodoo->monitor_index];
+    const monitor_t *monitor = voodoo->monitor;
     int              v_y_add = (monitor->mon_overscan_y >> 1);
     int              v_x_add = (monitor->mon_overscan_x >> 1);
 
@@ -535,14 +563,14 @@ voodoo_callback(void *priv)
 
             if (draw_voodoo->dirty_line[draw_line]) {
                 uint32_t *p   = &monitor->target_buffer->line[voodoo->line + v_y_add][v_x_add];
-                uint16_t *src = (uint16_t *) &draw_voodoo->fb_mem[draw_voodoo->front_offset + draw_line * draw_voodoo->row_width];
+                uint16_t *src = (uint16_t *) &draw_voodoo->fb_mem[(draw_voodoo->front_offset + draw_line * draw_voodoo->row_width) & draw_voodoo->fb_mask];
                 int       x;
 
                 draw_voodoo->dirty_line[draw_line] = 0;
 
                 if (voodoo->line < voodoo->dirty_line_low) {
                     voodoo->dirty_line_low = voodoo->line;
-                    video_wait_for_buffer_monitor(voodoo->monitor_index);
+                    video_wait_for_buffer_monitor(voodoo->monitor);
                 }
                 if (voodoo->line > voodoo->dirty_line_high)
                     voodoo->dirty_line_high = voodoo->line;
@@ -643,7 +671,10 @@ skip_draw:
             }
             thread_release_mutex(voodoo->force_blit_mutex);
 
-            if (voodoo->dirty_line_high > voodoo->dirty_line_low || force_blit)
+            if (!voodoo->svga) {
+                if (voodoo->override)
+                    voodoo_doblit(voodoo, voodoo->dirty_line_high > voodoo->dirty_line_low || force_blit);
+            } else if (voodoo->dirty_line_high > voodoo->dirty_line_low || force_blit)
                 svga_doblit(voodoo->h_disp, voodoo->v_disp - 1, voodoo->svga);
             else if (voodoo->svga->override)
                 voodoo->svga->monitor->mon_renderedframes++;

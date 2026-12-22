@@ -36,6 +36,7 @@
 #include <86box/plat.h>
 #include <86box/video.h>
 #include <86box/vid_8514a.h>
+
 #include <86box/vid_8514a_device.h>
 #include <86box/vid_xga.h>
 #include <86box/vid_svga.h>
@@ -44,11 +45,7 @@
 #include <86box/vid_ati_mach8.h>
 #include "cpu.h"
 
-#ifdef CLAMP
-#    undef CLAMP
-#endif
-
-#define BIOS_MACH8_ROM_PATH  "roms/video/mach8/11301113140_4k.BIN"
+#define BIOS_MACH8_ROM_PATH  "roms/video/mach8/11301113140_ROM.BIN"
 
 /* Subsystem Status Register (42E8h) MONITORID field (bits 4-6) */
 #define MONITORID_8507 1 /* 001: IBM 8507 (1024x768) Monochrome */
@@ -77,17 +74,6 @@ ibm8514_log(void *priv, const char *format, ...)
 #else
 #    define ibm8514_log(priv, format, ...)
 #endif
-
-static int16_t
-CLAMP(int16_t in, int16_t min, int16_t max)
-{
-    if (in < min)
-        return min;
-    if (in > max)
-        return max;
-
-    return in;
-}
 
 #define SATURATE_B(val)     (((val) < 0) ? 0 : (((val) > 0xff) ? 0xff : (val)))
 #define SATURATE_W(val)     (((val) < 0) ? 0 : (((val) > 0xffff) ? 0xffff : (val)))
@@ -148,7 +134,6 @@ CLAMP(int16_t in, int16_t min, int16_t max)
                 dest_dat = ~0;                                                                         \
                 break;                                                                                 \
             case 0x03:                                                                                 \
-                dest_dat = dest_dat;                                                                   \
                 break;                                                                                 \
             case 0x04:                                                                                 \
                 dest_dat = ~src_dat;                                                                   \
@@ -262,10 +247,23 @@ CLAMP(int16_t in, int16_t min, int16_t max)
         }                                                                                                       \
     } else {                                                                                                    \
             dev->vram[((addr)) & (dev->vram_mask)]                = dat;                                        \
-            dev->changedvram[(((addr)) & (dev->vram_mask)) >> 12] = svga->monitor->mon_changeframecount;        \
+            dev->changedvram[(((addr)) & (dev->vram_mask)) >> 12] = ibm8514_changeframecount(svga);            \
     }
 
 int ibm8514_active = 0;
+
+/* Vertical blanking runs from the end of the active display to the end of
+   the frame, not just the one scanline where it starts: software that waits
+   for it before it draws or flips would otherwise miss it and draw while the
+   frame is on screen. */
+int
+ibm8514_in_vblank(svga_t *svga)
+{
+    const ibm8514_t *dev     = (ibm8514_t *) svga->dev8514;
+    const int        dispend = ATI_MACH32 ? svga->dispend : dev->dispend;
+
+    return dev->vc >= dispend;
+}
 
 int
 ibm8514_cpu_src(svga_t *svga)
@@ -309,6 +307,62 @@ ibm8514_accel_out_pixtrans(svga_t *svga, UNUSED(uint16_t port), uint32_t val, in
     int        cmd       = dev->accel.cmd >> 13;
 
     if (!dev->accel.cmd_back) {
+        /* Graphics Ultra (measured on a real card): monochrome host data in pixel mode (CMD bit 1
+           clear) takes one byte per pixel and only bit 4 - (X mod 4) of it. 16-bit transfers give
+           two bytes, low first when LSB_FIRST (bit 12) is set; 8-bit transfers use the low byte. */
+        if ((len == 2) && (pixcntl == 2) && (frgd_mix != 2) && (bkgd_mix != 2) &&
+            !(dev->accel.cmd & 0x02) && ((cmd == 1) || (cmd == 2))) {
+            uint8_t bytes[2];
+            int     nbytes = 1;
+
+            bytes[0] = val & 0xff;
+            if (dev->accel.cmd & 0x200) {
+                nbytes = 2;
+                if (dev->accel.cmd & 0x1000)
+                    bytes[1] = (val >> 8) & 0xff;
+                else {
+                    bytes[1] = bytes[0];
+                    bytes[0] = (val >> 8) & 0xff;
+                }
+            }
+            for (int i = 0; (i < nbytes) && !dev->accel.cmd_back; i++) {
+                int bit = (bytes[i] >> (4 - (dev->accel.cx & 3))) & 1;
+                ibm8514_accel_start(8, 1, bit ? 0xffffffff : 0x00000000, 0, svga, len);
+            }
+            return;
+        }
+
+        /* Graphics Ultra (measured on a real card): in planar mode (CMD bit 1 set) a 16-bit
+           rectangle takes one byte per aligned group of four pixels, bits 4 to 1, starting at bit
+           4 - (X mod 4). A row ending inside a group drops the rest of that byte. */
+        if ((len == 2) && (pixcntl == 2) && (frgd_mix != 2) && (bkgd_mix != 2) &&
+            (dev->accel.cmd & 0x02) && (dev->accel.cmd & 0x200) && (cmd == 2) && !(dev->accel.cmd & 0x08)) {
+            uint8_t  bytes[2];
+            uint16_t saved_cmd = dev->accel.cmd;
+
+            if (dev->accel.cmd & 0x1000) {
+                bytes[0] = val & 0xff;
+                bytes[1] = (val >> 8) & 0xff;
+            } else {
+                bytes[0] = (val >> 8) & 0xff;
+                bytes[1] = val & 0xff;
+            }
+            dev->accel.cmd &= ~0x02; /*one pixel per call*/
+            for (int i = 0; (i < 2) && !dev->accel.cmd_back; i++) {
+                do {
+                    int cy  = dev->accel.cy;
+                    int bit = (bytes[i] >> (4 - (dev->accel.cx & 3))) & 1;
+                    int end = ((dev->accel.cx & 3) == 3);
+
+                    ibm8514_accel_start(8, 1, bit ? 0xffffffff : 0x00000000, 0, svga, len);
+                    if (end || (dev->accel.cy != cy))
+                        break;
+                } while (!dev->accel.cmd_back);
+            }
+            dev->accel.cmd = saved_cmd;
+            return;
+        }
+
         if (len == 2) {
             /*Bus size*/
             if (dev->accel.cmd & 0x200) /*16-bit*/
@@ -553,30 +607,29 @@ ibm8514_accel_out_fifo(svga_t *svga, uint16_t port, uint32_t val, int len)
                 dev->accel.cur_x = val & 0x7ff;
             break;
 
+        /* The Bresenham steps and error term are 13-bit two's complement on the Mach8:
+           1FFEh is -2 (measured on a Graphics Ultra). Other chips keep 14 bits. */
         case 0x8ae8:
             if (len == 2) {
                 dev->accel.desty       = val & 0x7ff;
-                dev->accel.desty_axstp = val & 0x3fff;
-                if (val & 0x2000)
-                    dev->accel.desty_axstp |= ~0x1fff;
+                dev->accel.desty_axstp = !(ATI_GRAPHICS_ULTRA || ATI_8514A_ULTRA) ? ((val & 0x2000) ? (val | ~0x1fff) : (val & 0x1fff))
+                                         : ((val & 0x1000) ? (val | ~0x0fff) : (val & 0x0fff));
             }
             break;
 
         case 0x8ee8:
             if (len == 2) {
                 dev->accel.destx       = val & 0x7ff;
-                dev->accel.destx_distp = val & 0x3fff;
-                if (val & 0x2000)
-                    dev->accel.destx_distp |= ~0x1fff;
+                dev->accel.destx_distp = !(ATI_GRAPHICS_ULTRA || ATI_8514A_ULTRA) ? ((val & 0x2000) ? (val | ~0x1fff) : (val & 0x1fff))
+                                         : ((val & 0x1000) ? (val | ~0x0fff) : (val & 0x0fff));
             }
             break;
 
         case 0x92e8:
             if (len == 2) {
                 dev->test = val;
-                dev->accel.err_term = val & 0x3fff;
-                if (val & 0x2000)
-                    dev->accel.err_term |= ~0x1fff;
+                dev->accel.err_term = !(ATI_GRAPHICS_ULTRA || ATI_8514A_ULTRA) ? ((val & 0x2000) ? (val | ~0x1fff) : (val & 0x1fff))
+                                      : ((val & 0x1000) ? (val | ~0x0fff) : (val & 0x0fff));
             }
             break;
 
@@ -981,10 +1034,8 @@ ibm8514_accel_in(uint16_t port, svga_t *svga)
 
     switch (port) {
         case 0x2e8:
-            if (dev->vc == dev->dispend) {
-                if (dev->accel.advfunc_cntl & 0x04)
-                    temp |= 0x02;
-            }
+            if (ibm8514_in_vblank(svga))
+                temp |= 0x02;
 
             if (((dev->_8514pal[0].r + dev->_8514pal[0].g + dev->_8514pal[0].b) >= 0x4e) ||
                 (dev->_8514pal[0].r >= 0x26) || (dev->_8514pal[0].g >= 0x26) ||
@@ -1114,6 +1165,59 @@ ibm8514_short_stroke_start(int count, int cpu_input, uint32_t mix_dat, uint32_t 
     ibm8514_accel_start(count, cpu_input, mix_dat, cpu_dat, svga, len);
 }
 
+/* PIX_CNTL colour compare: TRUE protects the destination pixel, and planes disabled in
+   WRT_MASK take no part in the compare (Richter and Smith p. 246, Mach32 guide 8-36/8-46;
+   measured on a Graphics Ultra). */
+static int
+ibm8514_color_cmp(int mode, uint32_t dest, uint32_t cmp, uint32_t mask)
+{
+    dest &= mask;
+    cmp &= mask;
+
+    switch (mode) {
+        case 0x08: return 1;
+        case 0x10: return dest >= cmp;
+        case 0x18: return dest < cmp;
+        case 0x20: return dest != cmp;
+        case 0x28: return dest == cmp;
+        case 0x30: return dest <= cmp;
+        case 0x38: return dest > cmp;
+        default:   return 0;
+    }
+}
+
+/* Graphics Ultra (measured on a real card): DEST_CMP_FN also gates 8514/A commands,
+   and a pixel is kept if either compare is TRUE. Codes 08h-38h compare with COLOR_CMP as above; in
+   8 bpp codes 40h-78h are a nibble test (bit 4 low or high nibble, "0 or F", bit 3 the side kept)
+   that ignores WRT_MASK. */
+static int
+ibm8514_pixel_kept(ibm8514_t *dev, uint16_t ati_fn, int mode, uint32_t dest, uint32_t cmp, uint32_t mask)
+{
+    if (ibm8514_color_cmp(mode, dest, cmp, mask))
+        return 1;
+
+    if ((ati_fn & 0x40) && !dev->bpp) {
+        int nib  = (ati_fn & 0x10) ? (dest & 0x0f) : ((dest >> 4) & 0x0f);
+        int edge = (nib == 0x00) || (nib == 0x0f);
+        return (ati_fn & 0x08) ? edge : !edge;
+    }
+    return ibm8514_color_cmp(ati_fn & 0x38, dest, cmp, mask);
+}
+
+/* Width of one rectangle row, less one: the loops count SX down to 0. On the Graphics Ultra
+   LAST_PIXEL off (CMD bit 2) shortens every row by one pixel, and the CPU data with it
+   (TEST.COM sequence 1 ops 85-87 on the real card). */
+static int
+ibm8514_rect_width(ibm8514_t *dev)
+{
+    int w = dev->accel.maj_axis_pcnt & 0x7ff;
+
+    if ((dev->accel.cmd & 0x04) && w)
+        w--;
+
+    return w;
+}
+
 void
 ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat, svga_t *svga, UNUSED(int len))
 {
@@ -1122,6 +1226,8 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
     uint16_t   src_dat = 0;
     uint16_t   dest_dat;
     uint16_t   old_dest_dat;
+    int        poly_x = 0;
+    int        x_mask = 0x7ff;
     int        frgd_mix;
     int        bkgd_mix;
     int16_t    clip_t          = dev->accel.clip_top;
@@ -1132,6 +1238,9 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
     uint16_t   mix_mask        = dev->bpp ? 0x8000 : 0x80;
     uint16_t   compare         = dev->accel.color_cmp;
     int        compare_mode    = dev->accel.multifunc[0x0a] & 0x38;
+    /* The Mach8 state is svga->ext8514 on the 8514/A add-on and the SVGA's own priv on the Graphics Ultra. */
+    mach_t    *ati_mach        = (ATI_GRAPHICS_ULTRA || ATI_MACH32) ? (mach_t *) (svga->ext8514 ? svga->ext8514 : svga->priv) : NULL;
+    uint16_t   ati_cmp_fn      = ati_mach ? ati_mach->accel.dest_cmp_fn : 0;
     int        cmd             = dev->accel.cmd >> 13;
     uint16_t   wrt_mask        = dev->accel.wrt_mask;
     uint16_t   rd_mask         = dev->accel.rd_mask;
@@ -1141,7 +1250,6 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
     uint32_t   old_mix_dat;
     int        and3            = dev->accel.cur_x & 3;
     int        and3_blt        = dev->accel.destx & 3;
-    int        poly_src;
 
     if (!dev->bpp) {
         compare &= 0xff;
@@ -1175,6 +1283,13 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
     }
 
     if (pixcntl == 1) {
+        /* Graphics Ultra (measured on a real card) and Richter and Smith: PATTERN_L
+           (index 8) holds the LEFT four pixels of the eight, bit 4 leftmost. The
+           mapping below takes index 9 first, so present the two the other way round. */
+        uint16_t patt_l = dev->accel.multifunc[8];
+        uint16_t patt_h = dev->accel.multifunc[9];
+        dev->accel.multifunc[8] = patt_h;
+        dev->accel.multifunc[9] = patt_l;
         mix_dat = 0;
         if (cmd == 6) {
             if (and3_blt == 3) {
@@ -1323,16 +1438,23 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                     mix_dat |= 0x80;
             }
         }
+        dev->accel.multifunc[8] = patt_l;
+        dev->accel.multifunc[9] = patt_h;
     }
 
     old_mix_dat = mix_dat;
 
-    ibm8514_log(dev->log, "CMD=%d, full=%04x, pixcntl=%d, filling=%02x, ssvdraw=%02x, rw=%d, curx=%d, cury=%d.\n", cmd, dev->accel.cmd, pixcntl, dev->accel.multifunc[0x0a] & 0x06, dev->accel.ssv_draw, dev->accel.cmd & 0x01, dev->accel.cur_x, dev->accel.cur_y);
+    if (cmd == 6)
+        ibm8514_log(dev->log,"CMD=%d, cmdflags=%04x, pixcntl=%d, filling=%02x, ssvdraw=%02x, rw=%d, curx=%d, cury=%d, destx=%d, desty=%d.\n", cmd, dev->accel.cmd, pixcntl, dev->accel.multifunc[0x0a] & 0x06, dev->accel.ssv_draw, dev->accel.cmd & 0x01, dev->accel.cur_x, dev->accel.cur_y, dev->accel.destx, dev->accel.desty);
+    else
+        ibm8514_log(dev->log,"CMD=%d, cmdflags=%04x, pixcntl=%d, filling=%02x, ssvdraw=%02x, rw=%d, curx=%d, cury=%d.\n", cmd, dev->accel.cmd, pixcntl, dev->accel.multifunc[0x0a] & 0x06, dev->accel.ssv_draw, dev->accel.cmd & 0x01, dev->accel.cur_x, dev->accel.cur_y);
 
     /*Bit 4 of the Command register is the draw yes bit, which enables writing to memory/reading from memory when enabled.
       When this bit is disabled, no writing to memory/reading from memory is allowed. (This bit is almost meaningless on
       the NOP command)*/
     switch (cmd) {
+        /* Lines and short strokes add X to the row address as an 11-bit unsigned value, so
+           X = -1 adds 2047: on a 1024 pitch that is X 1023 of the next row, not of the row above. */
         case 0: /*NOP (Short Stroke Vectors)*/
             if (dev->accel.ssv_state == 0)
                 break;
@@ -1363,23 +1485,17 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                     break;
                             }
 
-                            READ((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                            READ((dev->accel.cy * dev->pitch) + (dev->accel.cx & 0x7ff), dest_dat);
 
-                            if ((compare_mode == 0) ||
-                                ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                ((compare_mode == 0x38) && (dest_dat > compare))) {
+                            if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                 old_dest_dat = dest_dat;
                                 MIX(mix_dat & mix_mask, dest_dat, src_dat);
                                 dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
                                 if (dev->accel.ssv_draw) {
                                     if ((dev->accel.cmd & 0x04) && dev->accel.ssv_len) {
-                                        WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                        WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & 0x7ff), dest_dat);
                                     } else if (!(dev->accel.cmd & 0x04)) {
-                                        WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                        WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & 0x7ff), dest_dat);
                                     }
                                 }
                             }
@@ -1465,24 +1581,18 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                     break;
                             }
 
-                            READ((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                            READ((dev->accel.cy * dev->pitch) + (dev->accel.cx & 0x7ff), dest_dat);
 
-                            if ((compare_mode == 0) ||
-                                ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                ((compare_mode == 0x38) && (dest_dat > compare))) {
+                            if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                 old_dest_dat = dest_dat;
                                 MIX(mix_dat & mix_mask, dest_dat, src_dat);
                                 dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
 
                                 if (dev->accel.ssv_draw) {
                                     if ((dev->accel.cmd & 0x04) && dev->accel.ssv_len) {
-                                        WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                        WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & 0x7ff), dest_dat);
                                     } else if (!(dev->accel.cmd & 0x04)) {
-                                        WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                        WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & 0x7ff), dest_dat);
                                     }
                                 }
                             }
@@ -1543,7 +1653,11 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
             dev->accel.cur_y = dev->accel.cy;
             break;
 
+        /* On the Graphics Ultra a Bresenham line steps diagonally while the error term is not
+           negative (measured on a real card); the comparison with MAJ_AXIS_PCNT is kept for the other chips. */
         case 1: /*Draw line*/
+            /*At the Graphics Ultra's 8514/A-compatible pitch X wraps modulo 1024 (ATI guide pp. 8-21, 8-22).*/
+            x_mask = dev->accel.x_wrap ? 0x3ff : 0x7ff;
             if (!cpu_input) {
                 dev->accel.x_count = 0;
 
@@ -1753,15 +1867,9 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                     break;
                             }
 
-                            READ((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                            READ((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
 
-                            if ((compare_mode == 0) ||
-                                ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                ((compare_mode == 0x38) && (dest_dat > compare))) {
+                            if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                 old_dest_dat = dest_dat;
                                 MIX(mix_dat & ((dev->accel.cmd & 0x02) ? 0x01 : mix_mask), dest_dat, src_dat);
                                 dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
@@ -1769,24 +1877,24 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                     if (!(dev->accel.cmd & 0x1000)) {
                                         if (dev->accel.x_count >= and3) {
                                             if ((dev->accel.cmd & 0x04) && dev->accel.sy) {
-                                                WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                                WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
                                             } else if (!(dev->accel.cmd & 0x04)) {
-                                                WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                                WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
                                             }
                                         }
                                     } else {
                                         if ((dev->accel.cmd & 0x04) && dev->accel.sy) {
-                                            WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                            WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
                                         } else if (!(dev->accel.cmd & 0x04)) {
-                                            WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                            WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
                                         }
                                     }
                                 } else {
                                     if (ibm8514_cpu_src(svga) || !cpu_input) {
                                         if ((dev->accel.cmd & 0x04) && dev->accel.sy) {
-                                            WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                            WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
                                         } else if (!(dev->accel.cmd & 0x04)) {
-                                            WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                            WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
                                         }
                                     }
                                 }
@@ -1800,10 +1908,8 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                 dev->fifo_idx = 0;
                             }
                             dev->accel.cmd_back = 1;
-                            if (!cpu_input) {
-                                dev->accel.cur_x = dev->accel.cx;
-                                dev->accel.cur_y = dev->accel.cy;
-                            }
+                            dev->accel.cur_x = dev->accel.cx;
+                            dev->accel.cur_y = dev->accel.cy;
                             break;
                         }
 
@@ -1855,6 +1961,18 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                         }
                         dev->accel.sy--;
                         dev->accel.x_count++;
+
+                        /* Graphics Ultra: with LAST_PIXEL off the final point is not drawn, so a
+                           CPU-fed line ends once the last drawn pixel is done, without data for it. */
+                        if (cpu_input && !dev->accel.sy && (dev->accel.cmd & 0x04)) {
+                            dev->force_busy = 0;
+                            dev->force_busy2 = 0;
+                            dev->fifo_idx = 0;
+                            dev->accel.cmd_back = 1;
+                            dev->accel.cur_x = dev->accel.cx;
+                            dev->accel.cur_y = dev->accel.cy;
+                            break;
+                        }
                     }
                 }
             } else { /*Bresenham Line*/
@@ -1871,7 +1989,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                             (dev->accel.cy <= clip_b)) {
                             dev->subsys_stat |= INT_GE_BSY;
                             if (ibm8514_cpu_dest(svga)) {
-                                READ((dev->accel.cy * dev->pitch) + dev->accel.cx, src_dat);
+                                READ((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), src_dat);
                             } else
                                 switch ((mix_dat & 0x01) ? frgd_mix : bkgd_mix) {
                                     case 0:
@@ -1891,22 +2009,16 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         break;
                                 }
 
-                            READ((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                            READ((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
 
-                            if ((compare_mode == 0) ||
-                                ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                ((compare_mode == 0x38) && (dest_dat > compare))) {
+                            if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                 old_dest_dat = dest_dat;
                                 MIX(mix_dat & 0x01, dest_dat, src_dat);
                                 dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
                                 if ((dev->accel.cmd & 0x04) && dev->accel.sy) {
-                                    WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                    WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
                                 } else if (!(dev->accel.cmd & 0x04)) {
-                                    WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                    WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
                                 }
                             }
                         }
@@ -1934,7 +2046,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                             else
                                 dev->accel.cy--;
 
-                            if (dev->accel.err_term >= dev->accel.maj_axis_pcnt) {
+                            if (dev->accel.err_term >= 0) {
                                 dev->accel.err_term += dev->accel.destx_distp;
                                 if (dev->accel.cmd & 0x20)
                                     dev->accel.cx++;
@@ -1948,7 +2060,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                             else
                                 dev->accel.cx--;
 
-                            if (dev->accel.err_term >= dev->accel.maj_axis_pcnt) {
+                            if (dev->accel.err_term >= 0) {
                                 dev->accel.err_term += dev->accel.destx_distp;
                                 if (dev->accel.cmd & 0x80)
                                     dev->accel.cy++;
@@ -1986,19 +2098,13 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         break;
                                 }
 
-                                READ((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                READ((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
 
-                                if ((compare_mode == 0) ||
-                                    ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                    ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                    ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                    ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                    ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                    ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                     old_dest_dat = dest_dat;
                                     MIX(mix_dat & mix_mask, dest_dat, src_dat);
                                     dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                    WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                                    WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx & x_mask), dest_dat);
                                 }
                             }
                         }
@@ -2030,7 +2136,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                             else
                                 dev->accel.cy--;
 
-                            if (dev->accel.err_term >= dev->accel.maj_axis_pcnt) {
+                            if (dev->accel.err_term >= 0) {
                                 dev->accel.err_term += dev->accel.destx_distp;
                                 if (dev->accel.cmd & 0x20)
                                     dev->accel.cx++;
@@ -2044,7 +2150,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                             else
                                 dev->accel.cx--;
 
-                            if (dev->accel.err_term >= dev->accel.maj_axis_pcnt) {
+                            if (dev->accel.err_term >= 0) {
                                 dev->accel.err_term += dev->accel.destx_distp;
                                 if (dev->accel.cmd & 0x80)
                                     dev->accel.cy++;
@@ -2063,6 +2169,172 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
         case 2: /*Rectangle fill (X direction)*/
         case 3: /*Rectangle fill (Y direction)*/
         case 4: /*Rectangle fill (Y direction using nibbles)*/
+            /*At the Graphics Ultra's 8514/A-compatible pitch X wraps modulo 1024 (ATI guide pp. 8-21, 8-22;
+              measured on a real card).*/
+            x_mask = dev->accel.x_wrap ? 0x3ff : -1;
+            /* Graphics Ultra, command 3 (TEST.COM sequence 1 op 91 on the real card): the major axis runs DOWN
+               each column (MAJ_AXIS_PCNT, less one with LAST_PIXEL off), then the next column, MIN_AXIS + 1
+               columns. With CPU data each word carries two pixels in this mode. */
+            /* Graphics Ultra, command 4 (measured on a real card): the rectangle (MAJ+1 wide and MIN+1 tall,
+               as Windows 3.1's 8514.DRV programs it; LAST_PIXEL ignored) is cut into 4-pixel columns aligned to X mod 4. Each data byte fills one
+               row of one column; the first column runs one way in Y, the next the other way. CMD bit 9
+               (16-bit data) set: two bytes per word, MSB first unless bit 12 (LSB first) is set;
+               clear: the low byte only. */
+            if (cmd == 4) {
+                int xstep = (dev->accel.cmd & 0x20) ? 1 : -1;
+                int nbytes;
+                if (!cpu_input) {
+                    dev->accel.cx = dev->accel.cur_x;
+                    if (dev->accel.cur_x >= 0x600)
+                        dev->accel.cx |= ~0x5ff;
+                    dev->accel.cy = dev->accel.cur_y;
+                    if (dev->accel.cur_y >= 0x600)
+                        dev->accel.cy |= ~0x5ff;
+                    dev->accel.dx = dev->accel.cx;                                  /*first pixel X*/
+                    dev->accel.dy = dev->accel.cy;                                  /*first row*/
+                    dev->accel.cx = dev->accel.dx + xstep * (dev->accel.maj_axis_pcnt & 0x7ff); /*last pixel X*/
+                    dev->accel.sx = dev->accel.dx & ~3;                             /*current nibble column*/
+                    if (xstep < 0)
+                        dev->accel.sx = dev->accel.dx | 3;
+                    dev->accel.sy = 0;                                              /*row within the column*/
+                    dev->accel.x_count = 0;                                         /*column number*/
+                    dev->accel.output = dev->accel.output2 = dev->accel.output3 = 0;
+                    dev->accel.input = dev->accel.input2 = dev->accel.input3 = 0;
+                    if (ibm8514_cpu_src(svga)) {
+                        dev->force_busy = 1;
+                        dev->force_busy2 = 1;
+                        dev->data_available  = 0;
+                        dev->data_available2 = 0;
+                        return; /*Wait for data from CPU*/
+                    }
+                    nbytes = 0x7fffffff;
+                } else
+                    nbytes = (dev->accel.cmd & 0x200) ? 2 : 1;
+
+                {
+                    int rows = (dev->accel.multifunc[0] & 0x7ff) + 1;
+                    int xlo  = (xstep > 0) ? dev->accel.dx : dev->accel.cx;
+                    int xhi  = (xstep > 0) ? dev->accel.cx : dev->accel.dx;
+                    int k    = 0;
+                    while (nbytes--) {
+                        int ydir = (dev->accel.cmd & 0x80) ? 1 : -1; /*the first column runs this way from CUR_Y*/
+                        int y    = (dev->accel.x_count & 1) ? (dev->accel.dy + ydir * (rows - 1 - dev->accel.sy)) : (dev->accel.dy + ydir * dev->accel.sy);
+                        int nx0  = dev->accel.sx & ~3;
+                        uint16_t byte;
+                        if (!cpu_input)
+                            byte = frgd_color;
+                        else if (dev->accel.cmd & 0x200)
+                            byte = ((dev->accel.cmd & 0x1000) ? (k++ ? (cpu_dat >> 8) : cpu_dat) : (k++ ? cpu_dat : (cpu_dat >> 8))) & 0xff;
+                        else
+                            byte = cpu_dat & 0xff;
+                        for (int x = nx0; x < nx0 + 4; x++) {
+                            if ((x < xlo) || (x > xhi))
+                                continue;
+                            if ((x >= clip_l) && (x <= clip_r) && (y >= clip_t) && (y <= clip_b)) {
+                                switch ((mix_dat & mix_mask) ? frgd_mix : bkgd_mix) {
+                                    case 0:
+                                        src_dat = bkgd_color;
+                                        break;
+                                    case 1:
+                                        src_dat = frgd_color;
+                                        break;
+                                    case 2:
+                                        src_dat = byte;
+                                        break;
+                                    default:
+                                        src_dat = 0;
+                                        break;
+                                }
+                                READ((y * dev->pitch) + x, dest_dat);
+                                old_dest_dat = dest_dat;
+                                MIX(mix_dat & mix_mask, dest_dat, src_dat);
+                                dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
+                                WRITE((y * dev->pitch) + x, dest_dat);
+                            }
+                        }
+                        if (++dev->accel.sy >= rows) {
+                            dev->accel.sy = 0;
+                            dev->accel.x_count++;
+                            dev->accel.sx += 4 * xstep;
+                            if (((xstep > 0) && ((dev->accel.sx & ~3) > xhi)) || ((xstep < 0) && ((dev->accel.sx | 3) < xlo))) {
+                                dev->force_busy = 0;
+                                dev->force_busy2 = 0;
+                                dev->fifo_idx = 0;
+                                dev->accel.cmd_back = 1;
+                                return;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            if (cmd == 3) {
+                if (!cpu_input) {
+                    dev->accel.cx = dev->accel.cur_x;
+                    if (dev->accel.cur_x >= 0x600)
+                        dev->accel.cx |= ~0x5ff;
+                    dev->accel.cy = dev->accel.cur_y;
+                    if (dev->accel.cur_y >= 0x600)
+                        dev->accel.cy |= ~0x5ff;
+                    dev->accel.dy = dev->accel.cy;                      /*top of each column*/
+                    dev->accel.sx = ibm8514_rect_width(dev);            /*pixels left in this column, less one*/
+                    dev->accel.sy = dev->accel.multifunc[0] & 0x7ff;    /*columns left, less one*/
+                    dev->accel.output = dev->accel.output2 = dev->accel.output3 = 0;
+                    dev->accel.input = dev->accel.input2 = dev->accel.input3 = 0;
+                    if (ibm8514_cpu_src(svga)) {
+                        dev->force_busy = 1;
+                        dev->force_busy2 = 1;
+                        dev->data_available  = 0;
+                        dev->data_available2 = 0;
+                        return; /*Wait for data from CPU*/
+                    }
+                    count = 0x7fffffff;
+                } else
+                    count = (dev->accel.cmd & 0x200) ? 2 : 1;
+
+                while (count-- && (dev->accel.sy >= 0)) {
+                    if ((dev->accel.cx >= clip_l) && (dev->accel.cx <= clip_r) &&
+                        (dev->accel.cy >= clip_t) && (dev->accel.cy <= clip_b)) {
+                        switch ((mix_dat & mix_mask) ? frgd_mix : bkgd_mix) {
+                            case 0:
+                                src_dat = bkgd_color;
+                                break;
+                            case 1:
+                                src_dat = frgd_color;
+                                break;
+                            case 2:
+                                src_dat = cpu_dat & 0xff;
+                                break;
+                            default:
+                                src_dat = 0;
+                                break;
+                        }
+                        READ((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                        old_dest_dat = dest_dat;
+                        MIX(mix_dat & mix_mask, dest_dat, src_dat);
+                        dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
+                        WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
+                    }
+                    mix_dat <<= 1;
+                    mix_dat |= 1;
+                    cpu_dat >>= 8;
+
+                    dev->accel.cy += (dev->accel.cmd & 0x80) ? 1 : -1;
+                    if (--dev->accel.sx < 0) {
+                        dev->accel.sx = ibm8514_rect_width(dev);
+                        dev->accel.cy = dev->accel.dy;
+                        dev->accel.cx += (dev->accel.cmd & 0x20) ? 1 : -1;
+                        if (--dev->accel.sy < 0) {
+                            dev->force_busy = 0;
+                            dev->force_busy2 = 0;
+                            dev->fifo_idx = 0;
+                            dev->accel.cmd_back = 1;
+                            return;
+                        }
+                    }
+                }
+                break;
+            }
             if (!cpu_input) {
                 dev->accel.x_count = 0;
                 dev->accel.output = 0;
@@ -2081,7 +2353,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                 if (dev->accel.cur_y >= 0x600)
                     dev->accel.cy |= ~0x5ff;
 
-                dev->accel.sx = dev->accel.maj_axis_pcnt & 0x7ff;
+                dev->accel.sx = ibm8514_rect_width(dev);
                 dev->accel.sy = dev->accel.multifunc[0] & 0x7ff;
 
                 ibm8514_log(dev->log,"CMD=%d, full=%04x, curx=%d, cury=%d, pixcntl=%x, frgdsel=%d, bkgdsel=%d, frgdmix=%02x, bkgdmix=%02x.\n",
@@ -2089,16 +2361,13 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
 
                 dev->accel.dest = dev->accel.ge_offset + (dev->accel.cy * dev->pitch);
 
-                if (cmd == 4)
-                    dev->accel.cmd |= 0x02;
-                else if (cmd == 3)
-                    dev->accel.cmd &= ~0x02;
-
                 if (ibm8514_cpu_src(svga)) {
                     if (dev->accel.cmd & 0x02) {
                         if (!(dev->accel.cmd & 0x1000)) {
                             if (!(dev->accel.cmd & 0x08)) {
-                                if (and3) {
+                                /* Graphics Ultra: ibm8514_accel_out_pixtrans places 16-bit planar data itself. */
+                                if (and3 && !((dev->accel.cmd & 0x200) && (pixcntl == 2) &&
+                                              (frgd_mix != 2) && (bkgd_mix != 2))) {
                                     if (dev->accel.cmd & 0x20)
                                         dev->accel.cx -= and3;
                                     else
@@ -2188,7 +2457,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
 
             ibm8514_log(dev->log,"Rectangle %d: flags=%04x, odd=%d, c(%d,%d), frgdmix=%d, bkgdmix=%d, xcount=%d, and3=%d, len(%d,%d), CURX=%d, Width=%d, pixcntl=%d, mix_dat=%08x, count=%d, cpu_data=%08x, cpu_input=%d.\n", cmd, dev->accel.cmd, dev->accel.input, dev->accel.cx, dev->accel.cy, frgd_mix, bkgd_mix, dev->accel.x_count, and3, dev->accel.sx, dev->accel.sy, dev->accel.cur_x, dev->accel.maj_axis_pcnt, pixcntl, mix_dat, count, cpu_dat, cpu_input);
 
-            if (dev->accel.cmd & 0x08) { /*Vectored Rectangle*/
+            if ((dev->accel.cmd & 0x08) && !(dev->accel.multifunc[0x0a] & 0x04)) { /*Vectored Rectangle*/
                 if (cpu_input) {
                     while (count-- && (dev->accel.sy >= 0)) {
                         if ((dev->accel.cx >= clip_l) &&
@@ -2216,40 +2485,22 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         break;
                                 }
 
-                                READ(dev->accel.dest + dev->accel.cx, dest_dat);
+                                READ(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
 
-                                if ((compare_mode == 0) ||
-                                    ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                    ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                    ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                    ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                    ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                    ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                     old_dest_dat = dest_dat;
                                     MIX(mix_dat & ((dev->accel.cmd & 0x02) ? 0x01 : mix_mask), dest_dat, src_dat);
                                     dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
                                     if (dev->accel.cmd & 0x02) {
                                         if (dev->accel.cmd & 0x1000) {
-                                            if ((dev->accel.cmd & 0x04) && dev->accel.sx) {
-                                                WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                            } else if (!(dev->accel.cmd & 0x04)) {
-                                                WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                            }
+                                            WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                         } else {
                                             if (dev->accel.x_count >= and3) {
-                                                if ((dev->accel.cmd & 0x04) && dev->accel.sx) {
-                                                    WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                                } else if (!(dev->accel.cmd & 0x04)) {
-                                                    WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                                }
+                                                WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                             }
                                         }
                                     } else {
-                                        if ((dev->accel.cmd & 0x04) && dev->accel.sx) {
-                                            WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                        } else if (!(dev->accel.cmd & 0x04)) {
-                                            WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                        }
+                                        WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                     }
                                 }
                             }
@@ -2296,12 +2547,16 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                 dev->accel.x_count++;
                         }
                         if (dev->accel.sx < 0) {
-                            dev->accel.sx = dev->accel.maj_axis_pcnt & 0x7ff;
+                            dev->accel.sx = ibm8514_rect_width(dev);
                             dev->accel.x_count = 0;
                             if (dev->accel.output2)
                                 dev->accel.sx += and3;
 
-                            if (dev->accel.cmd & 0x20)
+                            /* Graphics Ultra (measured on a real card): direction 0 draws rows in +X and steps up. */
+                            if (!(dev->accel.cmd & 0xe0)) {
+                                dev->accel.cx -= (dev->accel.sx + 1);
+                                dev->accel.cy--;
+                            } else if (dev->accel.cmd & 0x20)
                                 dev->accel.cx -= (dev->accel.sx + 1);
                             else
                                 dev->accel.cx += (dev->accel.sx + 1);
@@ -2373,40 +2628,22 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         break;
                                 }
 
-                                READ(dev->accel.dest + dev->accel.cx, dest_dat);
+                                READ(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
 
-                                if ((compare_mode == 0) ||
-                                    ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                    ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                    ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                    ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                    ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                    ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                     old_dest_dat = dest_dat;
                                     MIX(mix_dat & ((dev->accel.cmd & 0x02) ? 0x01 : mix_mask), dest_dat, src_dat);
                                     dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
                                     if (dev->accel.cmd & 0x02) {
                                         if (dev->accel.cmd & 0x1000) {
-                                            if ((dev->accel.cmd & 0x04) && dev->accel.sx) {
-                                                WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                            } else if (!(dev->accel.cmd & 0x04)) {
-                                                WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                            }
+                                            WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                         } else {
                                             if (dev->accel.x_count >= and3) {
-                                                if ((dev->accel.cmd & 0x04) && dev->accel.sx) {
-                                                    WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                                } else if (!(dev->accel.cmd & 0x04)) {
-                                                    WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                                }
+                                                WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                             }
                                         }
                                     } else {
-                                        if ((dev->accel.cmd & 0x04) && dev->accel.sx) {
-                                            WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                        } else if (!(dev->accel.cmd & 0x04)) {
-                                            WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
-                                        }
+                                        WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                     }
                                 }
                             }
@@ -2435,7 +2672,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                         }
 
                         if (dev->accel.sx < 0) {
-                            dev->accel.sx = dev->accel.maj_axis_pcnt & 0x7ff;
+                            dev->accel.sx = ibm8514_rect_width(dev);
                             dev->accel.x_count = 0;
                             if (dev->accel.input)
                                 dev->accel.odd_in = 1;
@@ -2469,6 +2706,8 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                 } else {
                     if (pixcntl == 1) {
                         if (dev->accel.cmd & 0x40) {
+                            uint32_t patt_row_mix = mix_dat;
+patt_row:
                             count = (dev->accel.maj_axis_pcnt & 0x7ff) + 1;
                             dev->accel.temp_cnt = 8;
                             while (count-- && dev->accel.sy >= 0) {
@@ -2497,19 +2736,13 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                             break;
                                     }
 
-                                    READ(dev->accel.dest + dev->accel.cx, dest_dat);
+                                    READ(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
 
-                                    if ((compare_mode == 0) ||
-                                        ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                        ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                        ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                        ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                        ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                        ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                    if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                         old_dest_dat = dest_dat;
                                         MIX(mix_dat & mix_mask, dest_dat, src_dat);
                                         dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                        WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
+                                        WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                     }
                                 }
 
@@ -2526,7 +2759,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
 
                                 dev->accel.sx--;
                                 if (dev->accel.sx < 0) {
-                                    dev->accel.sx = dev->accel.maj_axis_pcnt & 0x7ff;
+                                    dev->accel.sx = ibm8514_rect_width(dev);
 
                                     if (dev->accel.cmd & 0x20) {
                                         dev->accel.cx -= (dev->accel.sx + 1);
@@ -2545,6 +2778,11 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                     if (dev->accel.sy < 0) {
                                         dev->fifo_idx = 0;
                                         dev->accel.cmd_back = 1;
+                                    }
+                                    if (!cpu_input && (dev->accel.sy >= 0)) {
+                                        /* No CPU data paces this fill: go on to the next row. */
+                                        mix_dat = patt_row_mix;
+                                        goto patt_row;
                                     }
                                     return;
                                 }
@@ -2577,19 +2815,13 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                             break;
                                     }
 
-                                    READ(dev->accel.dest + dev->accel.cx, dest_dat);
+                                    READ(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
 
-                                    if ((compare_mode == 0) ||
-                                        ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                        ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                        ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                        ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                        ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                        ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                    if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                         old_dest_dat = dest_dat;
                                         MIX(mix_dat & 0x01, dest_dat, src_dat);
                                         dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                        WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
+                                        WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                     }
                                 }
 
@@ -2603,7 +2835,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
 
                                 dev->accel.sx--;
                                 if (dev->accel.sx < 0) {
-                                    dev->accel.sx = dev->accel.maj_axis_pcnt & 0x7ff;
+                                    dev->accel.sx = ibm8514_rect_width(dev);
 
                                     if (dev->accel.cmd & 0x20) {
                                         dev->accel.cx -= (dev->accel.sx + 1);
@@ -2631,7 +2863,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                 }
                             }
                         }
-                    } else if ((dev->accel.multifunc[0x0a] & 0x06) == 0x04) { /*Polygon Draw Type A*/
+                    } else if (((dev->accel.multifunc[0x0a] & 0x06) == 0x04) || ((ATI_8514A_ULTRA || ATI_GRAPHICS_ULTRA || ATI_MACH32) && ((dev->accel.multifunc[0x0a] & 0x06) == 0x06))) { /*Polygon Draw Type A, or B on the Graphics Ultra*/
                         ibm8514_log(dev->log,"Polygon Draw Type A: Clipping: L=%d, R=%d, T=%d, B=%d, C(%d,%d), sx=%d, sy=%d.\n", clip_l, clip_r, clip_t, clip_b, dev->accel.cx, dev->accel.cy, dev->accel.sx, dev->accel.sy);
                         while (count-- && (dev->accel.sy >= 0)) {
                             if ((dev->accel.cx >= clip_l) &&
@@ -2655,49 +2887,29 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         break;
                                 }
 
-                                READ(dev->accel.dest + dev->accel.cx, poly_src);
-                                if ((poly_src & rd_mask_polygon) == rd_mask_polygon)
-                                    dev->accel.fill_state ^= 1;
-
-                                READ(dev->accel.dest + dev->accel.cx, dest_dat);
-
+                                /* Graphics Ultra (measured on a real card): a pixel with every outline-mask bit set is a
+                                   boundary; it flips inside/outside and is always filled. Other pixels are filled
+                                   while inside. Type A outlines on RD_MASK and every pixel then loses its RD_MASK
+                                   planes; type B (PIX_CNTL bit 1) outlines on WRT_MASK and clears nothing. */
+                                int type_b  = dev->accel.multifunc[0x0a] & 0x02;
+                                int outline = type_b ? (wrt_mask & 0xff) : rd_mask_polygon;
+                                int boundary;
+                                int filled;
+                                READ(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                 old_dest_dat = dest_dat;
-                                if (dev->accel.fill_state) {
-                                    if (rd_mask_polygon & 0x01) {
-                                        if (wrt_mask & 0x01) {
-                                            dest_dat &= ~(rd_mask_polygon & wrt_mask); /*Fill State On, Write Mask 1, Read Mask 1.*/
-                                            dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                        }
-                                    } else {
-                                        if (wrt_mask & 0x01) {
-                                            MIX(mix_dat & mix_mask, dest_dat, src_dat);
-                                            dest_dat &= ~rd_mask_polygon; /*Fill State On, Write Mask 1, Read Mask 0.*/
-                                            dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                        }
-                                    }
-                                } else {
-                                    if (rd_mask_polygon & 0x01) {
-                                        if (wrt_mask & 0x01) {
-                                            dest_dat &= ~(rd_mask_polygon & wrt_mask); /*Fill State Off, Write Mask 1, Read Mask 1.*/
-                                            dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                        }
-                                    } else {
-                                        if (wrt_mask & 0x01) {
-                                            dest_dat &= ~rd_mask_polygon; /*Fill State Off, Write Mask 1, Read Mask 0.*/
-                                            dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                        }
-                                    }
-                                }
+                                boundary = ((dest_dat & outline) == outline);
+                                filled   = boundary || dev->accel.fill_state;
+                                if (boundary)
+                                    dev->accel.fill_state ^= 1;
+                                if (filled)
+                                    MIX(mix_dat & mix_mask, dest_dat, src_dat);
+                                if (!type_b)
+                                    dest_dat &= ~rd_mask_polygon;
 
-                                if ((compare_mode == 0) ||
-                                    ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                    ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                    ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                    ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                    ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                    ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
+                                if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                     ibm8514_log(dev->log,"Results c(%d,%d):rdmask=%02x, wrtmask=%02x, mix=%02x, destdat=%02x, nowrite=%d.\n", dev->accel.cx, dev->accel.cy, rd_mask_polygon, wrt_mask, mix_dat, dest_dat, dev->accel.cx_back);
-                                    WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
+                                    WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                 }
                             } else
                                 ibm8514_log(dev->log,"Out of bounds DrawA C(%d,%d).\n", dev->accel.cx, dev->accel.cy);
@@ -2713,7 +2925,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                             dev->accel.sx--;
                             if (dev->accel.sx < 0) {
                                 dev->accel.fill_state = 0;
-                                dev->accel.sx = dev->accel.maj_axis_pcnt & 0x7ff;
+                                dev->accel.sx = ibm8514_rect_width(dev);
 
                                 if (dev->accel.cmd & 0x20)
                                     dev->accel.cx -= (dev->accel.sx + 1);
@@ -2730,7 +2942,6 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                 dev->accel.sy--;
 
                                 if (dev->accel.sy < 0) {
-                                    ibm8514_log(dev->log,".\n");
                                     dev->accel.cur_x = dev->accel.cx;
                                     dev->accel.cur_y = dev->accel.cy;
                                     dev->accel.cmd_back = 1;
@@ -2739,7 +2950,6 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                             }
                         }
                     } else {
-                        ibm8514_log(dev->log,"Polygon Draw Type=%02x, CX=%d, CY=%d, SY=%d, CL=%d, CR=%d, frgdmix=%d, bkgdmix=%d, cmpmode=%02x, pitch=%d.\n", dev->accel.multifunc[0x0a] & 0x06, dev->accel.cx, dev->accel.cy, dev->accel.sy, clip_l, clip_r, frgd_mix, bkgd_mix, compare_mode, dev->pitch);
                         while (count-- && (dev->accel.sy >= 0)) {
                             if ((dev->accel.cx >= clip_l) &&
                                 (dev->accel.cx <= clip_r) &&
@@ -2762,21 +2972,15 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         break;
                                 }
 
-                                READ(dev->accel.dest + dev->accel.cx, dest_dat);
+                                READ(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
 
-                                if ((compare_mode == 0) ||
-                                    ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                    ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                    ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                    ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                    ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                    ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                     old_dest_dat = dest_dat;
                                     MIX(mix_dat & mix_mask, dest_dat, src_dat);
                                     dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
 
                                     if (dev->accel.cmd & 0x10) {
-                                        WRITE(dev->accel.dest + dev->accel.cx, dest_dat);
+                                        WRITE(dev->accel.dest + (dev->accel.cx & x_mask), dest_dat);
                                     }
                                 }
                             } else
@@ -2793,7 +2997,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                             dev->accel.sx--;
                             if (dev->accel.sx < 0) {
                                 dev->accel.fill_state = 0;
-                                dev->accel.sx = dev->accel.maj_axis_pcnt & 0x7ff;
+                                dev->accel.sx = ibm8514_rect_width(dev);
 
                                 if (dev->accel.cmd & 0x20)
                                     dev->accel.cx -= (dev->accel.sx + 1);
@@ -2809,10 +3013,8 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
 
                                 dev->accel.sy--;
                                 if (dev->accel.sy < 0) {
-                                    if (cmd != 4) {
-                                        dev->accel.cur_x = dev->accel.cx;
-                                        dev->accel.cur_y = dev->accel.cy;
-                                    }
+                                    dev->accel.cur_x = dev->accel.cx;
+                                    dev->accel.cur_y = dev->accel.cy;
                                     dev->accel.cmd_back = 1;
                                     return;
                                 }
@@ -2823,6 +3025,9 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
             }
             break;
 
+        /* Graphics Ultra, measured on a real card: a polygon-boundary line writes the last pixel of each
+           scan line it crosses, a horizontal radial one writes nothing, and X is clamped to the left
+           scissor and rejected beyond the right one without moving the line. */
         case 5: /*Draw Polygon Boundary Line*/ {
             if (!cpu_input) {
                 dev->accel.sy = dev->accel.maj_axis_pcnt_no_limit;
@@ -2859,7 +3064,8 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
 
             if (dev->accel.cmd & 0x08) { /*Vectored Boundary Line*/
                 while (count-- && (dev->accel.sy >= 0)) {
-                    dev->accel.cx = CLAMP(dev->accel.cx, clip_l, clip_r);
+                    poly_x = dev->accel.cx;
+                    dev->accel.cx = MAX(dev->accel.cx, clip_l);
 
                     if ((dev->accel.cx >= clip_l) &&
                         (dev->accel.cx <= clip_r) &&
@@ -2887,17 +3093,11 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
 
                         READ((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
 
-                        if ((compare_mode == 0) ||
-                            ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                            ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                            ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                            ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                            ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                            ((compare_mode == 0x38) && (dest_dat > compare))) {
+                        if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                             old_dest_dat = dest_dat;
                             MIX(mix_dat & mix_mask, dest_dat, src_dat);
                             dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                            if (dev->accel.cmd & 0x10) {
+                            if ((dev->accel.cmd & 0x10) && !(!(dev->accel.cmd & 0x60))) {
                                 if (dev->accel.sy && (dev->accel.cmd & 0x04)) {
                                     if (dev->accel.oldcy != dev->accel.cy) {
                                         WRITE((dev->accel.cy * dev->pitch) + (dev->accel.cx), dest_dat);
@@ -2911,6 +3111,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                         }
                     }
 
+                    dev->accel.cx = poly_x;
                     mix_dat <<= 1;
                     mix_dat |= 1;
                     if (dev->bpp)
@@ -2972,7 +3173,8 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                 }
             } else { /*Vectored Bresenham*/
                 while (count-- && (dev->accel.sy >= 0)) {
-                    dev->accel.cx = CLAMP(dev->accel.cx, clip_l, clip_r);
+                    poly_x = dev->accel.cx;
+                    dev->accel.cx = MAX(dev->accel.cx, clip_l);
 
                     if ((dev->accel.cx >= clip_l) &&
                         (dev->accel.cx <= clip_r) &&
@@ -2999,27 +3201,18 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
 
                         READ((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
 
-                        if ((compare_mode == 0) ||
-                            ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                            ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                            ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                            ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                            ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                            ((compare_mode == 0x38) && (dest_dat > compare))) {
+                        if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                             old_dest_dat = dest_dat;
                             MIX(mix_dat & mix_mask, dest_dat, src_dat);
                             dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
 
-                            if ((dev->accel.cmd & 0x14) == 0x14) {
-                                if (dev->accel.sy) {
-                                    if (dev->accel.oldcy != dev->accel.cy) {
-                                        WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
-                                    }
-                                }
+                            if ((dev->accel.cmd & 0x10) && (dev->accel.sy ? ((dev->accel.cmd & 0x40) || (dev->accel.err_term >= 0)) : !(dev->accel.cmd & 0x04))) {
+                                WRITE((dev->accel.cy * dev->pitch) + dev->accel.cx, dest_dat);
                             }
                         }
                     }
 
+                    dev->accel.cx = poly_x;
                     mix_dat <<= 1;
                     mix_dat |= 1;
                     if (dev->bpp)
@@ -3044,7 +3237,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                         else
                             dev->accel.cy--;
 
-                        if (dev->accel.err_term >= dev->accel.maj_axis_pcnt_no_limit) {
+                        if (dev->accel.err_term >= 0) {
                             dev->accel.err_term += dev->accel.destx_distp;
                             if (dev->accel.cmd & 0x20)
                                 dev->accel.cx++;
@@ -3059,7 +3252,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                             dev->accel.cx--;
 
                         dev->accel.oldcy = dev->accel.cy;
-                        if (dev->accel.err_term >= dev->accel.maj_axis_pcnt_no_limit) {
+                        if (dev->accel.err_term >= 0) {
                             dev->accel.err_term += dev->accel.destx_distp;
                             if (dev->accel.cmd & 0x80)
                                 dev->accel.cy++;
@@ -3076,6 +3269,9 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
         break;
 
         case 6: /*BitBlt*/
+            /*At the Graphics Ultra's 8514/A-compatible pitch X wraps modulo 1024, source and destination alike
+              (ATI guide pp. 8-21, 8-22; measured on a real card).*/
+            x_mask = dev->accel.x_wrap ? 0x3ff : -1;
             if (!cpu_input) /*!cpu_input is trigger to start operation*/
             {
                 dev->accel.x_count = 0;
@@ -3142,14 +3338,14 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                         (dev->accel.dy <= clip_b)) {
                         if (pixcntl == 3) {
                             if (!(dev->accel.cmd & 0x10) && ((frgd_mix != 3) || (bkgd_mix != 3))) {
-                                READ(dev->accel.src + dev->accel.cx, mix_dat);
+                                READ(dev->accel.src + (dev->accel.cx & x_mask), mix_dat);
                                 mix_dat = ((mix_dat & rd_mask) == rd_mask);
                                 if (dev->accel.cmd & 0x02)
                                     mix_dat = mix_dat ? 0x01 : 0x00;
                                 else
                                     mix_dat = mix_dat ? mix_mask : 0x00;
                             } else if (dev->accel.cmd & 0x10) {
-                                READ(dev->accel.src + dev->accel.cx, mix_dat);
+                                READ(dev->accel.src + (dev->accel.cx & x_mask), mix_dat);
                                 mix_dat = ((mix_dat & rd_mask) == rd_mask);
                                 if (dev->accel.cmd & 0x02)
                                     mix_dat = mix_dat ? 0x01 : 0x00;
@@ -3169,7 +3365,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                 src_dat = cpu_dat;
                                 break;
                             case 3:
-                                READ(dev->accel.src + dev->accel.cx, src_dat);
+                                READ(dev->accel.src + (dev->accel.cx & x_mask), src_dat);
                                 if (pixcntl == 3) {
                                     if (dev->accel.cmd & 0x10)
                                         src_dat = ((src_dat & rd_mask) == rd_mask);
@@ -3180,28 +3376,22 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                 break;
                         }
 
-                        READ(dev->accel.dest + dev->accel.dx, dest_dat);
+                        READ(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
 
-                        if ((compare_mode == 0) ||
-                            ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                            ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                            ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                            ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                            ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                            ((compare_mode == 0x38) && (dest_dat > compare))) {
+                        if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                             old_dest_dat = dest_dat;
                             MIX(mix_dat & ((dev->accel.cmd & 0x02) ? 0x01 : mix_mask), dest_dat, src_dat);
                             dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
                             if (dev->accel.cmd & 0x02) {
                                 if (dev->accel.cmd & 0x1000) {
-                                    WRITE(dev->accel.dest + dev->accel.dx, dest_dat);
+                                    WRITE(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
                                 } else {
                                     if (dev->accel.x_count >= and3_blt) {
-                                        WRITE(dev->accel.dest + dev->accel.dx, dest_dat);
+                                        WRITE(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
                                     }
                                 }
                             } else {
-                                WRITE(dev->accel.dest + dev->accel.dx, dest_dat);
+                                WRITE(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
                             }
                         }
                     }
@@ -3287,26 +3477,20 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         src_dat = 0;
                                         break;
                                     case 3:
-                                        READ(dev->accel.src + dev->accel.cx, src_dat);
+                                        READ(dev->accel.src + (dev->accel.cx & x_mask), src_dat);
                                         break;
 
                                     default:
                                         break;
                                 }
 
-                                READ(dev->accel.dest + dev->accel.dx, dest_dat);
+                                READ(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
 
-                                if ((compare_mode == 0) ||
-                                    ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                    ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                    ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                    ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                    ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                    ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                     old_dest_dat = dest_dat;
                                     MIX(mix_dat & mix_mask, dest_dat, src_dat);
                                     dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                    WRITE(dev->accel.dest + dev->accel.dx, dest_dat);
+                                    WRITE(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
                                 }
                             }
 
@@ -3377,26 +3561,20 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         src_dat = 0;
                                         break;
                                     case 3:
-                                        READ(dev->accel.src + dev->accel.cx, src_dat);
+                                        READ(dev->accel.src + (dev->accel.cx & x_mask), src_dat);
                                         break;
 
                                     default:
                                         break;
                                 }
 
-                                READ(dev->accel.dest + dev->accel.dx, dest_dat);
+                                READ(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
 
-                                if ((compare_mode == 0) ||
-                                    ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                    ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                    ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                    ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                    ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                    ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                     old_dest_dat = dest_dat;
                                     MIX(mix_dat & 0x01, dest_dat, src_dat);
                                     dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                    WRITE(dev->accel.dest + dev->accel.dx, dest_dat);
+                                    WRITE(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
                                 }
                             }
 
@@ -3461,12 +3639,12 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                 (dx <= (((uint64_t)clip_r) * 3)) &&
                                 (dev->accel.dy >= (clip_t << 1)) &&
                                 (dev->accel.dy <= (clip_b << 1))) {
-                                READ(dev->accel.src + cx, src_dat);
-                                READ(dev->accel.dest + dx, dest_dat);
+                                READ(dev->accel.src + (cx & x_mask), src_dat);
+                                READ(dev->accel.dest + (dx & x_mask), dest_dat);
                                 old_dest_dat = dest_dat;
                                 MIX(mix_dat & mix_mask, dest_dat, src_dat);
                                 dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                WRITE(dev->accel.dest + dx, dest_dat);
+                                WRITE(dev->accel.dest + (dx & x_mask), dest_dat);
                             }
 
                             cx++;
@@ -3486,11 +3664,11 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                 (dev->accel.dy <= clip_b)) {
                                 if (pixcntl == 3) {
                                     if (!(dev->accel.cmd & 0x10) && ((frgd_mix != 3) || (bkgd_mix != 3))) {
-                                        READ(dev->accel.src + dev->accel.cx, mix_dat);
+                                        READ(dev->accel.src + (dev->accel.cx & x_mask), mix_dat);
                                         mix_dat = ((mix_dat & rd_mask) == rd_mask);
                                         mix_dat = mix_dat ? mix_mask : 0;
                                     } else if (dev->accel.cmd & 0x10) {
-                                        READ(dev->accel.src + dev->accel.cx, mix_dat);
+                                        READ(dev->accel.src + (dev->accel.cx & x_mask), mix_dat);
                                         mix_dat = ((mix_dat & rd_mask) == rd_mask);
                                         mix_dat = mix_dat ? mix_mask : 0;
                                     }
@@ -3506,7 +3684,7 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         src_dat = 0;
                                         break;
                                     case 3:
-                                        READ(dev->accel.src + dev->accel.cx, src_dat);
+                                        READ(dev->accel.src + (dev->accel.cx & x_mask), src_dat);
                                         if (pixcntl == 3) {
                                             if ((dev->accel.cmd & 0x10) && !(dev->accel.cmd & 0x40))
                                                 src_dat = ((src_dat & rd_mask) == rd_mask);
@@ -3517,19 +3695,13 @@ ibm8514_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat
                                         break;
                                 }
 
-                                READ(dev->accel.dest + dev->accel.dx, dest_dat);
+                                READ(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
 
-                                if ((compare_mode == 0) ||
-                                    ((compare_mode == 0x10) && (dest_dat >= compare)) ||
-                                    ((compare_mode == 0x18) && (dest_dat < compare)) ||
-                                    ((compare_mode == 0x20) && (dest_dat != compare)) ||
-                                    ((compare_mode == 0x28) && (dest_dat == compare)) ||
-                                    ((compare_mode == 0x30) && (dest_dat <= compare)) ||
-                                    ((compare_mode == 0x38) && (dest_dat > compare))) {
+                                if (!ibm8514_pixel_kept(dev, ati_cmp_fn, compare_mode, dest_dat, compare, wrt_mask)) {
                                     old_dest_dat = dest_dat;
                                     MIX(mix_dat & mix_mask, dest_dat, src_dat);
                                     dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
-                                    WRITE(dev->accel.dest + dev->accel.dx, dest_dat);
+                                    WRITE(dev->accel.dest + (dev->accel.dx & x_mask), dest_dat);
                                 }
                             }
 
@@ -3602,7 +3774,7 @@ ibm8514_render_blank(svga_t *svga)
 
         svga->lastline_draw = svga->displine;
 
-        uint32_t *line_ptr   = &buffer32->line[svga->displine + svga->y_add][svga->x_add];
+        uint32_t *line_ptr   = &svga->monitor->target_buffer->line[svga->displine + svga->y_add][svga->x_add];
         uint32_t  line_width = (uint32_t)(dev->h_disp) * sizeof(uint32_t);
 
         if (dev->h_disp > 0)
@@ -3615,7 +3787,7 @@ ibm8514_render_blank(svga_t *svga)
             dev->firstline_draw = dev->displine;
         dev->lastline_draw = dev->displine;
 
-        uint32_t *line_ptr   = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+        uint32_t *line_ptr   = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
         uint32_t  line_width = (uint32_t)(dev->h_disp) * sizeof(uint32_t);
 
         if (dev->h_disp > 0)
@@ -3635,7 +3807,7 @@ ibm8514_render_8bpp(svga_t *svga)
             return;
 
         if (svga->changedvram[svga->memaddr >> 12] || svga->changedvram[(svga->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[svga->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[svga->displine + svga->y_add][svga->x_add];
 
             if (svga->firstline_draw == 2000)
                 svga->firstline_draw = svga->displine;
@@ -3664,7 +3836,7 @@ ibm8514_render_8bpp(svga_t *svga)
             return;
 
         if (dev->changedvram[dev->memaddr >> 12] || dev->changedvram[(dev->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -3704,7 +3876,7 @@ ibm8514_render_15bpp(svga_t *svga)
             return;
 
         if (svga->changedvram[svga->memaddr >> 12] || svga->changedvram[(svga->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[svga->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[svga->displine + svga->y_add][svga->x_add];
 
             if (svga->firstline_draw == 2000)
                 svga->firstline_draw = svga->displine;
@@ -3735,7 +3907,7 @@ ibm8514_render_15bpp(svga_t *svga)
             return;
 
         if (dev->changedvram[dev->memaddr >> 12] || dev->changedvram[(dev->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -3777,7 +3949,7 @@ ibm8514_render_16bpp(svga_t *svga)
             return;
 
         if (svga->changedvram[svga->memaddr >> 12] || svga->changedvram[(svga->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[svga->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[svga->displine + svga->y_add][svga->x_add];
 
             if (svga->firstline_draw == 2000)
                 svga->firstline_draw = svga->displine;
@@ -3808,7 +3980,7 @@ ibm8514_render_16bpp(svga_t *svga)
             return;
 
         if (dev->changedvram[dev->memaddr >> 12] || dev->changedvram[(dev->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -3849,7 +4021,7 @@ ibm8514_render_24bpp(svga_t *svga)
             return;
 
         if (svga->changedvram[dev->memaddr >> 12] || svga->changedvram[(dev->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -3877,7 +4049,7 @@ ibm8514_render_24bpp(svga_t *svga)
             return;
 
         if (dev->changedvram[dev->memaddr >> 12] || dev->changedvram[(dev->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -3915,7 +4087,7 @@ ibm8514_render_BGR(svga_t *svga)
             return;
 
         if (svga->changedvram[dev->memaddr >> 12] || svga->changedvram[(dev->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -3943,7 +4115,7 @@ ibm8514_render_BGR(svga_t *svga)
             return;
 
         if (dev->changedvram[dev->memaddr >> 12] || dev->changedvram[(dev->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -3982,7 +4154,7 @@ ibm8514_render_ABGR8888(svga_t *svga)
             return;
 
         if (svga->changedvram[dev->memaddr >> 12] || svga->changedvram[(dev->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -4000,7 +4172,7 @@ ibm8514_render_ABGR8888(svga_t *svga)
             return;
 
         if (dev->changedvram[dev->memaddr >> 12] || dev->changedvram[(dev->memaddr >> 12) + 1] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -4029,7 +4201,7 @@ ibm8514_render_32bpp(svga_t *svga)
             return;
 
         if (svga->changedvram[dev->memaddr >> 12] || svga->changedvram[(dev->memaddr >> 12) + 1] || svga->changedvram[(dev->memaddr >> 12) + 2] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -4047,7 +4219,7 @@ ibm8514_render_32bpp(svga_t *svga)
             return;
 
         if (dev->changedvram[dev->memaddr >> 12] || dev->changedvram[(dev->memaddr >> 12) + 1] || dev->changedvram[(dev->memaddr >> 12) + 2] || svga->fullchange) {
-            p = &buffer32->line[dev->displine + svga->y_add][svga->x_add];
+            p = &svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add];
 
             if (dev->firstline_draw == 2000)
                 dev->firstline_draw = dev->displine;
@@ -4070,20 +4242,20 @@ ibm8514_render_overscan_left(ibm8514_t *dev, svga_t *svga)
         if ((svga->displine + svga->y_add) < 0)
             return;
 
-        if (svga->scrblank || (dev->h_disp == 0))
+        if (!dev->on || (svga->hdisp == 0))
             return;
 
         for (int i = 0; i < svga->x_add; i++)
-            buffer32->line[svga->displine + svga->y_add][i] = svga->overscan_color;
+            svga->monitor->target_buffer->line[svga->displine + svga->y_add][i] = svga->overscan_color;
     } else {
         if ((dev->displine + svga->y_add) < 0)
             return;
 
-        if (svga->scrblank || (dev->h_disp == 0))
+        if (!dev->on || (dev->h_disp == 0))
             return;
 
         for (int i = 0; i < svga->x_add; i++)
-            buffer32->line[dev->displine + svga->y_add][i] = svga->overscan_color;
+            svga->monitor->target_buffer->line[dev->displine + svga->y_add][i] = svga->overscan_color;
     }
 }
 
@@ -4096,22 +4268,22 @@ ibm8514_render_overscan_right(ibm8514_t *dev, svga_t *svga)
         if ((svga->displine + svga->y_add) < 0)
             return;
 
-        if (svga->scrblank || (dev->h_disp == 0))
+        if (!dev->on || (svga->hdisp == 0))
             return;
 
-        right = (overscan_x >> 1);
+        right = svga->monitor->mon_overscan_x  - svga->left_overscan;
         for (int i = 0; i < right; i++)
-            buffer32->line[svga->displine + svga->y_add][svga->x_add + svga->hdisp + i] = svga->overscan_color;
+            svga->monitor->target_buffer->line[svga->displine + svga->y_add][svga->x_add + svga->hdisp + i] = svga->overscan_color;
     } else {
         if ((dev->displine + svga->y_add) < 0)
             return;
 
-        if (svga->scrblank || (dev->h_disp == 0))
+        if (!dev->on || (dev->h_disp == 0))
             return;
 
-        right = (overscan_x >> 1);
+        right = (svga->monitor->mon_overscan_x >> 1);
         for (int i = 0; i < right; i++)
-            buffer32->line[dev->displine + svga->y_add][svga->x_add + dev->h_disp + i] = svga->overscan_color;
+            svga->monitor->target_buffer->line[dev->displine + svga->y_add][svga->x_add + dev->h_disp + i] = svga->overscan_color;
     }
 }
 
@@ -4121,11 +4293,147 @@ ibm8514_set_poll(svga_t *svga)
     timer_set_callback(&svga->timer, ibm8514_poll);
 }
 
+/* An 8514/A with its own monitor draws on it with its own timer, while the
+   VGA keeps drawing on the VGA's. The drawing code shares the VGA's view of
+   the frame (monitor, overscan, status), so the 8514/A gets its own for the
+   time it draws. */
+#define IBM8514_OUTPUT_PASSTHROUGH 0
+#define IBM8514_OUTPUT_SEPARATE    1
+
+typedef struct ibm8514_output_t {
+    monitor_t *monitor;
+    pc_timer_t timer;
+    int        fullchange;
+    int        running;
+} ibm8514_output_t;
+
+/* How many frames a write to the 8514/A's memory must be redrawn for. Each
+   frame of an interlaced mode draws every other line, so it takes three
+   there, and two otherwise. This comes from the 8514/A's own mode: the count
+   of the monitor it draws on only catches up at its next vertical sync, and
+   with a monitor of its own the VGA's count is for the VGA's mode. */
+int
+ibm8514_changeframecount(const svga_t *svga)
+{
+    const ibm8514_t *dev = (const ibm8514_t *) svga->dev8514;
+
+    if (ATI_MACH32)
+        return svga->interlace ? 3 : 2;
+
+    return dev->interlace ? 3 : 2;
+}
+
+static void
+ibm8514_output_blit(ibm8514_t *dev, int wx, int wy)
+{
+    monitor_t *monitor = dev->output->monitor;
+    int        xs      = wx;
+    int        ys      = wy + 1;
+
+    if ((wx <= 0) || (wy <= 0))
+        return;
+
+    if (xs < 64)
+        xs = 640;
+    if (ys < 32)
+        ys = 480;
+
+    if ((xs != monitor->mon_xsize) || (ys != monitor->mon_ysize) || video_force_resize_get_monitor(monitor)) {
+        monitor->mon_xsize = xs;
+        monitor->mon_ysize = ys;
+        set_screen_size_monitor(xs, ys, monitor);
+        if (video_force_resize_get_monitor(monitor))
+            video_force_resize_set_monitor(0, monitor);
+    }
+
+    video_blit_memtoscreen_monitor(0, 0, xs, ys, monitor);
+}
+
+static void ibm8514_output_blank(ibm8514_output_t *output);
+
+static void
+ibm8514_output_poll(void *priv)
+{
+    svga_t           *svga   = (svga_t *) priv;
+    ibm8514_t        *dev    = (ibm8514_t *) svga->dev8514;
+    ibm8514_output_t *output = dev->output;
+    monitor_t        *monitor       = svga->monitor;
+    const int         x_add         = svga->x_add;
+    const int         y_add         = svga->y_add;
+    const int         left_overscan = svga->left_overscan;
+    const int         fullchange    = svga->fullchange;
+    const uint8_t     cgastat       = svga->cgastat;
+    const int         vslines       = svga->vslines;
+    const uint32_t    overscan      = svga->overscan_color;
+
+    /* Switched off between the timer and the recalculation. */
+    if (!dev->on) {
+        output->running = 0;
+        ibm8514_output_blank(output);
+        return;
+    }
+
+    svga->monitor        = output->monitor;
+    svga->x_add          = 0;
+    svga->y_add          = 0;
+    svga->left_overscan  = 0;
+    svga->fullchange     = output->fullchange;
+    svga->overscan_color = 0;
+
+    ibm8514_poll(svga);
+
+    output->fullchange   = svga->fullchange;
+    svga->monitor        = monitor;
+    svga->x_add          = x_add;
+    svga->y_add          = y_add;
+    svga->left_overscan  = left_overscan;
+    svga->fullchange     = fullchange;
+    svga->cgastat        = cgastat;
+    svga->vslines        = vslines;
+    svga->overscan_color = overscan;
+}
+
+/* Blank the monitor once the 8514/A stops driving it. */
+static void
+ibm8514_output_blank(ibm8514_output_t *output)
+{
+    monitor_t *monitor = output->monitor;
+
+    video_wait_for_buffer_monitor(monitor);
+    for (int y = 0; y < monitor->mon_ysize && y < 2048; y++)
+        memset(monitor->target_buffer->line[y], 0, monitor->mon_xsize * sizeof(uint32_t));
+    video_blit_memtoscreen_monitor(0, 0, monitor->mon_xsize, monitor->mon_ysize, monitor);
+}
+
+void
+ibm8514_output_recalctimings(svga_t *svga)
+{
+    ibm8514_t        *dev    = (ibm8514_t *) svga->dev8514;
+    ibm8514_output_t *output = dev->output;
+
+    if (!output)
+        return;
+
+    output->monitor->mon_interlace = dev->on && dev->interlace;
+    if (dev->on) {
+        if (!output->running) {
+            output->running    = 1;
+            output->fullchange = ibm8514_changeframecount(svga);
+            timer_set_delay_u64(&output->timer, dev->dispofftime);
+        }
+    } else if (output->running) {
+        output->running = 0;
+        timer_disable(&output->timer);
+        ibm8514_output_blank(output);
+    }
+}
+
 void
 ibm8514_poll(void *priv)
 {
     svga_t *svga = (svga_t *)priv;
     ibm8514_t *dev = (ibm8514_t *)svga->dev8514;
+    pc_timer_t *timer = dev->output ? &dev->output->timer : &svga->timer;
     uint32_t x;
     uint32_t blink_delay;
     int      wx;
@@ -4134,7 +4442,7 @@ ibm8514_poll(void *priv)
     ibm8514_log(dev->log,"IBM 8514/A poll=%x offtime=%" PRIu64 ", ontime=%" PRIu64 ".\n", dev->on, dev->dispofftime, dev->dispontime);
     if (dev->on) {
         ibm8514_log(dev->log, "ON!\n");
-        if (svga->override)
+        if (svga->override && !dev->output)
             svga_set_poll(svga);
         else if (ATI_MACH32) {
             if (!svga->linepos) {
@@ -4158,7 +4466,7 @@ ibm8514_poll(void *priv)
                     svga->memaddr &= svga->vram_display_mask;
                     if (svga->firstline == 2000) {
                         svga->firstline = svga->displine;
-                        video_wait_for_buffer_monitor(svga->monitor_index);
+                        video_wait_for_buffer_monitor(svga->monitor);
                     }
 
                     if (svga->hwcursor_on)
@@ -4185,7 +4493,7 @@ ibm8514_poll(void *priv)
                 }
 
                 svga->displine++;
-                video_lightpen_check_trigger_strobe(svga->x_add, svga->displine, 0, svga->firstline, 1. / (svga->clock / (cpuclock * (double) (1ULL << 32))), svga->monitor_index);
+                video_lightpen_check_trigger_strobe(svga->x_add, svga->displine, 0, svga->firstline, 1. / (svga->clock / (cpuclock * (double) (1ULL << 32))), svga->monitor);
                 if (svga->interlace)
                     svga->displine++;
                 if ((svga->cgastat & 8) && ((svga->displine & 15) == (svga->crtc[0x11] & 15)) && svga->vslines)
@@ -4195,7 +4503,7 @@ ibm8514_poll(void *priv)
                     svga->displine = 0;
             } else {
                 timer_advance_u64(&svga->timer, svga->dispontime);
-                video_lightpen_hsync();
+                video_lightpen_hsync(svga->monitor);
 
                 if (svga->dispon)
                     svga->cgastat &= ~1;
@@ -4305,7 +4613,7 @@ ibm8514_poll(void *priv)
                     svga->memaddr_backup = (svga->memaddr_backup << 2);
                     svga->cursoraddr     = (svga->cursoraddr << 2);
 
-                    video_lightpen_vsync();
+                    video_lightpen_vsync(svga->monitor);
 
                     svga->start_retrace_latch = svga->crtc[0x4];
                 }
@@ -4338,7 +4646,7 @@ ibm8514_poll(void *priv)
                     dev->hwcursor_oddeven = 1;
                 }
 
-                timer_advance_u64(&svga->timer, dev->dispofftime);
+                timer_advance_u64(timer, dev->dispofftime);
                 svga->cgastat |= 1;
                 dev->linepos = 1;
 
@@ -4349,7 +4657,7 @@ ibm8514_poll(void *priv)
 
                     if (dev->firstline == 2000) {
                         dev->firstline = dev->displine;
-                        video_wait_for_buffer_monitor(svga->monitor_index);
+                        video_wait_for_buffer_monitor(svga->monitor);
                     }
 
                     if (dev->hwcursor_on)
@@ -4376,7 +4684,7 @@ ibm8514_poll(void *priv)
                 }
 
                 dev->displine++;
-                video_lightpen_check_trigger_strobe(svga->x_add, dev->displine, 0, dev->firstline, 1. / (svga->clock / (svga->clock_8514 * (double) (1ULL << 32))), svga->monitor_index);
+                video_lightpen_check_trigger_strobe(svga->x_add, dev->displine, 0, dev->firstline, 1. / (svga->clock / (svga->clock_8514 * (double) (1ULL << 32))), svga->monitor);
                 if (dev->interlace)
                     dev->displine++;
                 if ((svga->cgastat & 8) && ((dev->displine & 0x0f) == (svga->crtc[0x11] & 0x0f)) && svga->vslines)
@@ -4385,8 +4693,8 @@ ibm8514_poll(void *priv)
                 if (dev->displine > 2000)
                     dev->displine = 0;
             } else {
-                timer_advance_u64(&svga->timer, dev->dispontime);
-                video_lightpen_hsync();
+                timer_advance_u64(timer, dev->dispontime);
+                video_lightpen_hsync(svga->monitor);
 
                 if (dev->dispon)
                     svga->cgastat &= ~1;
@@ -4438,7 +4746,10 @@ ibm8514_poll(void *priv)
 
                     wx = x;
                     wy = dev->lastline - dev->firstline;
-                    svga_doblit(wx, wy, svga);
+                    if (dev->output)
+                        ibm8514_output_blit(dev, wx, wy);
+                    else
+                        svga_doblit(wx, wy, svga);
 
                     dev->firstline = 2000;
                     dev->lastline  = 0;
@@ -4452,14 +4763,14 @@ ibm8514_poll(void *priv)
                     svga->vslines    = 0;
 
                     if (dev->interlace && dev->oddeven)
-                        dev->memaddr = dev->memaddr_backup = (dev->rowoffset << 1);
+                        dev->memaddr = dev->memaddr_backup = dev->memaddr_latch + (dev->rowoffset << 1);
                     else
-                        dev->memaddr = dev->memaddr_backup = 0;
+                        dev->memaddr = dev->memaddr_backup = dev->memaddr_latch;
 
                     dev->memaddr     = (dev->memaddr << 2);
                     dev->memaddr_backup = (dev->memaddr_backup << 2);
 
-                    video_lightpen_vsync();
+                    video_lightpen_vsync(svga->monitor);
                 }
                 if (dev->vc == dev->v_total) {
                     dev->vc       = 0;
@@ -4591,9 +4902,13 @@ ibm8514_mca_reset(void *priv)
 
     ibm8514_log(dev->log,"MCA reset.\n");
     dev->on = 0;
-    if (dev->extensions == ATI)
+    if (dev->extensions == ATI) {
+        /* ROM_PAGE_SEL is cleared by a reset, so the window has to go back to
+           page 0 with it. */
+        dev->rom_page = 0;
+        ati8514_bios_rom_recalc(dev);
         ati8514_mca_write(0x102, 0, svga);
-    else
+    } else
         ibm8514_mca_write(0x102, 0, svga);
 
     svga_set_poll(svga);
@@ -4613,7 +4928,6 @@ ibm8514_init(const device_t *info)
 {
     FILE *fp = NULL;
     uint16_t bios_rom_eeprom = 0x0000;
-    uint32_t bios_addr;
 
     if (svga_get_pri() == NULL)
         return NULL;
@@ -4651,23 +4965,29 @@ ibm8514_init(const device_t *info)
             if (rom_present(BIOS_MACH8_ROM_PATH)) {
                 mach_t * mach = (mach_t *) calloc(1, sizeof(mach_t));
                 svga->ext8514 = mach;
-                bios_addr = dev->bios_addr & 0x0800;
-
-                dev->bios_rom.rom = (uint8_t *)calloc(1, 0x2000);
+                dev->rom_image = (uint8_t *) calloc(1, 0x2000);
 
                 fp = rom_fopen(BIOS_MACH8_ROM_PATH, "rb");
 
-                if (fseek(fp, 0x0800, SEEK_SET) == -1)
-                    fatal("ibm8514_init(): Error seeking to the beginning of the file\n");
-                if (fread(dev->bios_rom.rom + bios_addr, 1, 0x2000, fp) > 0x2000)
+                if (fread(dev->rom_image, 1, 0x2000, fp) > 0x2000)
                     fatal("ibm8514_init(): Error reading data\n");
 
                 (void) fclose(fp);
 
+                /* The BIOS window is 4 KB: the fixed POST page, then one 2 KB
+                   page selected by ROM_PAGE_SEL (46E8h). Memory mappings are
+                   4 KB granular and both the exec pointer and the read
+                   handlers are indexed from the 4 KB page the window starts
+                   in, so the window is assembled in a two page buffer at the
+                   offset the (2 KB aligned) base address requires. Everything
+                   outside the window reads as 0xff. */
+                dev->bios_rom.rom = (uint8_t *) malloc(0x2000);
+                memset(dev->bios_rom.rom, 0xff, 0x2000);
                 dev->bios_rom.sz = 0x2000;
                 dev->bios_rom.mask = 0x1fff;
+                ati8514_bios_rom_recalc(dev);
 
-                mem_mapping_add(&dev->bios_rom.mapping, dev->bios_addr, dev->bios_rom.sz,
+                mem_mapping_add(&dev->bios_rom.mapping, dev->bios_addr, (dev->bios_addr & 0x0800) ? 0x1800 : 0x1000,
                                 ati8514_bios_rom_readb, ati8514_bios_rom_readw, ati8514_bios_rom_readl,
                                 NULL, NULL, NULL,
                                 dev->bios_rom.rom, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM_WS, dev);
@@ -4708,6 +5028,17 @@ ibm8514_init(const device_t *info)
             break;
     }
 
+    if (device_get_config_int("output") == IBM8514_OUTPUT_SEPARATE) {
+        ibm8514_output_t *output = (ibm8514_output_t *) calloc(1, sizeof(ibm8514_output_t));
+
+        /* Keep its window where it was, whatever number it gets. */
+        output->monitor = video_monitor_create_named(VIDEO_MONITOR_VIDEO, "8514/A");
+        video_monitor_set_name(output->monitor, info->name);
+        video_inform_card(NULL, NULL, VIDEO_FLAG_TYPE_8514, output->monitor);
+        timer_add(&output->timer, ibm8514_output_poll, svga, 0);
+        dev->output = output;
+    }
+
     return svga;
 }
 
@@ -4727,6 +5058,13 @@ ibm8514_close(void *priv)
         free(mach);
     }
     if (dev) {
+        if (dev->output) {
+            timer_disable(&dev->output->timer);
+            video_monitor_close(dev->output->monitor);
+            free(dev->output);
+            dev->output = NULL;
+        }
+
         if (dev->log != NULL) {
             log_close(dev->log);
             dev->log = NULL;
@@ -4734,6 +5072,8 @@ ibm8514_close(void *priv)
 
         free(dev->vram);
         free(dev->changedvram);
+        free(dev->rom_image);
+        free(dev->bios_rom.rom);
 
         free(dev);
     }
@@ -4747,12 +5087,24 @@ ibm8514_speed_changed(void *priv)
     svga_recalctimings(svga);
 }
 
+void
+ibm8514_redraw(svga_t *svga)
+{
+    const ibm8514_t *dev = (ibm8514_t *) svga->dev8514;
+
+    if (dev && dev->on && !dev->output)
+        svga->fullchange = ibm8514_changeframecount(svga);
+    else
+        svga->fullchange = svga->monitor->mon_changeframecount;
+
+    if (dev && dev->output)
+        dev->output->fullchange = ibm8514_changeframecount(svga);
+}
+
 static void
 ibm8514_force_redraw(void *priv)
 {
-    svga_t *svga = (svga_t *) priv;
-
-    svga->fullchange = svga->monitor->mon_changeframecount;
+    ibm8514_redraw((svga_t *) priv);
 }
 
 // clang-format off
@@ -4840,6 +5192,21 @@ static const device_config_t isa_ext8514_config[] = {
         },
         .bios           = { { 0 } }
     },
+    {
+        .name           = "output",
+        .description    = "Display output",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = IBM8514_OUTPUT_PASSTHROUGH,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "VGA passthrough",  .value = IBM8514_OUTPUT_PASSTHROUGH },
+            { .description = "Separate monitor", .value = IBM8514_OUTPUT_SEPARATE    },
+            { .description = ""                                                      }
+        },
+        .bios           = { { 0 } }
+    },
     { .name = "", .description = "", .type = CONFIG_END }
 };
 
@@ -4889,6 +5256,21 @@ static const device_config_t mca_ext8514_config[] = {
             { .description = "IBM 8503 (640x480, Monochrome)",  .value = MONITORID_8503 },
             { .description = "IBM 8512/13 (640x480, Color)",    .value = MONITORID_8512 },
             { .description = ""                                                         }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "output",
+        .description    = "Display output",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = IBM8514_OUTPUT_PASSTHROUGH,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "VGA passthrough",  .value = IBM8514_OUTPUT_PASSTHROUGH },
+            { .description = "Separate monitor", .value = IBM8514_OUTPUT_SEPARATE    },
+            { .description = ""                                                      }
         },
         .bios           = { { 0 } }
     },

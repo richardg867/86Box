@@ -14,10 +14,8 @@
  */
 #include "qt_vmmanager_mainwindow.hpp"
 #include "qt_vmmanager_main.hpp"
-#include "qt_vmmanager_preferences.hpp"
-#include "qt_vmmanager_windarkmodefilter.hpp"
 #include "ui_qt_vmmanager_mainwindow.h"
-#if EMU_BUILD_NUM != 0
+#ifdef UPDATE_CHECK
 #    include "qt_updatecheckdialog.hpp"
 #endif
 #include "qt_about.hpp"
@@ -26,6 +24,7 @@
 
 #include <QCloseEvent>
 #include <QDesktopServices>
+#include <QStyleHints>
 
 extern "C" {
 extern void config_load_global();
@@ -33,7 +32,6 @@ extern void config_save_global();
 }
 
 VMManagerMainWindow          *vmm_main_window = nullptr;
-extern WindowsDarkModeFilter *vmm_dark_mode_filter;
 
 VMManagerMainWindow::
     VMManagerMainWindow(QWidget *parent)
@@ -64,8 +62,8 @@ VMManagerMainWindow::
     connect(ui->actionCtrl_Alt_Del, &QAction::triggered, vmm, &VMManagerMain::cadButtonPressed);
 
 // Set up menu actions
-// (Disable this if the EMU_BUILD_NUM == 0)
-#if EMU_BUILD_NUM == 0
+// (Disable this if updates are not checked for)
+#ifndef UPDATE_CHECK
     ui->actionCheck_for_updates->setVisible(false);
 #else
     connect(ui->actionCheck_for_updates, &QAction::triggered, this, &VMManagerMainWindow::checkForUpdatesTriggered);
@@ -84,10 +82,6 @@ VMManagerMainWindow::
     // Preferences
     connect(ui->actionPreferences, &QAction::triggered, this, &VMManagerMainWindow::preferencesTriggered);
 
-#ifdef Q_OS_WINDOWS
-    ui->toolBar->setBackgroundRole(QPalette::Light);
-#endif
-
     // Status bar widgets
     statusLeft->setAlignment(Qt::AlignLeft);
     statusRight->setAlignment(Qt::AlignRight);
@@ -99,9 +93,17 @@ VMManagerMainWindow::
     // Inform the main view when preferences are updated
     connect(this, &VMManagerMainWindow::preferencesUpdated, vmm, &VMManagerMain::onPreferencesUpdated);
     connect(this, &VMManagerMainWindow::languageUpdated, vmm, &VMManagerMain::onLanguageUpdated);
+#ifdef HAS_COLOR_SCHEME_HINT
+    connect(this, &VMManagerMainWindow::preferencesUpdated, []() { util::applyColorScheme(); });
+#endif
+    /* After the color scheme, which the default style may depend on */
+    connect(this, &VMManagerMainWindow::preferencesUpdated, []() { util::applyStyle(); });
 #ifdef Q_OS_WINDOWS
     connect(this, &VMManagerMainWindow::darkModeUpdated, vmm, &VMManagerMain::onDarkModeUpdated);
-    connect(this, &VMManagerMainWindow::preferencesUpdated, []() { vmm_dark_mode_filter->reselectDarkMode(); });
+#    ifdef HAS_COLOR_SCHEME_HINT
+    /* Queued, as the palette still is the old one when the change is signaled */
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, &VMManagerMainWindow::updateDarkMode, Qt::QueuedConnection);
+#    endif
 #endif
 
     {
@@ -109,7 +111,7 @@ VMManagerMainWindow::
         ui->actionHide_tool_bar->setChecked(!!config->getStringValue("hide_tool_bar").toInt());
         if (ui->actionHide_tool_bar->isChecked())
             ui->toolBar->setVisible(false);
-        if (!!config->getStringValue("window_remember").toInt()) {
+        if (vmm_window_remember) {
             QString coords = config->getStringValue("window_coordinates");
             if (!coords.isEmpty()) {
                 QStringList list = coords.split(',');
@@ -203,11 +205,19 @@ void
 VMManagerMainWindow::preferencesTriggered()
 {
     bool machinesRunning = (vmm->getActiveMachineCount() > 0);
+    /* Another instance may have changed the preferences since they were loaded. */
+    config_load_global();
     auto old_vmm_path = QString(vmm_path_cfg);
-    const auto prefs = new VMManagerPreferences(this, machinesRunning);
-    if (prefs->exec() == QDialog::Accepted) {
-        emit preferencesUpdated();
-        updateLanguage();
+    Preferences prefs(true, machinesRunning, this);
+    const bool accepted = (prefs.exec() == QDialog::Accepted);
+
+    /* Applied even when cancelled, as they were still reloaded. */
+    emit preferencesUpdated();
+    updateLanguage();
+
+    if (accepted) {
+        /* Only the saved preferences are passed on to the running machines */
+        vmm->sendGlobalConfigurationChanged();
 
         auto new_vmm_path = QString(vmm_path_cfg);
         if (!machinesRunning && (new_vmm_path != old_vmm_path)) {
@@ -233,7 +243,7 @@ VMManagerMainWindow::saveSettings() const
     const auto config           = new VMManagerConfig(VMManagerConfig::ConfigType::General);
     config->setStringValue("last_selection", currentSelection);
     config->setStringValue("hide_tool_bar", (ui->toolBar->isVisible() ? "0" : "1"));
-    if (!!config->getStringValue("window_remember").toInt()) {
+    if (vmm_window_remember) {
         config->setStringValue("window_coordinates", QString::asprintf("%i, %i, %i, %i", this->geometry().x(), this->geometry().y(), this->geometry().width(), this->geometry().height()));
         config->setStringValue("window_maximized", this->isMaximized() ? "1" : "");
         config->setStringValue("window_splitter", QString::asprintf("%i, %i", vmm->getPaneSizes()[0], vmm->getPaneSizes()[1]));
@@ -312,7 +322,7 @@ VMManagerMainWindow::on_actionHide_tool_bar_triggered()
     config->setStringValue("hide_tool_bar", (isHidden ? "0" : "1"));
 }
 
-#if EMU_BUILD_NUM != 0
+#ifdef UPDATE_CHECK
 void
 VMManagerMainWindow::checkForUpdatesTriggered()
 {
@@ -348,4 +358,16 @@ void
 VMManagerMainWindow::on_actionDocumentation_triggered()
 {
     QDesktopServices::openUrl(QUrl(EMU_DOCS_URL));
+}
+
+void
+VMManagerMainWindow::startBackgroundDiscovery()
+{
+    if (vmm) {
+        const auto config = new VMManagerConfig(VMManagerConfig::ConfigType::General);
+        const auto lastSelection = config->getStringValue("last_selection");
+        delete config;
+        vmm->loadFromCache(lastSelection);
+        vmm->startBackgroundDiscovery();
+    }
 }

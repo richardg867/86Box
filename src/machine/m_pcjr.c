@@ -33,6 +33,7 @@
 #include <86box/nmi.h>
 #include <86box/pic.h>
 #include <86box/pit.h>
+#include <86box/ppi.h>
 #include <86box/mem.h>
 #include <86box/device.h>
 #include <86box/gameport.h>
@@ -583,6 +584,80 @@ const scancode scancode_pcjr[512] = {
     // clang-format on
 };
 
+/* 8255 port B: speaker gate and data, cassette motor, sound mux. */
+static void
+kbd_ppi_out_pb(uint8_t val, void *priv)
+{
+    pcjr_t *pcjr = (pcjr_t *) priv;
+
+    pcjr->pb = val;
+
+    if (cassette != NULL)
+        pc_cas_set_motor(cassette, (pcjr->pb & 0x08) == 0);
+
+    speaker_set_input(val & 1, val & 2);
+    pit_devs[0].set_gate(pit_devs[0].data, 2, val & 1);
+    /* The internal piezo beeper only ever plays the timer and PB1, unless
+       PB4 disables it. PB5-PB6 pick one source for the audio output:
+       00 timer, 01 cassette, 10 I/O channel, 11 the 76496. */
+    speaker_mute = (val & 0x10) && (val & 0x60);
+    sn76489_mute = (val & 0x60) != 0x60;
+}
+
+/* 8255 port A is a plain latch on the PCjr. */
+static void
+kbd_ppi_out_pa(uint8_t val, void *priv)
+{
+    pcjr_t *pcjr = (pcjr_t *) priv;
+
+    pcjr->pa = val;
+}
+
+static uint8_t
+kbd_ppi_in_pa(void *priv)
+{
+    const pcjr_t *pcjr = (pcjr_t *) priv;
+
+    return pcjr->pa;
+}
+
+/* 8255 port C: keyboard latch, option cards, cassette in, timer 2 out,
+   keyboard data. */
+static uint8_t
+kbd_ppi_in_pc(void *priv)
+{
+    const pcjr_t *pcjr = (pcjr_t *) priv;
+    uint8_t       ret;
+
+    ret = (pcjr->latched ? 1 : 0);
+    if (!pcjr->option_modem)
+        ret |= 0x02; /* Modem card not installed */
+    if (!pcjr->option_fdc)
+        ret |= 0x04; /* Diskette card not installed */
+    if (mem_size < 128)
+        ret |= 0x08; /* 64k expansion card not installed */
+    if ((pcjr->pb & 0x08) || (cassette == NULL))
+        ret |= (ppispeakon ? 0x10 : 0);
+    else
+        ret |= (pc_cas_get_inp(cassette) ? 0x10 : 0);
+    ret |= (ppispeakon ? 0x10 : 0);
+    ret |= (ppispeakon ? 0x20 : 0);
+    ret |= (pcjr->data ? 0x40 : 0);
+    if (pcjr->data)
+        ret |= 0x40;
+    if (pcjr->option_ir)
+        ret |= 0x80; /* Keyboard cable not connected */
+
+    return ret;
+}
+
+/* Undriven port pins read low, as the board left them before. */
+static uint8_t
+kbd_ppi_tri(UNUSED(void *priv))
+{
+    return 0x00;
+}
+
 static void
 kbd_write(uint16_t port, uint8_t val, void *priv)
 {
@@ -592,35 +667,8 @@ kbd_write(uint16_t port, uint8_t val, void *priv)
         port = 0xa0;
 
     switch (port) {
-        case 0x60:
-            pcjr->pa = val;
-            break;
-
-        case 0x61:
-            pcjr->pb = val;
-
-            if (cassette != NULL)
-                pc_cas_set_motor(cassette, (pcjr->pb & 0x08) == 0);
-
-            speaker_update();
-            speaker_gated  = val & 1;
-            speaker_enable = val & 2;
-            if (speaker_enable)
-                was_speaker_enable = 1;
-            pit_devs[0].set_gate(pit_devs[0].data, 2, val & 1);
-            sn76489_mute = speaker_mute = 1;
-            switch (val & 0x60) {
-                case 0x00:
-                    speaker_mute = 0;
-                    break;
-
-                case 0x60:
-                    sn76489_mute = 0;
-                    break;
-
-                default:
-                    break;
-            }
+        case 0x60 ... 0x63:
+            i8255_write(pcjr->ppi, port & 3, val);
             break;
 
         case 0xa0:
@@ -645,33 +693,9 @@ kbd_read(uint16_t port, void *priv)
         port = 0xa0;
 
     switch (port) {
-        case 0x60:
-            ret = pcjr->pa;
-            break;
-
-        case 0x61:
-            ret = pcjr->pb;
-            break;
-
-        case 0x62:
-            ret = (pcjr->latched ? 1 : 0);
-            if (!pcjr->option_modem)
-                ret |= 0x02; /* Modem card not installed */
-            if (!pcjr->option_fdc)
-                ret |= 0x04; /* Diskette card not installed */
-            if (mem_size < 128)
-                ret |= 0x08; /* 64k expansion card not installed */
-            if ((pcjr->pb & 0x08) || (cassette == NULL))
-                ret |= (ppispeakon ? 0x10 : 0);
-            else
-                ret |= (pc_cas_get_inp(cassette) ? 0x10 : 0);
-            ret |= (ppispeakon ? 0x10 : 0);
-            ret |= (ppispeakon ? 0x20 : 0);
-            ret |= (pcjr->data ? 0x40 : 0);
-            if (pcjr->data)
-                ret |= 0x40;
-            if (pcjr->option_ir)
-                ret |= 0x80; /* Keyboard cable not connected */
+        case 0x60 ... 0x62:
+            /* The 8255 control word cannot be read back. */
+            ret = i8255_read(pcjr->ppi, port & 3);
             break;
 
         case 0xa0:
@@ -794,6 +818,21 @@ static const device_config_t pcjr_config[] = {
         .bios           = { { 0 } }
     },
     {
+        .name           = "composite_type",
+        .description    = "Composite type",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = PCJR_COMPOSITE_NEW,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "Old", .value = PCJR_COMPOSITE_OLD },
+            { .description = "New", .value = PCJR_COMPOSITE_NEW },
+            { .description = ""                                 }
+        },
+        .bios           = { { 0 } }
+    },
+    {
         .name           = "double_type",
         .description    = "Line doubling type",
         .type           = CONFIG_SELECTION,
@@ -863,6 +902,20 @@ const device_t pcjr_device = {
     .config        = pcjr_config
 };
 
+/* The PCjr's UARTs run off its 1.7895 MHz clock, and are wired straight to their IRQs, not through OUT2. */
+static void
+pcjr_add_uart(uint16_t addr, uint8_t irq)
+{
+    serial_t *uart = device_add(&ns8250_device);
+
+    if (!com_ports[uart->inst].enabled)
+        return;
+
+    serial_set_clock_src(uart, 1789500.0);
+    serial_set_irq_direct(uart, 1);
+    serial_setup(uart, addr, irq);
+}
+
 int
 machine_pcjr_init(UNUSED(const machine_t *model))
 {
@@ -901,6 +954,17 @@ machine_pcjr_init(UNUSED(const machine_t *model))
     device_context_restore();
     device_add_ex(&pcjr_device, pcjr);
 
+    /* Initialize the 8255. */
+    pcjr->ppi = device_add(&i8255_device);
+    i8255_set_priv(pcjr->ppi, pcjr);
+    i8255_set_in(pcjr->ppi, I8255_PORT_A, kbd_ppi_in_pa);
+    i8255_set_in(pcjr->ppi, I8255_PORT_C, kbd_ppi_in_pc);
+    i8255_set_out(pcjr->ppi, I8255_PORT_A, kbd_ppi_out_pa);
+    i8255_set_out(pcjr->ppi, I8255_PORT_B, kbd_ppi_out_pb);
+    i8255_set_tri(pcjr->ppi, I8255_PORT_A, kbd_ppi_tri);
+    i8255_set_tri(pcjr->ppi, I8255_PORT_B, kbd_ppi_tri);
+    i8255_reset(pcjr->ppi);
+
     /* Initialize the keyboard. */
     keyboard_scan   = 1;
     key_queue_start = key_queue_end = 0;
@@ -914,6 +978,7 @@ machine_pcjr_init(UNUSED(const machine_t *model))
                   pcjr);
     timer_add(&pcjr->send_delay_timer, kbd_poll, pcjr, 1);
     keyboard_set_table(scancode_pcjr);
+    keyboard_set_soft_layout(KBD_SOFT_PCJR);
     keyboard_send = kbd_adddata_ex;
 
     /* Technically it's the SN76496N, but the SN76489 is identical to the SN76496N. */
@@ -926,12 +991,10 @@ machine_pcjr_init(UNUSED(const machine_t *model))
         pcjr->option_fdc = 1;
     }
 
-    if (!pcjr->option_modem)
-        device_add(&ns8250_pcjr_2f8_device);
-    else {
-        device_add(&ns8250_pcjr_3f8_device);
-        device_add(&ns8250_pcjr_2f8_device);
-    }
+    /* The serial port, and the internal modem's UART before it when it is fitted. */
+    if (pcjr->option_modem)
+        pcjr_add_uart(COM1_ADDR, COM1_IRQ);
+    pcjr_add_uart(COM2_ADDR, COM2_IRQ);
 
     /* So that serial_standalone_init() won't do anything. */
     serial_set_next_inst(SERIAL_MAX - 1);

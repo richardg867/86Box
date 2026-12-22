@@ -108,7 +108,7 @@ svga_xga_out(uint16_t addr, uint8_t val, void *priv)
                         svga->fullchange = 3;
                         svga->memaddr_latch   = ((svga->crtc[0xc] << 8) | svga->crtc[0xd]) + ((svga->crtc[8] & 0x60) >> 5);
                     } else {
-                        svga->fullchange = changeframecount;
+                        svga->fullchange = svga->monitor->mon_changeframecount;
                         svga_recalctimings(svga);
                     }
                 }
@@ -739,6 +739,30 @@ xga_ext_outb(uint16_t addr, uint8_t val, void *priv)
 }
 
 static uint8_t
+xga_display_id_read(xga_t *xga, uint8_t sp)
+{
+    /* The SP field (Display Control 1 Register, Index 50, bits 7-6) selects which
+       bit of each display ID nibble the register returns; the four reads are then
+       assembled into the sixteen bit display ID, MID 3 being the most significant
+       nibble. The IBM adapter select bit 3 with '01', bit 2 with '10', bit 1 with
+       '00' and bit 0 with '11'; the INMOS adapter pairs '00' with bit 0 and '11'
+       with bit 1, '01' with bit 2 and '10' with bit 3 instead. */
+    static const uint8_t sp_bit_mca[4] = { 1, 3, 2, 0 };
+    static const uint8_t sp_bit_isa[4] = { 0, 2, 3, 1 };
+    const uint8_t bit = (xga->bus & DEVICE_MCA)?
+                          sp_bit_mca[sp & 0x03]: 
+                          sp_bit_isa[sp & 0x03];
+    
+    uint8_t ret = 0x00;
+    for (int i = 0; i < 4; i++) {
+        if (xga->display_id & (1 << ((i << 2) + bit)))
+            ret |= (1 << i);
+    }
+
+    return ret;
+}
+
+static uint8_t
 xga_ext_inb(uint16_t addr, void *priv)
 {
     svga_t *svga = (svga_t *) priv;
@@ -886,7 +910,8 @@ xga_ext_inb(uint16_t addr, void *priv)
                     ret = xga->disp_cntl_2;
                     break;
                 case 0x52:
-                    ret = xga->type ? 0xfa : 0xea;
+                    ret = xga_display_id_read(xga, xga->disp_cntl_1 >> 6);
+                    ret |= (xga->type ? 0xf0 : 0xe0);
                     break;
                 case 0x53:
                     ret = xga->type ? 0x53 : 0x30;
@@ -1014,7 +1039,6 @@ xga_ext_inb(uint16_t addr, void *priv)
                 d = ~s & d;                                                            \
                 break;                                                                 \
             case 0x05:                                                                 \
-                d = d;                                                                 \
                 break;                                                                 \
             case 0x06:                                                                 \
                 d = s ^ d;                                                             \
@@ -2744,7 +2768,7 @@ xga_hwcursor_draw(svga_t *svga, int displine)
 
         y_pos = displine;
         x_pos = offset + svga->x_add;
-        p     = buffer32->line[y_pos];
+        p     = svga->monitor->target_buffer->line[y_pos];
 
         if (x >= idx) {
             switch (comb) {
@@ -2787,7 +2811,7 @@ xga_render_overscan_left(xga_t *xga, svga_t *svga)
     if (svga->scrblank || (xga->h_disp == 0))
         return;
 
-    uint32_t *line_ptr = buffer32->line[xga->displine + svga->y_add];
+    uint32_t *line_ptr = svga->monitor->target_buffer->line[xga->displine + svga->y_add];
     for (int i = 0; i < svga->x_add; i++)
         *line_ptr++ = svga->overscan_color;
 }
@@ -2805,8 +2829,8 @@ xga_render_overscan_right(xga_t *xga, svga_t *svga)
     if (svga->scrblank || (xga->h_disp == 0))
         return;
 
-    uint32_t *line_ptr = &buffer32->line[xga->displine + svga->y_add][svga->x_add + xga->h_disp];
-    right              = (overscan_x >> 1);
+    uint32_t *line_ptr = &svga->monitor->target_buffer->line[xga->displine + svga->y_add][svga->x_add + xga->h_disp];
+    right              = (svga->monitor->mon_overscan_x >> 1);
     for (int i = 0; i < right; i++)
         *line_ptr++ = svga->overscan_color;
 }
@@ -2824,7 +2848,7 @@ xga_render_4bpp(svga_t *svga)
         return;
 
     if (xga->changedvram[xga->memaddr >> 12] || xga->changedvram[(xga->memaddr >> 12) + 1] || svga->fullchange) {
-        p = &buffer32->line[xga->displine + svga->y_add][svga->x_add];
+        p = &svga->monitor->target_buffer->line[xga->displine + svga->y_add][svga->x_add];
 
         if (xga->firstline_draw == 2000)
             xga->firstline_draw = xga->displine;
@@ -2871,7 +2895,7 @@ xga_render_8bpp(svga_t *svga)
         return;
 
     if (xga->changedvram[xga->memaddr >> 12] || xga->changedvram[(xga->memaddr >> 12) + 1] || svga->fullchange) {
-        p = &buffer32->line[xga->displine + svga->y_add][svga->x_add];
+        p = &svga->monitor->target_buffer->line[xga->displine + svga->y_add][svga->x_add];
 
         if (xga->firstline_draw == 2000)
             xga->firstline_draw = xga->displine;
@@ -2911,7 +2935,7 @@ xga_render_16bpp(svga_t *svga)
         return;
 
     if (xga->changedvram[xga->memaddr >> 12] || xga->changedvram[(xga->memaddr >> 12) + 1] || svga->fullchange) {
-        p = &buffer32->line[xga->displine + svga->y_add][svga->x_add];
+        p = &svga->monitor->target_buffer->line[xga->displine + svga->y_add][svga->x_add];
 
         if (xga->firstline_draw == 2000)
             xga->firstline_draw = xga->displine;
@@ -3016,7 +3040,7 @@ xga_write(uint32_t addr, uint8_t val, void *priv)
     if (addr >= xga->vram_size)
         return;
 
-    cycles -= svga->monitor->mon_video_timing_write_b;
+    cycles -= video_timing_get(&svga->timing)->write_b;
 
     xga_write_banked(addr, val, svga);
 }
@@ -3034,7 +3058,7 @@ xga_writew(uint32_t addr, uint16_t val, void *priv)
     if (addr >= xga->vram_size)
         return;
 
-    cycles -= svga->monitor->mon_video_timing_write_w;
+    cycles -= video_timing_get(&svga->timing)->write_w;
 
     xga_writew_banked(addr, val, svga);
 }
@@ -3052,7 +3076,7 @@ xga_writel(uint32_t addr, uint32_t val, void *priv)
     if (addr >= xga->vram_size)
         return;
 
-    cycles -= svga->monitor->mon_video_timing_write_l;
+    cycles -= video_timing_get(&svga->timing)->write_l;
 
     xga_writew_banked(addr, val & 0xffff, svga);
     xga_writew_banked(addr + 2, val >> 16, svga);
@@ -3149,7 +3173,7 @@ xga_read(uint32_t addr, void *priv)
         return ret;
     }
 
-    cycles -= svga->monitor->mon_video_timing_read_b;
+    cycles -= video_timing_get(&svga->timing)->read_b;
 
     ret = xga_read_banked(addr, svga);
     xga_log("ReadBankedB addr=%08x, ret=%02x, ison=%d.\n", addr, ret, xga->on);
@@ -3171,7 +3195,7 @@ xga_readw(uint32_t addr, void *priv)
         return ret;
     }
 
-    cycles -= svga->monitor->mon_video_timing_read_w;
+    cycles -= video_timing_get(&svga->timing)->read_w;
 
     ret = xga_readw_banked(addr, svga);
     xga_log("ReadBankedW addr=%08x, ret=%04x, ison=%d.\n", addr, ret, xga->on);
@@ -3193,7 +3217,7 @@ xga_readl(uint32_t addr, void *priv)
         return ret;
     }
 
-    cycles -= svga->monitor->mon_video_timing_read_l;
+    cycles -= video_timing_get(&svga->timing)->read_l;
 
     ret = xga_readw_banked(addr, svga);
     ret |= (xga_readw_banked(addr + 2, svga) << 16);
@@ -3219,7 +3243,7 @@ xga_write_linear(uint32_t addr, uint8_t val, void *priv)
         return;
     }
 
-    cycles -= svga->monitor->mon_video_timing_write_b;
+    cycles -= video_timing_get(&svga->timing)->write_b;
 
     xga->changedvram[(xga_transform_addr(addr, xga->access_mode) & xga->vram_mask) >> 12] =
         svga->monitor->mon_changeframecount;
@@ -3246,7 +3270,7 @@ xga_writew_linear(uint32_t addr, uint16_t val, void *priv)
         return;
     }
 
-    cycles -= svga->monitor->mon_video_timing_write_b;
+    cycles -= video_timing_get(&svga->timing)->write_b;
 
     xga->changedvram[(addr & xga->vram_mask) >> 12]   = svga->monitor->mon_changeframecount;
     *(uint16_t *) &(xga->vram[addr & xga->vram_mask]) = xga_transform_val(val, xga->access_mode, 16);
@@ -3278,7 +3302,7 @@ xga_read_linear(uint32_t addr, void *priv)
         addr &= xga->vram_mask;
 
         if (addr < xga->vram_size) {
-            cycles -= svga->monitor->mon_video_timing_read_b;
+            cycles -= video_timing_get(&svga->timing)->read_b;
 
             ret = xga_transform_val(xga->vram[xga_transform_addr(addr, xga->access_mode) & xga->vram_mask],
                                     xga->access_mode, 8);
@@ -3300,7 +3324,7 @@ xga_readw_linear(uint32_t addr, void *priv)
         addr &= xga->vram_mask;
 
         if (addr < xga->vram_size) {
-            cycles -= svga->monitor->mon_video_timing_read_b;
+            cycles -= video_timing_get(&svga->timing)->read_b;
 
             ret = xga_transform_val(*(uint16_t *) &(xga->vram[addr & xga->vram_mask]),
                                     xga->access_mode, 16);
@@ -3369,7 +3393,7 @@ xga_poll(void *priv)
 
                     if (xga->firstline == 2000) {
                         xga->firstline = xga->displine;
-                        video_wait_for_buffer_monitor(svga->monitor_index);
+                        video_wait_for_buffer_monitor(svga->monitor);
                     }
 
                     if (xga->hwcursor_on)
@@ -3770,6 +3794,7 @@ xga_init(const device_t *info)
     svga->xga         = xga;
 
     xga->type         = device_get_config_int("type");
+    xga->display_id   = strtoul(device_get_config_string("montype"), NULL, 16) & 0xffff;
     xga->dma_channel  = device_get_config_int("dma");
     xga->bus          = info->flags;
 
@@ -3785,7 +3810,7 @@ xga_init(const device_t *info)
     xga->test_stage            = 0;
 
     if (info->flags & DEVICE_MCA) {
-        video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_xga_mca);
+        video_inform_card(&svga->timing, &timing_xga_mca, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
         xga->base_addr_1mb = 0;
         xga->linear_base = 0;
         xga->instance    = 0;
@@ -3829,7 +3854,7 @@ svga_xga_init(const device_t *info)
 {
     svga_t *svga = (svga_t *) calloc(1, sizeof(svga_t));
 
-    video_inform(VIDEO_FLAG_TYPE_XGA, &timing_xga_isa);
+    video_inform_card(&svga->timing, &timing_xga_isa, VIDEO_FLAG_TYPE_XGA, video_monitor_pending);
 
     svga_init(info, svga, svga, 1 << 18, /*256kB*/
               NULL,
@@ -3905,6 +3930,17 @@ static const device_config_t xga_mca_configuration[] = {
         },
         .bios           = { { 0 } }
     },
+    {
+        .name           = "montype",
+        .description    = "Monitor type",
+        .type           = CONFIG_STRHEX,
+        .default_string = "F0F0",
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
     { .name = "", .description = "", .type = CONFIG_END }
   // clang-format on
 };
@@ -3940,6 +3976,17 @@ static const device_config_t xga_inmos_isa_configuration[] = {
             { .description = "DMA 7",    .value = 7 },
             { .description = ""                     }
         },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "montype",
+        .description    = "Monitor type",
+        .type           = CONFIG_STRHEX,
+        .default_string = "F0F0",
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
     { .name = "", .description = "", .type = CONFIG_END }

@@ -4,6 +4,8 @@
 #include <QWindow>
 #include <QVulkanWindow>
 #include <QTimer>
+#include <QPointer>
+#include <QMessageBox>
 
 #include <vector>
 #include <tuple>
@@ -17,7 +19,10 @@
 #    pragma GCC diagnostic push
 #    pragma GCC diagnostic ignored "-Wunused-variable"
 #    endif
+// Static Qt builds can link a second VMA implementation from QtGui.
+#    define VMA_NAMESPACE vma86box
 #    include "vk_mem_alloc.h"
+#    undef VMA_NAMESPACE
 #    if defined(__GNUC__)
 #    pragma GCC diagnostic pop
 #    endif
@@ -34,7 +39,7 @@ class VulkanShaderChain
 public:
     libra_vk_filter_chain_t chain;
     VkImage next_image_chain;
-    VmaAllocation next_image_alloc;
+    vma86box::VmaAllocation next_image_alloc;
 };
 
 #   endif
@@ -42,7 +47,7 @@ public:
 class VulkanWindowRenderer : public QWindow, public RendererCommon {
     Q_OBJECT
 public:
-    VulkanWindowRenderer(QWidget *parent);
+    VulkanWindowRenderer(QWidget *parent, monitor_t *monitor);
     ~VulkanWindowRenderer();
     void finalize() override final;
 
@@ -72,6 +77,8 @@ private:
 
     void cleanupSwapchain();
     void recreateSwapchain();
+    void                  showSwapchainError(const QString &message);
+    QPointer<QMessageBox> swapchainErrorBox;
 
     bool isPhysicalDeviceUsable(VkPhysicalDevice& phys_dev);
 
@@ -91,12 +98,13 @@ private:
     VkPhysicalDevice phys_device = nullptr;
     VkDevice logi_device = nullptr;
     VkSwapchainKHR dev_swapchain = nullptr;
+    bool swapchainComplete = false;
     VkCommandPool commandPool = nullptr;
     VkQueue gfx_queue_o = nullptr;
 
     std::vector<VkImage> swapchainImageScreenshots;
     std::vector<std::pair<void*, uint32_t>> swapchainImageScreenshotMappedPtrs;
-    std::vector<VmaAllocation> swapchainImageScreenshotAllocations;
+    std::vector<vma86box::VmaAllocation> swapchainImageScreenshotAllocations;
 
     std::vector<VkImage> swapchainImages;
     std::vector<VkImageView> swapchainImageViews;
@@ -108,7 +116,7 @@ private:
 #    ifdef LIBRA_RUNTIME_VULKAN
     std::vector<VkImage> shaderSrcImages;
     std::vector<bool> shaderSrcImageTransitioned;
-    std::vector<VmaAllocation> shaderSrcImageAllocations;
+    std::vector<vma86box::VmaAllocation> shaderSrcImageAllocations;
     std::vector<std::vector<VulkanShaderChain>> shaderFilterChains;
 
     std::vector<libra_vk_filter_chain_t> shaderLibraFilterChains;
@@ -116,7 +124,9 @@ private:
 
     // Stuff to use.
     VkImage src_image = nullptr;
-    VkImageView src_image_view = nullptr;
+    // Optimal copy of src_image to blit from, on devices that can't blit from linear images.
+    VkImage blit_src_image = nullptr;
+    vma86box::VmaAllocation blit_src_allocation = nullptr;
 
     int cur_video_filter_method = -1;
 
@@ -128,8 +138,8 @@ private:
     QTimer *osdRenderTimer = nullptr;
     bool was_osd_visible = false;
 
-    VmaAllocator allocator;
-    VmaAllocation img_allocation;
+    vma86box::VmaAllocator allocator;
+    vma86box::VmaAllocation img_allocation;
 
     PFN_vkGetPhysicalDeviceFeatures2KHR fn_vkGetPhysicalDeviceFeatures2KHR = nullptr;
 

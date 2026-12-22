@@ -56,26 +56,34 @@ static const struct {
     { &lpt_dac_stereo_device },
     { &lpt_dac_ftl_device },
     { &lpt_dac_soundjr_device },
+    { &lpt_msound_device },
     { &lpt_adlipt_device },
     { &lpt_opl3_device },
     { &lpt_cms_device },
     { &lpt_tnd_device },
     { &lpt_prt_text_device },
     { &lpt_prt_escp_device },
+    { &lpt_prt_pr201_device },
     { &lpt_prt_ps_device },
     { &lpt_prt_pcl_device },
     { &lpt_hasp_savquest_device },
-    { &lpt_ditto_device },
+    { &lpt_bpfdd_device },
+    { &lpt_bpmcd_device },
     { &char_pipe_lpt_device },
     { &char_file_lpt_device },
     { &char_loopback_lpt_device },
 
     { &char_serial_passthrough_com_device },
+    { &char_modem_device },
     { &char_pipe_com_device },
     { &char_file_com_device },
     { &char_stdio_com_device },
     { &char_loopback_com_device },
     { &char_fujinet_com_device },
+    { &char_midi_com_device },
+#ifdef USE_AUTOMATION
+    { &char_automation_com_device },
+#endif
 
     { 0 }
     // clang-format on
@@ -107,7 +115,7 @@ char_get_device(const int id)
     return char_devices[id].device;
 }
 
-const int
+int
 char_get_from_internal_name(const char *internal_name, int bus)
 {
     for (int i = 0; char_devices[i].device; i++) {

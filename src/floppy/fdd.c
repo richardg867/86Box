@@ -32,18 +32,29 @@
 #include <86box/machine.h>
 #include <86box/path.h>
 #include <86box/plat.h>
+#include <86box/runctl.h>
 #include <86box/ui.h>
 #include <86box/fdd.h>
+#include <86box/media.h>
+
 #include <86box/fdd_86f.h>
 #include <86box/fdd_fdi.h>
+#include <86box/fdd_d88.h>
+#include <86box/fdd_nfd.h>
 #include <86box/fdd_imd.h>
 #include <86box/fdd_img.h>
+#include <86box/fdd_kryoflux.h>
 #include <86box/fdd_pcjs.h>
+#include <86box/fdd_pfi.h>
+#include <86box/fdd_pri.h>
+#include <86box/fdd_psi.h>
+#include <86box/fdd_scp.h>
 #include <86box/fdd_mfm.h>
 #include <86box/fdd_td0.h>
 #include <86box/fdd_tape.h>
-#include <86box/fdc.h>
 #include <86box/fdd_audio.h>
+#include <86box/disksizes.h>
+#include <86box/fat_image.h>
 #include <86box/plat_floppy_ioctl.h>
 
 /* Flags:
@@ -71,17 +82,6 @@
 #define FLAG_IGNORE_DENSEL 512
 #define FLAG_PS2           1024
 
-typedef struct fdd_t {
-    int type;
-    int track;
-    int densel;
-    int head;
-    int turbo;
-    int check_bpb;
-} fdd_t;
-
-fdd_t fdd[FDD_NUM];
-
 enum {
     FDD_OP_NONE = 0,
     FDD_OP_READ,
@@ -91,52 +91,64 @@ enum {
     FDD_OP_FORMAT
 };
 
-typedef struct fdd_pending_op_t {
-    int     pending;
-    int     op;
-    int     sector;
-    int     track;
-    int     side;
-    int     density;
-    int     sector_size;
-    uint8_t fill;
-} fdd_pending_op_t;
-
-static fdd_pending_op_t fdd_pending[FDD_NUM];
-
 /* BIOS boot status tracking */
 static bios_boot_status_t bios_boot_status = BIOS_BOOT_POST;
 
-char  floppyfns[FDD_NUM][MAX_IMAGE_PATH_LEN];
-char *fdd_image_history[FDD_NUM][FLOPPY_IMAGE_HISTORY];
+fdd_drive_t drives[FDD_NUM];
 
-pc_timer_t fdd_poll_time[FDD_NUM];
-pc_timer_t fdd_seek_timer[FDD_NUM];
-int        fdd_seek_in_progress[FDD_NUM] = { 0, 0, 0, 0 };
+static void
+fdd_ready_spinup_complete(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+    drv->ready_spinup = 0;
+}
 
-static int fdd_notfound = 0;
-static int driveloaders[FDD_NUM];
-static int fdd_audio_profile[FDD_NUM] = { 0 };
+static void
+fdd_ready_cancel(fdd_drive_t *drv)
+{
+    timer_disable(&drv->ready_timer);
+    drv->ready_spinup = 0;
+}
 
-int writeprot[FDD_NUM];
-int fwriteprot[FDD_NUM];
-int fdd_changed[FDD_NUM];
-int ui_writeprot[FDD_NUM] = { 0, 0, 0, 0 };
-int drive_empty[FDD_NUM]  = { 1, 1, 1, 1 };
+void
+fdd_set_ready_delay_us(void *priv, uint32_t us)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
 
-DRIVE drives[FDD_NUM];
+    if (drv != NULL)
+        drv->ready_delay_us = us;
+}
 
-uint64_t motoron[FDD_NUM];
+static void
+fdd_ready_start_spinup(fdd_drive_t *drv)
+{
+    if (!drv->motoron || drv->empty || !fdd_get_flags(drv)) {
+        fdd_ready_cancel(drv);
+        return;
+    }
+    uint64_t spinup_us = drv->ready_delay_us;
+    if (spinup_us == 0) {
+        const int rpm = fdd_getrpm(drv);
+        spinup_us     = rpm > 0 ? 120000000ULL / (uint64_t) rpm : 400000ULL;
+    }
+    if (!drv->ready_timer.callback)
+        timer_add(&drv->ready_timer, fdd_ready_spinup_complete, drv, 0);
+    drv->ready_spinup = 1;
+    timer_set_delay_u64(&drv->ready_timer, spinup_us * TIMER_USEC);
+}
 
-fdc_t *fdd_fdc;
-
-d86f_handler_t d86f_handler[FDD_NUM];
+int
+fdd_is_ready(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+    return drv && fdd_get_flags(drv) && drv->motoron && !drv->empty && !drv->ready_spinup;
+}
 
 static const struct
 {
     const char *ext;
-    void (*load)(int drive, char *fn);
-    void (*close)(int drive);
+    void (*load)(void *priv, char *fn);
+    void (*close)(void *priv);
     int size;
 } loaders[] = {
     { "001",  img_load,  img_close,  -1 },
@@ -157,6 +169,7 @@ static const struct
     { "BIN",  img_load,  img_close,  -1 },
     { "CQ",   img_load,  img_close,  -1 },
     { "CQM",  img_load,  img_close,  -1 },
+    { "D88",  d88_load,  d88_close,  -1 },
     { "DDI",  img_load,  img_close,  -1 },
     { "DSK",  img_load,  img_close,  -1 },
     { "FDI",  fdi_load,  fdi_close,  -1 },
@@ -168,6 +181,12 @@ static const struct
     { "IMG",  img_load,  img_close,  -1 },
     { "JSON", pcjs_load, pcjs_close, -1 },
     { "MFM",  mfm_load,  mfm_close,  -1 },
+    { "NFD",  nfd_load,  nfd_close,  -1 },
+    { "PFI",  pfi_load,  pfi_close,  -1 },
+    { "PRI",  pri_load,  pri_close,  -1 },
+    { "PSI",  psi_load,  psi_close,  -1 },
+    { "RAW",  kryoflux_load, kryoflux_close, -1 },
+    { "SCP",  scp_load,  scp_close,  -1 },
     { "TD0",  td0_load,  td0_close,  -1 },
     { "VFD",  img_load,  img_close,  -1 },
     { "XDF",  img_load,  img_close,  -1 },
@@ -200,10 +219,8 @@ static const struct {
     { 86, FLAG_RPM_300 | FLAG_DS | FLAG_HOLE0 | FLAG_HOLE1 | FLAG_DOUBLE_STEP | FLAG_PS2,                          "3.5\" 1.44M",             "35_2hd"          },
     /* TODO: 3.5" DD, Equivalent to TEAC FD-235GF */
     //    { 86, FLAG_RPM_300 | FLAG_RPM_360 | FLAG_DS | FLAG_HOLE0 | FLAG_HOLE1 | FLAG_DOUBLE_STEP, "3.5\" 1.25M", "35_2hd_2mode" },
-    /* 3.5" HD PC-98 */
-    { 86, FLAG_RPM_300 | FLAG_RPM_360 | FLAG_DS | FLAG_HOLE0 | FLAG_HOLE1 | FLAG_DOUBLE_STEP | FLAG_INVERT_DENSEL, "3.5\" 1.25M PC-98",       "35_2hd_nec"      },
     /* 3.5" HD 3-Mode, Equivalent to TEAC FD-235HG */
-    { 86, FLAG_RPM_300 | FLAG_RPM_360 | FLAG_DS | FLAG_HOLE0 | FLAG_HOLE1 | FLAG_DOUBLE_STEP,                      "3.5\" 1.44M 300/360 RPM", "35_2hd_3mode"    },
+    { 86, FLAG_RPM_300 | FLAG_RPM_360 | FLAG_DS | FLAG_HOLE0 | FLAG_HOLE1 | FLAG_DOUBLE_STEP | FLAG_PS2,           "3.5\" 1.44M/1.25M 300/360 RPM", "35_2hd_3mode"    },
     /* 3.5" ED, Equivalent to TEAC FD-235J */
     { 86, FLAG_RPM_300 | FLAG_DS | FLAG_HOLE0 | FLAG_HOLE1 | FLAG_HOLE2 | FLAG_DOUBLE_STEP,                        "3.5\" 2.88M",             "35_2ed"          },
     /* 3.5" ED Dual RPM, Equivalent to TEAC FD-335J */
@@ -283,31 +300,37 @@ fdd_is_post_complete(void)
 }
 
 void
-fdd_set_audio_profile(int drive, int profile)
+fdd_set_audio_profile(void *priv, int profile)
 {
-    if (drive < 0 || drive >= FDD_NUM)
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if (drv == NULL)
         return;
-    if (profile < 0 || profile >= FDD_AUDIO_PROFILE_MAX)
+    if ((profile < 0) || (profile >= FDD_AUDIO_PROFILE_MAX))
         profile = 0;
-    fdd_audio_profile[drive] = profile;
+    drv->audio_profile = profile;
 }
 
 int
-fdd_get_audio_profile(int drive)
+fdd_get_audio_profile(void *priv)
 {
-    if (drive < 0 || drive >= FDD_NUM)
-        return 0;
-    return fdd_audio_profile[drive];
+    const fdd_drive_t *drv = (fdd_drive_t *) priv;
+    int                ret = 0;
+
+    if (drv != NULL)
+        ret = drv->audio_profile;
+
+    return ret;
 }
 
 char *
-fdd_getname(int type)
+fdd_getname(const int type)
 {
     return (char *) drive_types[type].name;
 }
 
 char *
-fdd_get_internal_name(int type)
+fdd_get_internal_name(const int type)
 {
     return (char *) drive_types[type].internal_name;
 }
@@ -315,94 +338,107 @@ fdd_get_internal_name(int type)
 int
 fdd_get_from_internal_name(char *s)
 {
-    int c = 0;
+    int c   = 0;
+    int ret = 0;
 
     while (strlen(drive_types[c].internal_name)) {
-        if (!strcmp((char *) drive_types[c].internal_name, s))
-            return c;
+        if (!strcmp((char *) drive_types[c].internal_name, s)) {
+            ret = c;
+            break;
+        }
         c++;
     }
 
-    return 0;
+    return ret;
 }
 
 /* This is needed for the dump as 86F feature. */
 void
-fdd_do_seek(int drive, int track)
+fdd_do_seek(void *priv, const int track)
 {
-    if (drives[drive].seek)
-        drives[drive].seek(drive, track);
+    const fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if ((drv != NULL) && (drv->fmt.seek != NULL))
+        drv->fmt.seek(priv, track);
 }
 
 static void
-fdd_do_seek_ex(const int drive, const int track)
+fdd_do_seek_ex(const void *priv, const int track)
 {
-    if (fdd_tape_present(drive))
-        fdd_do_seek(drive, track);
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if (drv == NULL)
+        return;
+
+    if (fdd_tape_present(drv))
+        fdd_do_seek(drv, track);
     else {
-        const int      head = fdd_get_head(drive);
-        uint32_t       pos  = d86f_get_track_pos(drive);
-        const uint32_t old  = d86f_get_raw_size(drive, head);
+        const int      head = fdd_get_head(drv);
+        uint32_t       pos  = d86f_get_track_pos(drv);
+        const uint32_t old  = d86f_get_raw_size(drv, head);
 
-        fdd_do_seek(drive, track);
+        fdd_do_seek(drv, track);
 
-        const uint32_t new  = d86f_get_raw_size(drive, head);
+        const uint32_t new  = d86f_get_raw_size(drv, head);
         pos                 = (uint32_t) round((((double) pos) / ((double) old)) * ((double) new));
-        d86f_set_track_pos(drive, pos);
+        d86f_set_track_pos(drv, pos);
     }
 }
 
 void
-fdd_forced_seek(int drive, int track_diff)
+fdd_forced_seek(void *priv, const int track_diff)
 {
-    fdd[drive].track += track_diff;
+    fdd_drive_t *drv     = (fdd_drive_t *) priv;
 
-    if (fdd[drive].track < 0)
-        fdd[drive].track = 0;
+    drv->track += track_diff;
 
-    if (fdd[drive].track > drive_types[fdd[drive].type].max_track)
-        fdd[drive].track = drive_types[fdd[drive].type].max_track;
+    if (drv->track < 0)
+        drv->track = 0;
 
-    fdd_do_seek_ex(drive, fdd[drive].track);
+    if (drv->track > drive_types[drv->type].max_track)
+        drv->track = drive_types[drv->type].max_track;
+
+    fdd_do_seek_ex(drv, drv->track);
 }
 
 static void
 fdd_seek_complete_callback(void *priv)
 {
-    DRIVE *drive = (DRIVE *) priv;
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
 
-    fdd_seek_in_progress[drive->id] = 0;
+    drv->seek_in_progress = 0;
 
-    fdd_log("fdd_seek_complete_callback(drive=%d) - TIMER FIRED! seek_in_progress=1\n", drive->id);
+    fdd_log("fdd_seek_complete_callback(drive=%d) - TIMER FIRED! seek_in_progress=1\n",
+            drv->id);
     fdd_log("Notifying FDC of seek completion\n");
-    fdd_do_seek_ex(drive->id, fdd[drive->id].track);
+    fdd_do_seek_ex(drv, drv->track);
 
-    int had_pending = fdd_pending[drive->id].pending;
+    int had_pending = drv->pending.pending;
     if (had_pending) {
-        fdd_pending_op_t *po = &fdd_pending[drive->id];
+        fdd_pending_op_t *po = &drv->pending;
         fdd_log("Starting deferred op %d after seek on drive %d (trk=%d, side=%d, sec=%d)\n",
-                po->op, drive->id, po->track, po->side, po->sector);
+                po->op, drv->id, po->track, po->side, po->sector);
 
         switch (po->op) {
             case FDD_OP_READ:
-                if (drives[drive->id].readsector)
-                    drives[drive->id].readsector(drive->id, po->sector, po->track, po->side, po->density, po->sector_size);
+                if (drv->fmt.readsector)
+                    drv->fmt.readsector(drv, po->sector, po->track, po->side, po->density, po->sector_size);
                 break;
             case FDD_OP_WRITE:
-                if (drives[drive->id].writesector)
-                    drives[drive->id].writesector(drive->id, po->sector, po->track, po->side, po->density, po->sector_size);
+                if (drv->fmt.writesector)
+                    drv->fmt.writesector(drv, po->sector, po->track, po->side, po->density, po->sector_size);
                 break;
             case FDD_OP_COMPARE:
-                if (drives[drive->id].comparesector)
-                    drives[drive->id].comparesector(drive->id, po->sector, po->track, po->side, po->density, po->sector_size);
+                if (drv->fmt.comparesector)
+                    drv->fmt.comparesector(drv, po->sector, po->track, po->side, po->density, po->sector_size);
                 break;
             case FDD_OP_READADDR:
-                if (drives[drive->id].readaddress)
-                    drives[drive->id].readaddress(drive->id, po->side, po->density);
+                if (drv->fmt.readaddress)
+                    drv->fmt.readaddress(drv, po->side, po->density);
                 break;
             case FDD_OP_FORMAT:
-                if (drives[drive->id].format)
-                    drives[drive->id].format(drive->id, po->side, po->density, po->fill);
+                if (drv->fmt.format)
+                    drv->fmt.format(drv, po->side, po->density, po->fill);
                 break;
             default:
                 break;
@@ -412,8 +448,8 @@ fdd_seek_complete_callback(void *priv)
         po->op      = FDD_OP_NONE;
     }
 
-    if (!had_pending || fdd_tape_present(drive->id))
-        fdc_seek_complete_interrupt(fdd_fdc, drive->id);
+    if ((drv->ctrl != NULL) && (!had_pending || fdd_tape_present(drv)))
+        drv->ctrl->seek_complete_interrupt(drv->ctrl_priv, drv->id & 3);
 }
 
 /*
@@ -421,24 +457,29 @@ fdd_seek_complete_callback(void *priv)
    Applies only if this is not a tape drive.
  */
 static int
-fdd_defer_op(int drive)
+fdd_defer_op(void *priv)
 {
-    return fdd_seek_in_progress[drive] && !fdd_tape_present(drive);
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return drv->seek_in_progress && !fdd_tape_present(drv);
 }
 
 void
-fdd_seek(int drive, int track_diff)
+fdd_seek(void *priv, const int track_diff)
 {
-    fdd_log("fdd_seek(drive=%d, track_diff=%d)\n", drive, track_diff);
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    fdd_log("fdd_seek(drive=%d, track_diff=%d)\n", drv->id, track_diff);
     if (track_diff == 0)
         return;
 
-    if (fdd_seek_in_progress[drive]) {
-        fdd_log("Seek already in progress for drive %d, ignoring new seek request\n", drive);
+    if (drv->seek_in_progress) {
+        fdd_log("Seek already in progress for drive %d, ignoring new seek request\n",
+                drv->id);
         return;
     }
 
-    if (fdd_tape_present(drive)) {
+    if (fdd_tape_present(drv)) {
         /*
            A floppy tape drive has no cylinders and no head to position: it
            counts the step pulses in each burst and reads them as a QIC-117
@@ -451,98 +492,110 @@ fdd_seek(int drive, int track_diff)
            The seek must also complete promptly: the host sends one command
            per seek and waits for the interrupt each time.
          */
-        const int step_time_us = fdd_tape_step(drive, abs(track_diff));
+        const int step_time_us = fdd_tape_step(drv, abs(track_diff));
 
-        fdd_seek_in_progress[drive] = 1;
+        drv->seek_in_progress = 1;
 
-        if (!fdd_seek_timer[drive].callback)
-            timer_add(&(fdd_seek_timer[drive]), fdd_seek_complete_callback, &drives[drive], 0);
+        if (!drv->seek_timer.callback)
+            timer_add(&drv->seek_timer, fdd_seek_complete_callback, drv, 0);
 
-        timer_set_delay_u64(&fdd_seek_timer[drive], (uint64_t) step_time_us * TIMER_USEC);
+        timer_set_delay_u64(&drv->seek_timer, (uint64_t) step_time_us * TIMER_USEC);
         return;
     }
 
-    int old_track = fdd[drive].track;
-    const int ibm5140 = fdd_fdc && (fdd_fdc->flags & FDC_FLAG_IBM5140);
-    const int degated = ibm5140 && fdd_fdc->drive_interface_gated;
+    int old_track = drv->track;
+    const int ibm5140 = (drv->ctrl != NULL) &&
+                        drv->ctrl->is_ibm5140(drv->ctrl_priv);
+    const int degated = ibm5140 &&
+                        drv->ctrl->is_interface_gated(drv->ctrl_priv);
 
     if (!degated)
-        fdd[drive].track += track_diff;
+        drv->track += track_diff;
 
-    if (fdd[drive].track < 0)
-        fdd[drive].track = 0;
+    if (drv->track < 0)
+        drv->track = 0;
 
-    if (fdd[drive].track > drive_types[fdd[drive].type].max_track)
-        fdd[drive].track = drive_types[fdd[drive].type].max_track;
+    if (drv->track > drive_types[drv->type].max_track)
+        drv->track = drive_types[drv->type].max_track;
 
-    if (!degated && (!ibm5140 || !drive_empty[drive]))
-        fdd_changed[drive] = 0;
+    if (!degated && (!ibm5140 || !drv->empty))
+        drv->changed = 0;
 
-    if (fdd[drive].turbo) {
-        fdd_do_seek_ex(drive, fdd[drive].track);
+    if (drv->turbo) {
+        fdd_do_seek_ex(drv, drv->track);
     } else {
         /* Trigger appropriate audio for track movements */
-        int actual_track_diff = abs(old_track - fdd[drive].track);
+        int actual_track_diff = abs(old_track - drv->track);
         if (actual_track_diff > 0) {
             /* Multi-track seek */
-            fdd_audio_play_multi_track_seek(drive, old_track, fdd[drive].track);
+            fdd_audio_play_multi_track_seek(drv, old_track,
+                                            drv->track);
         }
 
-        fdd_seek_in_progress[drive] = 1;
+        drv->seek_in_progress = 1;
 
-        if (!fdd_seek_timer[drive].callback) {
-            timer_add(&(fdd_seek_timer[drive]), fdd_seek_complete_callback, &drives[drive], 0);
+        if (!drv->seek_timer.callback) {
+            timer_add(&drv->seek_timer, fdd_seek_complete_callback,
+                      drv, 0);
         }
 
         /* Determine seek direction - seeking down means moving toward track 0 */
-        int is_seek_down = (fdd[drive].track < old_track);
+        const int is_seek_down = (drv->track < old_track);
 
         /* Get seek timings from audio profile configuration with direction awareness */
         const int step_count = ibm5140 && !degated &&
-                               ((fdd_fdc->command & 0x1f) == 0x07) ?
+                               ((drv->xfer.command & 0x1f) == 0x07) ?
                                actual_track_diff : abs(track_diff);
         double seek_time_us = ibm5140 ? 6000.0 * step_count :
-                              fdd_audio_get_seek_time(drive, actual_track_diff, is_seek_down);
+                              fdd_audio_get_seek_time(drv, actual_track_diff,
+                                                      is_seek_down);
         if (seek_time_us < 1) {
             seek_time_us = DEFAULT_SEEK_TIME_MS * 1000;
         }
 
         fdd_log("Seek timing for drive %d: %.2f µs (%s)\n",
-                drive, seek_time_us, is_seek_down ? "DOWN" : "UP");
-        uint64_t seek_delay_us = seek_time_us * TIMER_USEC;
-        timer_set_delay_u64(&fdd_seek_timer[drive], seek_delay_us);
+                drv->id, seek_time_us, is_seek_down ? "DOWN" : "UP");
+        const uint64_t seek_delay_us = (uint64_t) (seek_time_us * (double) TIMER_USEC);
+        timer_set_delay_u64(&drv->seek_timer, seek_delay_us);
     }
 }
 
 int
-fdd_track0(int drive)
+fdd_track0(void *priv)
 {
-    fdd_log("fdd_track0(drive=%d)\n", drive);
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
 
-    /* On a floppy tape drive, TRK0 is the drive's result line. */
-    if (fdd_tape_present(drive))
-        return fdd_tape_track0(drive);
-
-    /* If drive is disabled, TRK0 never gets set. */
-    if (!drive_types[fdd[drive].type].max_track)
+    if (drv == NULL)
         return 0;
 
-    return !fdd[drive].track;
+    fdd_log("fdd_track0(drive=%d)\n", drv->id);
+
+    /* On a floppy tape drive, TRK0 is the drive's result line. */
+    if (fdd_tape_present(drv))
+        return fdd_tape_track0(drv);
+
+    /* If drive is disabled, TRK0 never gets set. */
+    if (!drive_types[drv->type].max_track)
+        return 0;
+
+    return !drv->track;
 }
 
 int
 fdd_get_type_max_track(int type)
 {
-    if (type < 0 || type >= (sizeof(drive_types) / sizeof(drive_types[0])))
+    if (type < 0 || type >= (int) (sizeof(drive_types) / sizeof(drive_types[0])))
         return 0;
 
     return drive_types[type].max_track;
 }
 
 int
-fdd_current_track(int drive)
+fdd_current_track(void *priv)
 {
-    return fdd[drive].track;
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return drv->track;
 }
 
 static int
@@ -556,50 +609,47 @@ fdd_type_invert_densel(int type)
         ret = (machines[machine].init == machine_ps2_8086_init) ||
               (!!strstr(machine_getname(machine), "PS/1")) ||
               (!!strstr(machine_getname(machine), "PS/2")) ||
-              (!!strstr(machine_getname(machine), "PS/55"));
+              (!!strstr(machine_getname(machine), "PS/55")) ||
+              (!!strstr(machine_getname(machine), "PC-98"));
     } else
         ret = drive_types[type].flags & FLAG_INVERT_DENSEL;
 
     return ret;
 }
 
-static int
-fdd_invert_densel(int drive)
-{
-    int ret = fdd_type_invert_densel(fdd[drive].type);
-
-    return ret;
-}
-
 void
-fdd_set_densel(int densel)
+fdd_set_densel(const int bus, const int densel)
 {
-    for (uint8_t i = 0; i < FDD_NUM; i++) {
-        if (fdd_invert_densel(i))
-            fdd[i].densel = densel ^ 1;
+    for (uint8_t i = 0; i < 4; i++) {
+        fdd_drive_t *drv = &(drives[bus + i]);
+
+        if (fdd_type_invert_densel(drv->type))
+            drv->densel = densel ^ 1;
         else
-            fdd[i].densel = densel;
+            drv->densel = densel;
     }
 }
 
 int
-fdd_getrpm(int drive)
+fdd_getrpm(void *priv)
 {
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
     int densel = 0;
     int hole;
 
-    hole   = fdd_hole(drive);
-    densel = fdd[drive].densel;
+    hole   = fdd_hole(drv);
+    densel = drv->densel;
 
-    if (fdd_invert_densel(drive))
+    if (fdd_type_invert_densel(drv->type))
         densel ^= 1;
 
-    if (!(drive_types[fdd[drive].type].flags & FLAG_RPM_360))
+    if (!(drive_types[drv->type].flags & FLAG_RPM_360))
         return 300;
-    if (!(drive_types[fdd[drive].type].flags & FLAG_RPM_300))
+    if (!(drive_types[drv->type].flags & FLAG_RPM_300))
         return 360;
 
-    if (drive_types[fdd[drive].type].flags & FLAG_525)
+    if (drive_types[drv->type].flags & FLAG_525)
         return densel ? 360 : 300;
     else {
         /* fdd_hole(drive) returns 0 for double density media, 1 for high density, and 2 for extended density. */
@@ -611,161 +661,298 @@ fdd_getrpm(int drive)
 }
 
 int
-fdd_can_read_medium(int drive)
+fdd_can_read_medium(void *priv)
 {
-    int hole = fdd_hole(drive);
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    int hole = fdd_hole(drv);
 
     hole = 1 << (hole + 4);
 
-    return !!(fdd_get_flags(drive) & hole);
+    return !!(fdd_get_flags(drv) & hole);
 }
 
 int
-fdd_doublestep_40(int drive)
+fdd_doublestep_40(void *priv)
 {
-    return !!(drive_types[fdd[drive].type].flags & FLAG_DOUBLE_STEP);
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return !!(drive_types[drv->type].flags & FLAG_DOUBLE_STEP);
 }
 
 int
-fdd_is_pcjx_360(int drive)
+fdd_is_pcjx_360(void *priv)
 {
-    if ((drive < 0) || (drive >= FDD_NUM) || !machine_is_pcjx(machine))
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if ((drv == NULL) || !machine_is_pcjx(machine))
         return 0;
 
-    const int flags = fdd_get_flags(drive);
-    return (drive_types[fdd[drive].type].max_track >= 80) &&
+    const int flags = fdd_get_flags(drv);
+    return (drive_types[drv->type].max_track >= 80) &&
            !(flags & FLAG_525) && ((flags & (FLAG_DS | FLAG_HOLE0)) == (FLAG_DS | FLAG_HOLE0));
 }
 
 void
-fdd_set_type(int drive, int type)
+fdd_set_type(void *priv, int type)
 {
-    if (fdd_type_invert_densel(fdd[drive].type) != fdd_type_invert_densel(type))
-        fdd[drive].densel ^= 1;
-    fdd[drive].type = type;
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if (drv->folder_image && drv->type != type)
+        fdd_close(drv);
+    if (fdd_type_invert_densel(drv->type) != fdd_type_invert_densel(type))
+        drv->densel ^= 1;
+    drv->type = type;
 }
 
 int
-fdd_get_type(int drive)
+fdd_get_type(void *priv)
 {
-    return fdd[drive].type;
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return drv->type;
 }
 
 int
-fdd_get_flags(int drive)
+fdd_get_flags(void *priv)
 {
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
     /* A floppy tape drive answers on this drive select line instead of
        whatever floppy drive may be configured on it. */
-    if (fdd_tape_present(drive))
-        return fdd_tape_get_flags(drive);
+    if (fdd_tape_present(drv))
+        return fdd_tape_get_flags(drv);
 
-    return drive_types[fdd[drive].type].flags;
+    return drive_types[drv->type].flags;
 }
 
 int
-fdd_is_525(int drive)
+fdd_type_is_525(int type)
 {
-    return fdd_get_flags(drive) & FLAG_525;
-}
-
-int
-fdd_supports_360_rpm(int drive)
-{
-    return fdd_get_flags(drive) & FLAG_RPM_360;
-}
-
-int
-fdd_is_dd(int drive)
-{
-    return (fdd_get_flags(drive) & 0x70) == 0x10;
-}
-
-int
-fdd_is_hd(int drive)
-{
-    return fdd_get_flags(drive) & FLAG_HOLE1;
-}
-
-int
-fdd_is_ed(int drive)
-{
-    return fdd_get_flags(drive) & FLAG_HOLE2;
-}
-
-int
-fdd_is_double_sided(int drive)
-{
-    return fdd_get_flags(drive) & FLAG_DS;
-}
-
-void
-fdd_set_head(int drive, int head)
-{
-    fdd_log("fdd_set_head(%d, %d)\n", drive, head);
-    if (head && !fdd_is_double_sided(drive))
-        fdd[drive].head = 0;
-    else
-        fdd[drive].head = head;
-}
-
-int
-fdd_get_head(int drive)
-{
-    if (!fdd_is_double_sided(drive))
+    if (type <= 0 || type >= ((int) (sizeof(drive_types) / sizeof(drive_types[0])) - 1))
         return 0;
-    return fdd[drive].head;
-}
 
-void
-fdd_set_turbo(int drive, int turbo)
-{
-    fdd[drive].turbo = turbo;
+    return !!(drive_types[type].flags & FLAG_525);
 }
 
 int
-fdd_get_turbo(int drive)
+fdd_is_525(void *priv)
 {
-    return fdd[drive].turbo;
-}
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
 
-void
-fdd_set_check_bpb(int drive, int check_bpb)
-{
-    fdd[drive].check_bpb = check_bpb;
+    return fdd_get_flags(drv) & FLAG_525;
 }
 
 int
-fdd_get_check_bpb(int drive)
+fdd_supports_360_rpm(void *priv)
 {
-    return fdd[drive].check_bpb;
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return fdd_get_flags(drv) & FLAG_RPM_360;
 }
 
 int
-fdd_get_densel(int drive)
+fdd_is_dd(void *priv)
 {
-    return fdd[drive].densel;
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return (fdd_get_flags(drv) & 0x70) == 0x10;
+}
+
+int
+fdd_is_hd(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return fdd_get_flags(drv) & FLAG_HOLE1;
+}
+
+int
+fdd_is_ed(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return fdd_get_flags(drv) & FLAG_HOLE2;
+}
+
+int
+fdd_is_double_sided(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return fdd_get_flags(drv) & FLAG_DS;
 }
 
 void
-fdd_load(int drive, char *fn)
+fdd_set_head(void *priv, int head)
 {
-    fdd_log("fdd_load(%d, %s)\n", drive, fn);
-    int         c = 0;
-    int         size;
-    const char *p;
-    FILE       *fp;
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    fdd_log("fdd_set_head(%d, %d)\n", drv->id, head);
+    if (head && !fdd_is_double_sided(drv))
+        drv->head = 0;
+    else
+        drv->head = head;
+}
+
+int
+fdd_get_head(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+    int          ret = 0;
+
+    if (fdd_is_double_sided(drv))
+        ret = drv->head;
+
+    return ret;
+}
+
+void
+fdd_set_turbo(void *priv, const int turbo)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    drv->turbo = turbo;
+}
+
+int
+fdd_get_turbo(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return drv->turbo;
+}
+
+void
+fdd_set_check_bpb(void *priv, int check_bpb)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    drv->check_bpb = check_bpb;
+}
+
+int
+fdd_get_check_bpb(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return drv->check_bpb;
+}
+
+int
+fdd_get_densel(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    return drv->densel;
+}
+
+static __inline uint64_t fdd_byteperiod(void *priv);
+
+static void
+fdd_media_inserted(fdd_drive_t *drv)
+{
+    drv->empty = 0;
+    fdd_ready_start_spinup(drv);
+    fdd_forced_seek(drv, 0);
+    drv->changed = 1;
+    /* A drive with its motor already running may have no poll timer. */
+    if (drv->motoron)
+        timer_set_delay_u64(&drv->poll_time, fdd_byteperiod(drv));
+    ui_sb_update_icon_wp(SB_FLOPPY | drv->id, drv->writeprot);
+}
+
+/* Mounts a folder or an archive as a FAT12 disk in the drive's own format, built in memory.
+   Writes go to that copy and are lost when it is ejected. */
+int
+fdd_mount_folder(void *priv, const char *path, int read_only, int *left_out)
+{
+    fdd_drive_t *drv   = (fdd_drive_t *) priv;
+    int          flags = fdd_get_flags(drv);
+    char         mounted_path[sizeof(drv->image_path)];
+
+    if (left_out)
+        *left_out = 0;
+
+    if (fdd_tape_present(drv) || (drive_types[drv->type].max_track <= 0))
+        return FAT_IMAGE_UNSUPPORTED;
+    const int path_length = snprintf(mounted_path, sizeof(mounted_path), "%s%s", read_only ? "wp://" : "", path);
+    if ((path_length < 0) || ((size_t) path_length >= sizeof(mounted_path)))
+        return FAT_IMAGE_READ_ERROR;
+
+    disk_size_t format;
+    if (flags & FLAG_525) {
+        if (flags & FLAG_HOLE1)
+            format = disk_sizes[6]; /* 1.2M */
+        else if (!(flags & FLAG_DS))
+            format = disk_sizes[1]; /* 180K */
+        else
+            format = disk_sizes[(flags & FLAG_DOUBLE_STEP) ? 5 : 3]; /* 720K or 360K */
+    } else if (flags & FLAG_HOLE2)
+        format = disk_sizes[11]; /* 2.88M */
+    else if (flags & FLAG_HOLE1)
+        format = disk_sizes[(flags & FLAG_INVERT_DENSEL) ? 7 : 8]; /* PC-98 1.25M or 1.44M */
+    else if (fdd_is_pcjx_360(drv))
+        format = disk_sizes[3]; /* PC JX 40-cylinder, double-sided 360K */
+    else {
+        format = disk_sizes[5]; /* 720K */
+        if (!(flags & FLAG_DS)) {
+            /* 80-cylinder, single-sided 360K. */
+            format.sides = 1;
+            format.spfat = 2;
+        }
+    }
+
+    fat_image_params_t params = {
+        .sectors           = (uint64_t) format.tracks * format.sides * format.sectors,
+        .sector_size       = 128 << format.sector_len,
+        .sectors_per_track = format.sectors,
+        .heads             = format.sides,
+        .pc98              = format.sector_len == 3,
+        .media_desc        = format.media_desc,
+        .spc               = format.spc,
+        .num_fats          = format.num_fats,
+        .spfat             = format.spfat,
+        .root_entries      = format.root_dir_entries
+    };
+    uint8_t           *image  = NULL;
+    fat_image_result_t result = fat_image_create_mem(path, &params, &image, left_out);
+    if (result != FAT_IMAGE_OK)
+        return result;
+
+    if (drv->d86f_priv)
+        fdd_close(drv);
+    d86f_setup(drv);
+    drv->read_only = !!read_only;
+    if (!img_load_ram(drv, image, &format)) {
+        free(image);
+        fdd_close(drv);
+        return FAT_IMAGE_NO_MEMORY;
+    }
+    memcpy(drv->image_path, mounted_path, (size_t) path_length + 1);
+    fdd_media_inserted(drv);
+    ui_sb_update_icon_state(SB_FLOPPY | drv->id, 0);
+    return FAT_IMAGE_OK;
+}
+
+void
+fdd_load(void *priv, char *fn)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    fdd_log("fdd_load(%d, %s)\n", drv->id, fn);
     int         offs = 0;
 
     if (!fn)
         return;
 
     /* This drive select line belongs to the tape drive, not to a floppy. */
-    if (fdd_tape_present(drive))
+    if (fdd_tape_present(drv))
         return;
 
     if (strstr(fn, "wp://") == fn) {
-        offs                = 5;
-        ui_writeprot[drive] = 1;
+        offs           = 5;
+        drv->read_only = 1;
     }
     fn += offs;
 
@@ -773,179 +960,316 @@ fdd_load(int drive, char *fn)
     if (strstr(fn, "ioctl://") == fn) {
         const char *device_path = fn + 8;
 
-        if (floppyfns[drive] != (fn - offs)) {
-            strncpy(floppyfns[drive], fn - offs, sizeof(floppyfns[drive]) - 1);
-            floppyfns[drive][sizeof(floppyfns[drive]) - 1] = '\0';
+        if (drv->image_path != (fn - offs)) {
+            strncpy(drv->image_path, fn - offs, sizeof(drv->image_path) - 1);
+            drv->image_path[sizeof(drv->image_path) - 1] = '\0';
         }
 
-        d86f_setup(drive);
+        d86f_setup(drv);
 
-        img_load_raw_device(drive, device_path);
+        img_load_raw_device(drv, device_path);
 
-        if (floppyfns[drive][0] == '\0') {
-            drive_empty[drive] = 1;
-            fdd_set_head(drive, 0);
-            ui_sb_update_icon_state(SB_FLOPPY | drive, 1);
+        if (drv->image_path[0] == '\0') {
+            drv->empty = 1;
+            fdd_ready_cancel(drv);
+            fdd_set_head(drv, 0);
+            ui_sb_update_icon_state(SB_FLOPPY | drv->id, 1);
             return;
         }
 
-        drive_empty[drive] = 0;
+        drv->empty = 0;
+        fdd_ready_start_spinup(drv);
 
-        fdd_forced_seek(drive, 0);
-        fdd_changed[drive] = 1;
-        ui_sb_update_icon_wp(SB_FLOPPY | drive, ui_writeprot[drive]);
+        fdd_forced_seek(drv, 0);
+        drv->changed = 1;
+        ui_sb_update_icon_wp(SB_FLOPPY | drv->id, drv->writeprot);
         return;
     }
 
-    p = path_get_extension(fn);
-    if (!p)
+    if (fat_image_is_source(fn)) {
+        if (fdd_mount_folder(drv, fn, drv->read_only, NULL) == FAT_IMAGE_OK)
+            return;
+        goto load_failed;
+    }
+
+    const char *p = path_get_extension(fn);
+    if (p == NULL)
         return;
-    fp = plat_fopen(fn, "rb");
+    FILE *fp = plat_fopen(fn, "rb");
     if (fp) {
         if (fseek(fp, -1, SEEK_END) == -1)
             fatal("fdd_load(): Error seeking to the end of the file\n");
-        size = ftell(fp) + 1;
+        const int size = ftell(fp) + 1;
         fclose(fp);
+        int c = 0;
         while (loaders[c].ext) {
             if (!strcasecmp(p, (char *) loaders[c].ext) && (size == loaders[c].size || loaders[c].size == -1)) {
-                driveloaders[drive] = c;
-                if (floppyfns[drive] != (fn - offs)) {
-                    strncpy(floppyfns[drive], fn - offs, sizeof(floppyfns[drive]) - 1);
-                    floppyfns[drive][sizeof(floppyfns[drive]) - 1] = '\0';
+                drv->image_close = loaders[c].close;
+                if (drv->image_path != (fn - offs)) {
+                    strncpy(drv->image_path, fn - offs,
+                           sizeof(drv->image_path) - 1);
+                    drv->image_path[sizeof(drv->image_path) - 1] = '\0';
                 }
-                d86f_setup(drive);
-                loaders[c].load(drive, floppyfns[drive] + offs);
-                drive_empty[drive] = 0;
-                fdd_forced_seek(drive, 0);
-                fdd_changed[drive] = 1;
-                ui_sb_update_icon_wp(SB_FLOPPY | drive, ui_writeprot[drive]);
+                d86f_setup(drv);
+                loaders[c].load(drv, drv->image_path + offs);
+                if (!drv->image_path[0])
+                    goto load_failed;
+                fdd_media_inserted(drv);
                 return;
             }
             c++;
         }
     }
-    drive_empty[drive] = 1;
-    fdd_set_head(drive, 0);
-    memset(floppyfns[drive], 0, sizeof(floppyfns[drive]));
-    ui_sb_update_icon_state(SB_FLOPPY | drive, 1);
+load_failed:
+    drv->empty = 1;
+    fdd_ready_cancel(drv);
+    fdd_set_head(drv, 0);
+    memset(drv->image_path, 0, sizeof(drv->image_path));
+    ui_sb_update_icon_state(SB_FLOPPY | drv->id, 1);
 }
 
 void
-fdd_close(int drive)
+fdd_format_set(fdd_drive_t *drv, const fdd_format_t *fmt)
 {
+    if ((drv == NULL) || (fmt == NULL))
+        return;
+
+    if (fmt->seek != NULL)
+        drv->fmt.seek = fmt->seek;
+    if (fmt->readsector != NULL)
+        drv->fmt.readsector = fmt->readsector;
+    if (fmt->writesector != NULL)
+        drv->fmt.writesector = fmt->writesector;
+    if (fmt->comparesector != NULL)
+        drv->fmt.comparesector = fmt->comparesector;
+    if (fmt->readaddress != NULL)
+        drv->fmt.readaddress = fmt->readaddress;
+    if (fmt->format != NULL)
+        drv->fmt.format = fmt->format;
+    if (fmt->hole != NULL)
+        drv->fmt.hole = fmt->hole;
+    if (fmt->byteperiod != NULL)
+        drv->fmt.byteperiod = fmt->byteperiod;
+    if (fmt->stop != NULL)
+        drv->fmt.stop = fmt->stop;
+    if (fmt->poll != NULL)
+        drv->fmt.poll = fmt->poll;
+}
+
+void
+fdd_format_clear(fdd_drive_t *drv)
+{
+    if (drv != NULL)
+        memset(&drv->fmt, 0x00, sizeof(drv->fmt));
+}
+
+void
+fdd_close(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
     /* Closing a tape drive ejects the cartridge; the drive stays on the cable. */
-    if (fdd_tape_present(drive)) {
+    if (fdd_tape_present(drv)) {
         fdd_tape_eject();
         return;
     }
 
-    d86f_stop(drive); /* Call this first of all to make sure the 86F poll is back to idle state. */
+    const int pc98 = drv->ctrl && drv->ctrl->is_pc98 && drv->ctrl->is_pc98(drv->ctrl_priv);
+    /* A standalone mechanical seek can finish without a disk. A deferred
+     * media command must stop before its image is closed. */
+    const int keep_seek = pc98 && drv->seek_in_progress && !drv->pending.pending;
+    if (pc98 && !keep_seek) {
+        timer_disable(&drv->seek_timer);
+        memset(&drv->pending, 0, sizeof(drv->pending));
+    }
+    if (!keep_seek)
+        drv->seek_in_progress = 0;
 
-    drives[drive].hole          = NULL;
-    drives[drive].poll          = NULL;
-    drives[drive].seek          = NULL;
-    drives[drive].readsector    = NULL;
-    drives[drive].writesector   = NULL;
-    drives[drive].comparesector = NULL;
-    drives[drive].readaddress   = NULL;
-    drives[drive].format        = NULL;
-    drives[drive].byteperiod    = NULL;
-    drives[drive].stop          = NULL;
-    fdd_seek_in_progress[drive] = 0;
+    d86f_stop(drv);
+    if (!drv->empty && drv->ctrl && drv->ctrl->media_removed)
+        drv->ctrl->media_removed(drv->ctrl_priv, drv->id & 3);
 
-    if (strstr(floppyfns[drive], "ioctl://") != NULL) {
-        floppy_ioctl_close(drive);
-        img_close(drive);
-    } else if (loaders[driveloaders[drive]].close)
-        loaders[driveloaders[drive]].close(drive);
+    fdd_format_clear(drv);
 
-    drive_empty[drive] = 1;
-    fdd_set_head(drive, 0);
-    floppyfns[drive][0] = 0;
-    d86f_destroy(drive);
-    ui_sb_update_icon_state(SB_FLOPPY | drive, 1);
+    if (drv->folder_image) {
+        img_close(drv);
+        drv->folder_image = 0;
+    } else if (strstr(drv->image_path, "ioctl://") != NULL) {
+        floppy_ioctl_close(drv);
+        img_close(drv);
+    } else if (drv->image_close)
+        drv->image_close(drv);
+
+    drv->image_close = NULL;
+    drv->empty = 1;
+    fdd_ready_cancel(drv);
+    drv->read_only = 0;
+    fdd_set_head(drv, 0);
+    drv->image_path[0] = 0;
+    d86f_destroy(drv);
+    ui_sb_update_icon_wp(SB_FLOPPY | drv->id, 0);
+    ui_sb_update_icon_state(SB_FLOPPY | drv->id, 1);
 }
 
 int
-fdd_hole(int drive)
+fdd_mount(const uint8_t id, const char *path, int wp, int *left_out)
 {
-    if (drives[drive].hole)
-        return drives[drive].hole(drive);
-    else
-        return 0;
-}
+    fdd_drive_t *drv = &drives[id];
+    int          ret = FAT_IMAGE_OK;
+    char         bare[MAX_IMAGE_PATH_LEN];
+    char         fn[MAX_IMAGE_PATH_LEN + 8];
 
-int
-fdd_index(int drive)
-{
-    uint32_t index_pos;
-    uint32_t pulse_pos;
-    uint32_t raw_size;
-    int      side;
+    if (left_out)
+        *left_out = 0;
 
-    if ((drive < 0) || (drive >= FDD_NUM) || !motoron[drive] || drive_empty[drive] ||
-        !d86f_handler[drive].index_hole_pos || !d86f_handler[drive].get_raw_size)
-        return 0;
+    if ((path == NULL) || (path[0] == 0x00)) {
+        fdd_eject(id);
+        return FAT_IMAGE_OK;
+    }
 
-    side     = fdd_get_head(drive);
-    raw_size = d86f_get_raw_size(drive, side);
-    if (!raw_size)
-        return 0;
-    index_pos = d86f_handler[drive].index_hole_pos(drive, side);
-    pulse_pos = (d86f_get_track_pos(drive) + raw_size - index_pos) % raw_size;
+    if (strstr(path, "wp://") == path) {
+        path += 5;
+        wp = 1;
+    }
 
-    /* A typical index pulse is active for about 4 ms of a 200 ms revolution. */
-    return pulse_pos < (raw_size / 50);
-}
+    /* Copy the path first: it may be the drive's own image_path. */
+    snprintf(bare, sizeof(bare), "%s", path);
+    snprintf(fn, sizeof(fn), "%s%s", wp ? "wp://" : "", bare);
 
-static __inline uint64_t
-fdd_byteperiod(int drive)
-{
-    if (drives[drive].byteperiod)
-        return drives[drive].byteperiod(drive);
-    else
-        return 32ULL * TIMER_USEC;
+    /* The CPU thread can poll any disk image while it is mounted. */
+    runctl_sync_pause();
+    if (fat_image_is_source(bare)) {
+        /* If the folder can't be built, the disk in the drive stays. */
+        ret = fdd_mount_folder(drv, bare, wp, left_out);
+    } else {
+        fdd_close(drv);
+        drv->read_only = !!wp;
+        fdd_load(drv, fn);
+    }
+    runctl_sync_resume();
+
+    media_changed(MEDIA_FLOPPY, id);
+
+    return ret;
 }
 
 void
-fdd_set_motor_enable(int drive, int motor_enable)
+fdd_eject(const uint8_t id)
 {
-    fdd_log("fdd_set_motor_enable(%d, %d)\n", drive, motor_enable);
-    fdd_audio_set_motor_enable(drive, motor_enable);
+    runctl_sync_pause();
+    fdd_close(&drives[id]);
+    runctl_sync_resume();
 
-    if (motor_enable && !motoron[drive]) {
-        timer_set_delay_u64(&fdd_poll_time[drive], fdd_byteperiod(drive));
-    } else if (!motor_enable && motoron[drive]) {
-        timer_disable(&fdd_poll_time[drive]);
-    }
-    motoron[drive] = motor_enable;
+    media_changed(MEDIA_FLOPPY, id);
+}
+
+static int
+fdd_media_is_present(const uint8_t id)
+{
+    return drives[id].type != 0;
+}
+
+static int
+fdd_media_is_empty(const uint8_t id)
+{
+    return drives[id].image_path[0] == 0x00;
+}
+
+static int
+fdd_media_is_write_protected(const uint8_t id)
+{
+    return drives[id].writeprot;
+}
+
+static const char *
+fdd_media_get_path(const uint8_t id)
+{
+    return drives[id].image_path;
+}
+
+const media_ops_t fdd_media_ops = {
+    .count              = FDD_NUM,
+    .is_present         = fdd_media_is_present,
+    .is_empty           = fdd_media_is_empty,
+    .is_write_protected = fdd_media_is_write_protected,
+    .get_path           = fdd_media_get_path,
+    .mount              = fdd_mount,
+    .eject              = fdd_eject,
+    .reload             = NULL,
+};
+
+int
+fdd_hole(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+    int          ret = 0;
+
+    if ((drv != NULL) && (drv->fmt.hole != NULL))
+        ret = drv->fmt.hole(drv);
+
+    return ret;
+}
+
+int
+fdd_index(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if ((drv == NULL) || !drv->motoron || drv->empty)
+        return 0;
+
+    /* The revolution phase belongs to the bitstream engine; the mechanical
+       layer only asks whether the pulse is active right now. */
+    return d86f_index(drv);
+}
+
+static __inline uint64_t
+fdd_byteperiod(void *priv)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+    uint64_t     ret = 32ULL * TIMER_USEC;
+
+    if ((drv != NULL) && (drv->fmt.byteperiod != NULL))
+        ret = drv->fmt.byteperiod(drv);
+
+    return ret;
+}
+
+void
+fdd_set_motor_enable(void *priv, int motor_enable)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    fdd_log("fdd_set_motor_enable(%d, %d)\n", drv->id, motor_enable);
+    fdd_audio_set_motor_enable(drv, motor_enable);
+
+    if (motor_enable && !drv->motoron) {
+        timer_set_delay_u64(&drv->poll_time, fdd_byteperiod(drv));
+        drv->motoron = 1;
+        fdd_ready_start_spinup(drv);
+    } else if (!motor_enable && drv->motoron) {
+        timer_disable(&drv->poll_time);
+        drv->motoron = 0;
+        fdd_ready_cancel(drv);
+    } else
+        drv->motoron = motor_enable;
 }
 
 static void
 fdd_poll(void *priv)
 {
-    int          drive;
-    const DRIVE *drv = (DRIVE *) priv;
+    fdd_drive_t *drv   = (fdd_drive_t *) priv;
 
-    drive = drv->id;
+    if (drv == NULL)
+        return;
 
-    if (drive >= FDD_NUM)
-        fatal("Attempting to poll floppy drive %i that is not supposed to be there\n", drive);
+    timer_advance_u64(&drv->poll_time, fdd_byteperiod((void *) drv));
 
-    timer_advance_u64(&fdd_poll_time[drive], fdd_byteperiod(drive));
+    if (drv->fmt.poll)
+        drv->fmt.poll((void *) drv);
 
-    if (drv->poll)
-        drv->poll(drive);
-
-    if (fdd_notfound) {
-        fdd_notfound--;
-        if (!fdd_notfound)
-            fdc_noidam(fdd_fdc);
-    }
-
-    if (fdd_changed[drive]) {
-        fdc_diskchange_interrupt(fdd_fdc, drive);
-    }
+    if (drv->changed)
+        drv->ctrl->diskchange_interrupt(drv->ctrl_priv, drv->id);
 }
 
 int
@@ -981,11 +1305,25 @@ fdd_reset(void)
     fdd_boot_status_reset();
 
     for (uint8_t i = 0; i < FDD_NUM; i++) {
+        fdd_drive_t *drv = &drives[i];
+
         drives[i].id = i;
-        timer_add(&(fdd_poll_time[i]), fdd_poll, &drives[i], 0);
+        /* timer_add() only clears the struct, so re-adding a timer that is still
+           armed leaves the timer list pointing at a node whose links have just
+           been zeroed; the list is then truncated when that node is popped
+           and every other timer stops. Take the timer out first. */
+        timer_disable(&drv->poll_time);
+        timer_add(&drv->poll_time, fdd_poll, &drives[i], 0);
+        /* The poll timer is the flux engine's clock: without it the drive never
+           advances and every command stalls. A system reset does not stop a spinning
+           motor - boards like the Tandy 2000 strap the motor lines on and have no DOR
+           to clear - so the 0 -> 1 edge never comes again in fdd_set_motor_enable().
+           Restart the engine for a drive that is still turning. */
+        if (drv->motoron)
+            timer_set_delay_u64(&drv->poll_time, fdd_byteperiod(drv));
 
         /* Clear any pending seek state */
-        fdd_seek_in_progress[i] = 0;
+        drv->seek_in_progress = 0;
     }
 
     /* The tape drive keeps its own timer, which the reset has just torn down. */
@@ -993,19 +1331,25 @@ fdd_reset(void)
 }
 
 void
-fdd_readsector(int drive, int sector, int track, int side, int density, int sector_size)
+fdd_readsector(void *priv, const int sector, const int track, const int side,
+               const int density, const int sector_size)
 {
-    fdd_log("fdd_readsector(%d, %d, %d, %d, %d, %d)\n", drive, sector, track, side, density, sector_size);
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if (drv == NULL)
+        return;
+
+    fdd_log("fdd_readsector(%d, %d, %d, %d, %d, %d)\n", drv->id, sector, track, side,
+                                                        density, sector_size);
 
     /* First floppy read operation marks POST as complete */
-    if (bios_boot_status == BIOS_BOOT_POST) {
+    if (bios_boot_status == BIOS_BOOT_POST)
         fdd_set_boot_status(BIOS_BOOT_NORMAL);
-    }
 
-    if (fdd_defer_op(drive)) {
+    if (fdd_defer_op(drv)) {
         fdd_log("Seek in progress on drive %d, deferring READ (trk=%d->%d, side=%d, sec=%d)\n",
-                drive, fdd[drive].track, track, side, sector);
-        fdd_pending[drive] = (fdd_pending_op_t) {
+                drv->id, drv->track, track, side, sector);
+        drv->pending = (fdd_pending_op_t) {
             .pending     = 1,
             .op          = FDD_OP_READ,
             .sector      = sector,
@@ -1017,21 +1361,32 @@ fdd_readsector(int drive, int sector, int track, int side, int density, int sect
         return;
     }
 
-    if (drives[drive].readsector)
-        drives[drive].readsector(drive, sector, track, side, density, sector_size);
-    else
-        fdd_notfound = 1000;
+    /* No diskette (or no drive): nothing passes the head, so there are no index
+       pulses, and the controller, which gives up on a sector only after two of
+       them, never ends the command. The BIOS times it out (80h, not ready).
+       Ending it with a missing address mark (02h) instead stopped BIOSes that
+       go on to the hard disk only after a timeout (Phoenix 386 1.10) when the
+       empty drive has no change line to check first (360K). */
+    if (drv->fmt.readsector != NULL)
+        drv->fmt.readsector(drv, sector, track, side, density, sector_size);
 }
 
 void
-fdd_writesector(int drive, int sector, int track, int side, int density, int sector_size)
+fdd_writesector(void *priv, const int sector, const int track, const int side,
+                const int density, const int sector_size)
 {
-    fdd_log("fdd_writesector(%d, %d, %d, %d, %d, %d)\n", drive, sector, track, side, density, sector_size);
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
 
-    if (fdd_defer_op(drive)) {
+    if (drv == NULL)
+        return;
+
+    fdd_log("fdd_writesector(%d, %d, %d, %d, %d, %d)\n", drv->id, sector, track, side,
+            density, sector_size);
+
+    if (fdd_defer_op(drv)) {
         fdd_log("Seek in progress on drive %d, deferring WRITE (trk=%d->%d, side=%d, sec=%d)\n",
-                drive, fdd[drive].track, track, side, sector);
-        fdd_pending[drive] = (fdd_pending_op_t) {
+                drv->id, drv->track, track, side, sector);
+        drv->pending = (fdd_pending_op_t) {
             .pending     = 1,
             .op          = FDD_OP_WRITE,
             .sector      = sector,
@@ -1043,19 +1398,24 @@ fdd_writesector(int drive, int sector, int track, int side, int density, int sec
         return;
     }
 
-    if (drives[drive].writesector)
-        drives[drive].writesector(drive, sector, track, side, density, sector_size);
-    else
-        fdd_notfound = 1000;
+    /* No diskette: no index pulses, the command never ends (see fdd_readsector()). */
+    if (drv->fmt.writesector != NULL)
+        drv->fmt.writesector(drv, sector, track, side, density, sector_size);
 }
 
 void
-fdd_comparesector(int drive, int sector, int track, int side, int density, int sector_size)
+fdd_comparesector(void *priv, const int sector, const int track,const  int side,
+                  const int density, const int sector_size)
 {
-    if (fdd_defer_op(drive)) {
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if (drv == NULL)
+        return;
+
+    if (fdd_defer_op(drv)) {
         fdd_log("Seek in progress on drive %d, deferring COMPARE (trk=%d->%d, side=%d, sec=%d)\n",
-                drive, fdd[drive].track, track, side, sector);
-        fdd_pending[drive] = (fdd_pending_op_t) {
+                drv->id, drv->track, track, side, sector);
+        drv->pending = (fdd_pending_op_t) {
             .pending     = 1,
             .op          = FDD_OP_COMPARE,
             .sector      = sector,
@@ -1067,42 +1427,51 @@ fdd_comparesector(int drive, int sector, int track, int side, int density, int s
         return;
     }
 
-    if (drives[drive].comparesector)
-        drives[drive].comparesector(drive, sector, track, side, density, sector_size);
-    else
-        fdd_notfound = 1000;
+    /* No diskette: no index pulses, the command never ends (see fdd_readsector()). */
+    if (drv->fmt.comparesector != NULL)
+        drv->fmt.comparesector(drv, sector, track, side, density, sector_size);
 }
 
 void
-fdd_readaddress(int drive, int side, int density)
+fdd_readaddress(void *priv, const int side, const int density)
 {
-    if (fdd_defer_op(drive)) {
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if (drv == NULL)
+        return;
+
+    if (fdd_defer_op(drv)) {
         fdd_log("Seek in progress on drive %d, deferring READADDRESS (trk=%d, side=%d)\n",
-                drive, fdd[drive].track, side);
-        fdd_pending[drive] = (fdd_pending_op_t) {
+                drv->id, drv->track, side);
+        drv->pending = (fdd_pending_op_t) {
             .pending = 1,
             .op      = FDD_OP_READADDR,
-            .track   = fdd[drive].track,
+            .track   = drv->track,
             .side    = side,
             .density = density
         };
         return;
     }
 
-    if (drives[drive].readaddress)
-        drives[drive].readaddress(drive, side, density);
+    if (drv->fmt.readaddress != NULL)
+        drv->fmt.readaddress(drv, side, density);
 }
 
 void
-fdd_format(int drive, int side, int density, uint8_t fill)
+fdd_format(void *priv, int side, int density, uint8_t fill)
 {
-    if (fdd_defer_op(drive)) {
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if (drv == NULL)
+        return;
+
+    if (fdd_defer_op(drv)) {
         fdd_log("Seek in progress on drive %d, deferring FORMAT (trk=%d, side=%d)\n",
-                drive, fdd[drive].track, side);
-        fdd_pending[drive] = (fdd_pending_op_t) {
+                drv->id, drv->track, side);
+        drv->pending = (fdd_pending_op_t) {
             .pending = 1,
             .op      = FDD_OP_FORMAT,
-            .track   = fdd[drive].track,
+            .track   = drv->track,
             .side    = side,
             .density = density,
             .fill    = fill
@@ -1110,34 +1479,33 @@ fdd_format(int drive, int side, int density, uint8_t fill)
         return;
     }
 
-    if (drives[drive].format)
-        drives[drive].format(drive, side, density, fill);
-    else
-        fdd_notfound = 1000;
+    /* No diskette: no index pulses, the command never ends (see fdd_readsector()). */
+    if (drv->fmt.format != NULL)
+        drv->fmt.format(drv, side, density, fill);
 }
 
 void
-fdd_stop(int drive)
+fdd_stop(void *priv)
 {
-    if (fdd_fdc && (fdd_fdc->flags & FDC_FLAG_PCJX)) {
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if (drv == NULL)
+        return;
+
+    if ((drv->ctrl != NULL) && (drv->ctrl->is_pc98(drv->ctrl_priv) ||
+                                drv->ctrl->is_pcjx(drv->ctrl_priv))) {
         /* Abort the pending operation, not the physical head position. */
-        const int was_seeking = fdd_seek_in_progress[drive];
-        timer_disable(&fdd_seek_timer[drive]);
-        fdd_seek_in_progress[drive] = 0;
-        fdd_pending[drive].pending = 0;
-        fdd_pending[drive].op = FDD_OP_NONE;
-        fdd_notfound = 0;
+        const int was_seeking = drv->seek_in_progress;
+        timer_disable(&drv->seek_timer);
+        drv->seek_in_progress = 0;
+        drv->pending.pending = 0;
+        drv->pending.op = FDD_OP_NONE;
         if (was_seeking)
-            fdd_do_seek(drive, fdd[drive].track);
+            fdd_do_seek(drv, drv->track);
     }
-    if (drives[drive].stop)
-        drives[drive].stop(drive);
-}
 
-void
-fdd_set_fdc(void *fdc)
-{
-    fdd_fdc = (fdc_t *) fdc;
+    if (drv->fmt.stop != NULL)
+        drv->fmt.stop(drv);
 }
 
 void
@@ -1146,38 +1514,39 @@ fdd_init(void)
     int i;
 
     for (i = 0; i < FDD_NUM; i++) {
-        drives[i].poll       = 0;
-        drives[i].seek       = 0;
-        drives[i].readsector = 0;
+        fdd_format_clear(&drives[i]);
+        drives[i].id = i;
     }
 
-    img_init();
     d86f_init();
-    td0_init();
-    imd_init();
-    pcjs_init();
     fdd_tape_init();
 
     for (i = 0; i < FDD_NUM; i++) {
-        if (fdd_tape_present(i))
+        fdd_drive_t *drv = &drives[i];
+
+        if (fdd_tape_present(drv))
             continue;
 
-        fdd_load(i, floppyfns[i]);
+        fdd_load(drv, drv->image_path);
     }
 
-    if (fdd_sounds_enabled) {
+    if (fdd_sounds_enabled)
         fdd_audio_init();
-    }
 }
 
 void
-fdd_do_writeback(int drive)
+fdd_do_writeback(void *priv)
 {
-    /* A floppy tape drive commits each sector to its image as the transfer
-       runs, and has no d86f handler behind it to flush. */
-    if (fdd_tape_present(drive))
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+
+    if (drv == NULL)
         return;
 
-    if (d86f_handler[drive].writeback != NULL)
-        d86f_handler[drive].writeback(drive);
+    /* A floppy tape drive commits each sector to its image as the transfer
+       runs, and has no d86f handler behind it to flush. */
+    if (fdd_tape_present(drv))
+        return;
+
+    if (drv->d86f_handler.writeback != NULL)
+        drv->d86f_handler.writeback(drv);
 }

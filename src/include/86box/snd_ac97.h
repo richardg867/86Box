@@ -41,6 +41,7 @@
 #define AC97_CENTER_6B  (1 << 17) /* register 36 bit 5 (CNT5) */
 #define AC97_SURR_6B    (1 << 18) /* register 38 bits [13,5] (LSR5/RSR5) */
 #define AC97_GAIN_3B    (1 << 19) /* registers [1C:1E] (audio) or [46:4A] (modem) bits [8,0] are always 0 (spec violation?) if this is set */
+#define AC97_AD_SRG     (1 << 20) /* Analog Devices sample rate generators: registers 78/7A, selected by 76 */
 
 /* Reset bits (reset_flags), register 00. */
 #define AC97_MICPCM    (1 << 0)
@@ -103,8 +104,9 @@
 #define AC97_CIDR (1 << 7) /* special case: not part of register 3C, but rather 56 bit 13 */
 
 /* Codec IDs. */
+#define AC97_CODEC_AD1819   AC97_VENDOR_ID('A', 'D', 'S', 0x03)
 #define AC97_CODEC_AD1881   AC97_VENDOR_ID('A', 'D', 'S', 0x40)
-#define AC97_CODEC_AK4540   AC97_VENDOR_ID('A', 'D', 'S', 0x40)
+#define AC97_CODEC_AK4540   AC97_VENDOR_ID('A', 'K', 'M', 0x00)
 #define AC97_CODEC_ALC100   AC97_VENDOR_ID('A', 'L', 'C', 0x20)
 #define AC97_CODEC_CS4297   AC97_VENDOR_ID('C', 'R', 'Y', 0x03)
 #define AC97_CODEC_CS4297A  AC97_VENDOR_ID('C', 'R', 'Y', 0x11)
@@ -126,12 +128,16 @@ typedef struct ac97_vendor_reg_t {
 typedef struct ac97_codec_t {
     int                      model;
     uint16_t                 regs[64];
+    uint32_t                 vendor_id;
     uint8_t                  codec_id;
     uint8_t                  vendor_reg_page_max;
     const ac97_vendor_reg_t *vendor_regs;
     uint16_t                *vendor_reg_pages;
     uint16_t                 gpi;
     uint16_t                 gpo;
+#ifdef USE_SOFTMODEM
+    void                    *softmodem;
+#endif
 } ac97_codec_t;
 
 extern uint16_t        ac97_codec_readw(ac97_codec_t *dev, uint8_t reg);
@@ -141,9 +147,14 @@ extern void            ac97_codec_getattn(void *priv, uint8_t reg, int *l, int *
 extern uint32_t        ac97_codec_getrate(void *priv, uint8_t reg);
 extern void            ac97_codec_setgpi(void *priv, uint16_t gpi);
 extern void            ac97_codec_setgpo(void *priv, uint16_t gpo);
+#ifdef USE_SOFTMODEM
+extern void            ac97_codec_modem_sample(ac97_codec_t *dev, int16_t tx_sample, int16_t *rx_sample,
+                                               int16_t *aout_tx, int16_t *aout_rx);
+#endif
 extern const device_t *ac97_codec_get(uint32_t id);
 
 extern void    ac97_via_set_slot(void *priv, int slot, int irq_pin);
+extern void    ac97_via_set_irq_hook(void *priv, void (*hook)(void *priv, int modem, int set), void *hook_priv);
 extern uint8_t ac97_via_read_status(void *priv);
 extern void    ac97_via_write_control(void *priv, uint8_t val);
 extern void    ac97_via_remap_audio_sgd(void *priv, uint16_t new_io_base, uint8_t enable);
@@ -151,11 +162,11 @@ extern void    ac97_via_remap_modem_sgd(void *priv, uint16_t new_io_base, uint8_
 extern void    ac97_via_remap_audio_codec(void *priv, uint16_t new_io_base, uint8_t enable);
 extern void    ac97_via_remap_modem_codec(void *priv, uint16_t new_io_base, uint8_t enable);
 
-extern ac97_codec_t **ac97_codec;
-extern int            ac97_codec_count;
-extern int            ac97_codec_id;
+extern void ac97_codec_attach(ac97_codec_t **slots, int count);
+extern void ac97_codec_reset_controllers(void);
 
 #ifdef EMU_DEVICE_H
+extern const device_t ad1819_device;
 extern const device_t ad1881_device;
 extern const device_t ak4540_device;
 extern const device_t alc100_device;

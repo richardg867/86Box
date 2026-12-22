@@ -23,6 +23,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <86box/86box.h>
+#include "cpu.h"
 #include <86box/nmi.h>
 #include <86box/timer.h>
 #include <86box/pit.h>
@@ -46,6 +47,7 @@
 #include <86box/nvr.h>
 #include <86box/chipset.h>
 #include <86box/port_6x.h>
+#include <86box/plat_unused.h>
 #include <86box/video.h>
 
 /* 8088 */
@@ -76,7 +78,7 @@ static const device_config_t ibmpc_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "5700671 (10/19/81)",
+                .name          = "IBM BIOS - Revision 5700671 (10/19/81)",
                 .internal_name = "ibm5150_5700671",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
@@ -85,7 +87,7 @@ static const device_config_t ibmpc_config[] = {
                 .files         = { "roms/machines/ibmpc/BIOS_IBM5150_19OCT81_5700671_U33.BIN", "" }
             },
             {
-                .name          = "5700051 (04/24/81)",
+                .name          = "IBM BIOS - Revision 5700051 (04/24/81)",
                 .internal_name = "ibm5150_5700051",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
@@ -116,6 +118,15 @@ static const device_config_t ibmpc_config[] = {
 
             // The following are Diagnostic ROMs.
             {
+                .name          = "Ruud's Diagnostic ROM",
+                .internal_name = "diag_ruuds",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 40960,
+                .files         = { "roms/machines/diagnostic/ruuds_diagnostic_rom_v5.4_8kb.bin", "" }
+            },
+            {
                 .name          = "Supersoft Diagnostics",
                 .internal_name = "diag_supersoft",
                 .bios_type     = BIOS_NORMAL,
@@ -125,13 +136,13 @@ static const device_config_t ibmpc_config[] = {
                 .files         = { "roms/machines/diagnostic/Supersoft_PCXT_8KB.bin", "" }
             },
             {
-                .name          = "Ruud's Diagnostic Rom",
-                .internal_name = "diag_ruuds",
+                .name          = "WindsorPOST",
+                .internal_name = "diag_windsorpost",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
                 .local         = 0,
                 .size          = 40960,
-                .files         = { "roms/machines/diagnostic/ruuds_diagnostic_rom_v5.4_8kb.bin", "" }
+                .files         = { "roms/machines/diagnostic/windsorpost_8k.bin", "" }
             },
             {
                 .name          = "XT RAM Test",
@@ -142,15 +153,6 @@ static const device_config_t ibmpc_config[] = {
                 .size          = 40960,
                 .files         = { "roms/machines/diagnostic/xtramtest_8k.bin", "" }
             },
-            {
-                .name          = "WindsorPOST",
-                .internal_name = "diag_windsorpost",
-                .bios_type     = BIOS_NORMAL,
-                .files_no      = 1,
-                .local         = 0,
-                .size          = 40960,
-                .files         = { "roms/machines/diagnostic/windsorpost_8k.bin", "" }
-            },            
             { .files_no = 0 }
         }
     },
@@ -255,7 +257,7 @@ static const device_config_t ibmpc82_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "1501476 (10/27/82)",
+                .name          = "IBM BIOS - Revision 1501476 (10/27/82)",
                 .internal_name = "ibm5150_1501476",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
@@ -264,7 +266,7 @@ static const device_config_t ibmpc82_config[] = {
                 .files         = { "roms/machines/ibmpc82/BIOS_5150_27OCT82_1501476_U33.BIN", "" }
             },
             {
-                .name          = "5000024 (08/16/82)",
+                .name          = "IBM BIOS - Revision 5000024 (08/16/82)",
                 .internal_name = "ibm5150_5000024",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
@@ -295,6 +297,15 @@ static const device_config_t ibmpc82_config[] = {
 
             // The following are Diagnostic ROMs.
             {
+                .name          = "Ruud's Diagnostic ROM",
+                .internal_name = "diag_ruuds",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 40960,
+                .files         = { "roms/machines/diagnostic/ruuds_diagnostic_rom_v5.4_8kb.bin", "" }
+            },
+            {
                 .name          = "Supersoft Diagnostics",
                 .internal_name = "diag_supersoft",
                 .bios_type = BIOS_NORMAL,
@@ -304,13 +315,13 @@ static const device_config_t ibmpc82_config[] = {
                 .files = { "roms/machines/diagnostic/Supersoft_PCXT_8KB.bin", "" }
             },
             {
-                .name          = "Ruud's Diagnostic Rom",
-                .internal_name = "diag_ruuds",
+                .name          = "WindsorPOST",
+                .internal_name = "diag_windsorpost",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
                 .local         = 0,
                 .size          = 40960,
-                .files         = { "roms/machines/diagnostic/ruuds_diagnostic_rom_v5.4_8kb.bin", "" }
+                .files         = { "roms/machines/diagnostic/windsorpost_8k.bin", "" }
             },
             {
                 .name          = "XT RAM Test",
@@ -320,15 +331,6 @@ static const device_config_t ibmpc82_config[] = {
                 .local         = 0,
                 .size          = 40960,
                 .files         = { "roms/machines/diagnostic/xtramtest_8k.bin", "" }
-            },
-            {
-                .name          = "WindsorPOST",
-                .internal_name = "diag_windsorpost",
-                .bios_type     = BIOS_NORMAL,
-                .files_no      = 1,
-                .local         = 0,
-                .size          = 40960,
-                .files         = { "roms/machines/diagnostic/windsorpost_8k.bin", "" }
             },
             { .files_no = 0 }
         }
@@ -434,7 +436,7 @@ static const device_config_t ibmxt_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "1501512 (11/08/82)",
+                .name          = "IBM BIOS - Revision 1501512/5000027 (11/08/82)",
                 .internal_name = "ibm5160_1501512_5000027",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -444,17 +446,7 @@ static const device_config_t ibmxt_config[] = {
                                    "roms/machines/ibmxt/BIOS_5160_08NOV82_U19_5000027.BIN", "" }
             },
             {
-                .name          = "1501512 (11/08/82) (Alt)",
-                .internal_name = "ibm5160_1501512_6359116",
-                .bios_type     = BIOS_NORMAL,
-                .files_no      = 2,
-                .local         = 0,
-                .size          = 65536,
-                .files         = { "roms/machines/ibmxt/BIOS_5160_08NOV82_U18_1501512.BIN",
-                                   "roms/machines/ibmxt/BIOS_5160_08NOV82_U19_6359116.BIN", "" }
-            },
-            {
-                .name          = "5000026 (08/16/82)",
+                .name          = "IBM BIOS - Revision 5000026/5000027 (08/16/82)",
                 .internal_name = "ibm5160_5000026_5000027",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -488,6 +480,16 @@ static const device_config_t ibmxt_config[] = {
 
             // The following are Diagnostic ROMs.
             {
+                .name          = "Ruud's Diagnostic ROM",
+                .internal_name = "diag_ruuds",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 2,
+                .local         = 2,
+                .size          = 65536,
+                .files         = { "roms/machines/diagnostic/ruuds_diagnostic_rom_v5.4_32kb.bin",
+                                   "roms/machines/ibmxt/BIOS_5160_08NOV82_U19_5000027.BIN", "" }
+            },
+            {
                 .name          = "Supersoft Diagnostics",
                 .internal_name = "diag_supersoft",
                 .bios_type     = BIOS_NORMAL,
@@ -498,14 +500,13 @@ static const device_config_t ibmxt_config[] = {
                                    "roms/machines/ibmxt/BIOS_5160_08NOV82_U19_5000027.BIN", "" }
             },
             {
-                .name          = "Ruud's Diagnostic Rom",
-                .internal_name = "diag_ruuds",
+                .name          = "WindsorPOST",
+                .internal_name = "diag_windsorpost",
                 .bios_type     = BIOS_NORMAL,
-                .files_no      = 2,
-                .local         = 2,
-                .size          = 65536,
-                .files         = { "roms/machines/diagnostic/ruuds_diagnostic_rom_v5.4_32kb.bin",
-                                   "roms/machines/ibmxt/BIOS_5160_08NOV82_U19_5000027.BIN", "" }
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 40960,
+                .files         = { "roms/machines/diagnostic/windsorpost_8k.bin", "" }
             },
             {
                 .name          = "XT RAM Test",
@@ -517,15 +518,6 @@ static const device_config_t ibmxt_config[] = {
                 .files         = { "roms/machines/diagnostic/xtramtest_32k.bin",
                                    "roms/machines/ibmxt/BIOS_5160_08NOV82_U19_5000027.BIN", "" }
             },
-            {
-                .name          = "WindsorPOST",
-                .internal_name = "diag_windsorpost",
-                .bios_type     = BIOS_NORMAL,
-                .files_no      = 1,
-                .local         = 0,
-                .size          = 40960,
-                .files         = { "roms/machines/diagnostic/windsorpost_8k.bin", "" }
-            },            
             { .files_no = 0 }
         }
     },
@@ -623,28 +615,14 @@ machine_ibmxt_init(const machine_t *model)
 /* IBM XT (1982) with an Intel Inboard 386/PC accelerator card fitted in place of the stock
    8088 - same real BIOS ROM chips, same base XT platform, plus the Inboard's own wait-state/
    A20/ROM-shadow hardware. */
-/* The Inboard 386/PC deliberately gets its OWN BIOS list rather than sharing ibmxt_config,
-   because the 1982-dated 5160 ROMs are genuinely INCOMPATIBLE with this card and must not be
-   selectable here:
-
-   INBRDPC.SYS v1.1 (02/17/89) - the Inboard's own required DOS driver - hardcodes a 3-byte
-   reference signature at a fixed BIOS offset (F000:E05B) as part of its ROM-shadow self-
-   verification, and the 1982 ROMs do not contain that signature at that offset. This is a real
-   ROM-revision mismatch, not an emulation shortcoming: real Inboard installations from the 1989
-   driver era used a later ROM revision. Booting this machine on a 1982 ROM produces spurious POST
-   errors (301 among them), a visibly wrong-speed memory count (the 1982 ROM's memory test is
-   different code entirely), and cannot boot Windows 95 - it hangs at the splash screen.
-
-   Sharing ibmxt_config previously made that failure mode *silent and very hard to diagnose*: the
-   1986 ROM entries are not in the stock shared list, so a `bios = ibm5160_050986` line in a config
-   file was not a valid option, was ignored without any warning, and selection fell back to the
-   1982 default. Listing only the compatible revisions here makes the incompatible ones
-   unselectable by construction. */
+/* The Inboard 386/PC keeps its own BIOS list: the 1986 ROMs are not in ibmxt_config, and a
+   config file naming a BIOS the list lacks is ignored without warning and falls back to the
+   default. The 08NOV82 ROM runs INBRDPC.SYS and Windows 95, here and on a real 5160. */
 static const device_config_t ibmxt_inboard386_config[] = {
   // clang-format off
     {
         .name           = "bios",
-        .description    = "BIOS",
+        .description    = "BIOS Version",
         .type           = CONFIG_BIOS,
         .default_string = "ibm5160_050986",
         .default_int    = 0,
@@ -652,7 +630,7 @@ static const device_config_t ibmxt_inboard386_config[] = {
         .spinner        = { 0 },
         .bios           = {
             {
-                .name          = "1501512 (05/09/86)",
+                .name          = "IBM BIOS - Revision 59X7268/62X0819 (05/09/86)",
                 .internal_name = "ibm5160_050986",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -662,7 +640,7 @@ static const device_config_t ibmxt_inboard386_config[] = {
                                    "roms/machines/ibmxt86/BIOS_5160_09MAY86_U19_62X0819_68X4370_27256_F000.BIN", "" }
             },
             {
-                .name          = "5000026 (01/10/86)",
+                .name          = "IBM BIOS - Revision 62X0851/62X0854 (01/10/86)",
                 .internal_name = "ibm5160_011086",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -670,6 +648,16 @@ static const device_config_t ibmxt_inboard386_config[] = {
                 .size          = 65536,
                 .files         = { "roms/machines/ibmxt86/BIOS_5160_10JAN86_U18_62X0851_27256_F800.BIN",
                                    "roms/machines/ibmxt86/BIOS_5160_10JAN86_U19_62X0854_27256_F000.BIN", "" }
+            },
+            {
+                .name          = "IBM BIOS - Revision 1501512/5000027 (11/08/82)",
+                .internal_name = "ibm5160_1501512_5000027",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 2,
+                .local         = 0,
+                .size          = 65536,
+                .files         = { "roms/machines/ibmxt/BIOS_5160_08NOV82_U18_1501512.BIN",
+                                   "roms/machines/ibmxt/BIOS_5160_08NOV82_U19_5000027.BIN", "" }
             },
             { .files_no = 0 }
         }
@@ -858,7 +846,7 @@ static const device_config_t ibmxt86_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "1501512 (05/09/86)",
+                .name          = "IBM BIOS - Revision 59X7268/62X0819 (05/09/86)",
                 .internal_name = "ibm5160_050986",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -868,7 +856,7 @@ static const device_config_t ibmxt86_config[] = {
                                    "roms/machines/ibmxt86/BIOS_5160_09MAY86_U19_62X0819_68X4370_27256_F000.BIN", "" }
             },
             {
-                .name          = "5000026 (01/10/86)",
+                .name          = "IBM BIOS - Revision 62X0851/62X0854 (01/10/86)",
                 .internal_name = "ibm5160_011086",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -876,16 +864,6 @@ static const device_config_t ibmxt86_config[] = {
                 .size          = 65536,
                 .files         = { "roms/machines/ibmxt86/BIOS_5160_10JAN86_U18_62X0851_27256_F800.BIN",
                                    "roms/machines/ibmxt86/BIOS_5160_10JAN86_U19_62X0854_27256_F000.BIN", "" }
-            },
-            {
-                .name          = "1501512 (01/10/86) (Alt)",
-                .internal_name = "ibm5160_011086_alt",
-                .bios_type     = BIOS_NORMAL,
-                .files_no      = 2,
-                .local         = 0,
-                .size          = 65536,
-                .files         = { "roms/machines/ibmxt86/BIOS_5160_10JAN86_U18_62X0852_27256_F800.BIN",
-                                   "roms/machines/ibmxt86/BIOS_5160_10JAN86_U19_62X0853_27256_F000.BIN", "" }
             },
 
             // GLaBIOS for IBM XT
@@ -912,6 +890,16 @@ static const device_config_t ibmxt86_config[] = {
 
             // The following are Diagnostic ROMs.
             {
+                .name          = "Ruud's Diagnostic ROM",
+                .internal_name = "diag_ruuds",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 2,
+                .local         = 2,
+                .size          = 65536,
+                .files         = { "roms/machines/diagnostic/ruuds_diagnostic_rom_v5.4_32kb.bin",
+                                   "roms/machines/ibmxt86/BIOS_5160_09MAY86_U19_62X0819_68X4370_27256_F000.BIN", "" }
+            },
+            {
                 .name          = "Supersoft Diagnostics",
                 .internal_name = "diag_supersoft",
                 .bios_type     = BIOS_NORMAL,
@@ -922,13 +910,13 @@ static const device_config_t ibmxt86_config[] = {
                                    "roms/machines/ibmxt86/BIOS_5160_09MAY86_U19_62X0819_68X4370_27256_F000.BIN", "" }
             },
             {
-                .name          = "Ruud's Diagnostic Rom",
-                .internal_name = "diag_ruuds",
+                .name          = "WindsorPOST",
+                .internal_name = "diag_windsorpost",
                 .bios_type     = BIOS_NORMAL,
-                .files_no      = 2,
-                .local         = 2,
-                .size          = 65536,
-                .files         = { "roms/machines/diagnostic/ruuds_diagnostic_rom_v5.4_32kb.bin", "roms/machines/ibmxt86/BIOS_5160_09MAY86_U19_62X0819_68X4370_27256_F000.BIN", "" }
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 40960,
+                .files         = { "roms/machines/diagnostic/windsorpost_8k.bin", "" }
             },
             {
                 .name          = "XT RAM Test",
@@ -937,16 +925,8 @@ static const device_config_t ibmxt86_config[] = {
                 .files_no      = 2,
                 .local         = 2,
                 .size          = 65536,
-                .files         = { "roms/machines/diagnostic/xtramtest_32k.bin", "roms/machines/ibmxt86/BIOS_5160_09MAY86_U19_62X0819_68X4370_27256_F000.BIN", "" }
-            },
-            {
-                .name          = "WindsorPOST",
-                .internal_name = "diag_windsorpost",
-                .bios_type     = BIOS_NORMAL,
-                .files_no      = 1,
-                .local         = 0,
-                .size          = 40960,
-                .files         = { "roms/machines/diagnostic/windsorpost_8k.bin", "" }
+                .files         = { "roms/machines/diagnostic/xtramtest_32k.bin",
+                                   "roms/machines/ibmxt86/BIOS_5160_09MAY86_U19_62X0819_68X4370_27256_F000.BIN", "" }
             },
             { .files_no = 0 }
         },
@@ -1031,6 +1011,22 @@ machine_xt_clone_init(const machine_t *model, int fixed_floppy)
     device_add(&kbc_xtclone_device);
 
     machine_xt_common_init(model, fixed_floppy);
+}
+
+int
+machine_xt_cp1000_init(const machine_t *model)
+{
+    int ret;
+
+    ret = bios_load_linear("roms/machines/cp1000/NOVOTEC_V-2_0.U35",
+                           0x000fe000, 8192, 0);
+
+    if (bios_only || !ret)
+        return ret;
+
+    machine_xt_clone_init(model, 0);
+
+    return ret;
 }
 
 int
@@ -1308,6 +1304,23 @@ machine_xt_top88_init(const machine_t *model)
     return ret;
 }
 
+int
+machine_xt_ergodata_init(const machine_t *model)
+{
+    int ret;
+
+    ret = bios_load_linear("roms/machines/ergodatawxt/ERGODATA Wild XT.bin",
+                           0x000fc000, 16384, 0);
+
+    if (bios_only || !ret)
+        return ret;
+
+    /* On-board FDC cannot be disabled */
+    machine_xt_clone_init(model, 1);
+
+    return ret;
+}
+
 static void
 machine_xt_hyundai_common_init(const machine_t *model)
 {
@@ -1380,22 +1393,22 @@ static const device_config_t pc500_config[] = {
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "3.30",
-                .internal_name = "pc500_330",
-                .bios_type     = BIOS_NORMAL,
-                .files_no      = 1,
-                .local         = 0,
-                .size          = 8192,
-                .files         = { "roms/machines/pc500/rom330.bin", "" }
-            },
-            {
-                .name          = "3.1",
+                .name          = "Multitech/Acer BIOS - Revision 3.1",
                 .internal_name = "pc500_310",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
                 .local         = 0,
                 .size          = 8192,
                 .files         = { "roms/machines/pc500/rom310.bin", "" }
+            },
+            {
+                .name          = "Multitech/Acer BIOS - Revision 3.30",
+                .internal_name = "pc500_330",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 8192,
+                .files         = { "roms/machines/pc500/rom330.bin", "" }
             },
             { .files_no = 0 }
         }
@@ -1485,22 +1498,22 @@ static const device_config_t pc500plus_config[] = {
         .name       = "bios",
         .description    = "BIOS Version",
         .type           = CONFIG_BIOS,
-        .default_string = "pc500plus",
+        .default_string = "pc500plus_406",
         .default_int    = 0,
         .file_filter    = NULL,
         .spinner        = { 0 },
         .bios           = {
             {
-                .name          = "4.06",
-                .internal_name = "pc500plus_406",
+                .name          = "Multitech/Acer BIOS - Revision 4.03",
+                .internal_name = "pc500plus_403",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
                 .local         = 0,
                 .size          = 16384,
-                .files         = { "roms/machines/pc500/rom406.bin", "" }
+                .files         = { "roms/machines/pc500/rom403.bin", "" }
             },
             {
-                .name          = "4.04",
+                .name          = "Multitech/Acer BIOS - Revision 4.04",
                 .internal_name = "pc500plus",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
@@ -1509,13 +1522,13 @@ static const device_config_t pc500plus_config[] = {
                 .files         = { "roms/machines/pc500/rom404.bin", "" }
             },
             {
-                .name          = "4.03",
-                .internal_name = "pc500plus_403",
+                .name          = "Multitech/Acer BIOS - Revision 4.06",
+                .internal_name = "pc500plus_406",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
                 .local         = 0,
                 .size          = 16384,
-                .files         = { "roms/machines/pc500/rom403.bin", "" }
+                .files         = { "roms/machines/pc500/rom406.bin", "" }
             },
             { .files_no = 0 }
         },
@@ -1608,22 +1621,22 @@ static const device_config_t pc700_config[] = {
         .spinner        = { 0 },
         .bios           = {
             {
-                .name           = "3.30",
-                .internal_name  = "pc700",
-                .bios_type      = BIOS_NORMAL,
-                .files_no       = 1,
-                .local          = 0,
-                .size           = 8192,
-                .files          = { "roms/machines/pc700/multitech pc-700 3.30.bin", "" }
-            },
-            {
-                .name           = "3.1",
+                .name           = "Multitech/Acer BIOS - Revision 3.1",
                 .internal_name  = "pc700_31",
                 .bios_type      = BIOS_NORMAL,
                 .files_no       = 1,
                 .local          = 0,
                 .size           = 8192,
                 .files          = { "roms/machines/pc700/multitech pc-700 3.1.bin", "" }
+            },
+            {
+                .name           = "Multitech/Acer BIOS - Revision 3.30",
+                .internal_name  = "pc700",
+                .bios_type      = BIOS_NORMAL,
+                .files_no       = 1,
+                .local          = 0,
+                .size           = 8192,
+                .files          = { "roms/machines/pc700/multitech pc-700 3.30.bin", "" }
             },
             { .files_no = 0 }
         },
@@ -2017,6 +2030,15 @@ const device_t vendex_device = {
     .config        = vendex_config
 };
 
+/* Port C0h: the BIOSes write 3, then 1 for turbo and 2, then 1 for 4.77 MHz
+   (Ctrl+Alt+keypad - and +; GLaBIOS, VEN888_SET_SPEED). */
+static void
+vendex_speed_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
+{
+    if (val & 0x02)
+        cpu_set_turbo(val & 0x01);
+}
+
 int
 machine_xt_vendex_init(const machine_t *model)
 {
@@ -2036,6 +2058,8 @@ machine_xt_vendex_init(const machine_t *model)
         return ret;
 
     machine_xt_clone_init(model, 1);
+
+    io_sethandler(0x00c0, 0x0001, NULL, NULL, NULL, vendex_speed_write, NULL, NULL, NULL);
 
     device_add(&vendex_xt_rtc_onboard_device);
 
@@ -2302,6 +2326,7 @@ machine_xt_pc5086_init(const machine_t *model)
 
     ret = bios_load_linear("roms/machines/pc5086/sys_rom.bin",
                            0x000f0000, 65536, 0);
+    ret &= rom_present("roms/machines/pc5086/c000.bin");
 
     if (bios_only || !ret)
         return ret;
@@ -2312,6 +2337,9 @@ machine_xt_pc5086_init(const machine_t *model)
     device_add(&f82c710_pc5086_device);
 
     device_add(&kbc_xt_device);
+
+    if (gfxcard[0] == VID_INTERNAL)
+        device_add(&chips_82c451_pc5086_device);
 
     return ret;
 }

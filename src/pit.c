@@ -74,7 +74,9 @@ uint64_t RTCCONST;
 uint64_t ACPICONST;
 
 int refresh_at_enable = 1;
-int io_delay          = 5;
+
+int io_delay = 5;
+int io_delay_multi = 0;
 
 int64_t firsttime = 1;
 
@@ -294,8 +296,19 @@ pit_timer_over(void *priv)
 
     dev->clock ^= 1;
 
-    for (uint8_t i = 0; i < NUM_COUNTERS; i++)
-        pit_ctr_set_clock_common(&dev->counters[i], dev->clock, dev);
+    for (uint8_t i = 0; i < NUM_COUNTERS; i++) {
+        ctr_t *ctr = &dev->counters[i];
+
+        /* A divided counter sees one edge in every clock_div of the
+           timer's, and so a clock clock_div times slower. */
+        if (ctr->clock_div > 1) {
+            if (++ctr->clock_phase < ctr->clock_div)
+                continue;
+            ctr->clock_phase = 0;
+            pit_ctr_set_clock_common(ctr, !ctr->clock, dev);
+        } else
+            pit_ctr_set_clock_common(ctr, dev->clock, dev);
+    }
 
     timer_advance_u64(&dev->callback_timer, dev->pit_const >> 1ULL);
 }
@@ -371,6 +384,20 @@ pit_read(uint16_t addr, void *priv)
     return value;
 }
 
+/* The 8253 sits on the 16-bit bus, so its A0/A1 come from CPU A1/A2
+   and the four registers appear on even addresses. */
+uint8_t
+pit_read_even(uint16_t addr, void *priv)
+{
+    return pit_read((uint16_t) ((addr & 0x0006u) >> 1), priv);
+}
+
+void
+pit_write_even(uint16_t addr, uint8_t val, void *priv)
+{
+    pit_write((uint16_t) ((addr & 0x0006u) >> 1), val, priv);
+}
+
 
 void
 pit_irq0_timer_ps2(int new_out, int old_out, UNUSED(void *priv))
@@ -410,19 +437,10 @@ pit_refresh_timer_at(int new_out, int old_out, UNUSED(void *priv))
 void
 pit_speaker_timer(int new_out, UNUSED(int old_out), UNUSED(void *priv))
 {
-    int l;
-
     if (cassette != NULL)
         pc_cas_set_out(cassette, new_out);
 
-    speaker_update();
-
-    uint16_t count = pit_devs[0].get_count(pit_devs[0].data, 2);
-    l              = count ? count : 0x10000;
-    if (l < 25)
-        speakon = 0;
-    else
-        speakon = new_out;
+    speaker_set_out(new_out);
 
     ppispeakon = new_out;
 }
@@ -508,9 +526,13 @@ pit_close(void *priv)
 
     if (dev == pit_devs[1].data)
         pit_devs[1].data = NULL;
+    if (dev == pit_ps2_watchdog)
+        pit_ps2_watchdog = NULL;
 
-    if (dev != NULL)
+    if (dev != NULL) {
+        timer_disable(&dev->callback_timer);
         free(dev);
+    }
 }
 
 static void *
@@ -683,7 +705,8 @@ pit_ps2_init(int type)
             break;
     }
 
-    ps2_pit->data = pit;
+    ps2_pit->data    = pit;
+    pit_ps2_watchdog = pit;
 
     ps2_pit->set_gate(ps2_pit->data, 0, 0);
     for (int i = 0; i < 3; i++) {
@@ -728,7 +751,9 @@ uint64_t RTCCONST;
 uint64_t ACPICONST;
 
 int refresh_at_enable = 1;
-int io_delay          = 5;
+
+int io_delay = 5;
+int io_delay_multi = 0;
 
 int64_t firsttime = 1;
 
@@ -1205,8 +1230,19 @@ pit_timer_over(void *priv)
 
     dev->clock ^= 1;
 
-    for (uint8_t i = 0; i < NUM_COUNTERS; i++)
-        pit_ctr_set_clock_common(&dev->counters[i], dev->clock, dev);
+    for (uint8_t i = 0; i < NUM_COUNTERS; i++) {
+        ctr_t *ctr = &dev->counters[i];
+
+        /* A divided counter sees one edge in every clock_div of the
+           timer's, and so a clock clock_div times slower. */
+        if (ctr->clock_div > 1) {
+            if (++ctr->clock_phase < ctr->clock_div)
+                continue;
+            ctr->clock_phase = 0;
+            pit_ctr_set_clock_common(ctr, !ctr->clock, dev);
+        } else
+            pit_ctr_set_clock_common(ctr, dev->clock, dev);
+    }
 
     timer_advance_u64(&dev->callback_timer, dev->pit_const >> 1ULL);
 }
@@ -1475,6 +1511,20 @@ pit_read(uint16_t addr, void *priv)
     return ret;
 }
 
+/* The 8253 sits on the 16-bit bus, so its A0/A1 come from CPU A1/A2
+   and the four registers appear on even addresses. */
+uint8_t
+pit_read_even(uint16_t addr, void *priv)
+{
+    return pit_read((uint16_t) ((addr & 0x0006u) >> 1), priv);
+}
+
+void
+pit_write_even(uint16_t addr, uint8_t val, void *priv)
+{
+    pit_write((uint16_t) ((addr & 0x0006u) >> 1), val, priv);
+}
+
 void
 pit_irq0_timer_ps2(int new_out, int old_out, UNUSED(void *priv))
 {
@@ -1511,19 +1561,10 @@ pit_refresh_timer_at(int new_out, int old_out, UNUSED(void *priv))
 void
 pit_speaker_timer(int new_out, UNUSED(int old_out), UNUSED(void *priv))
 {
-    int l;
-
     if (cassette != NULL)
         pc_cas_set_out(cassette, new_out);
 
-    speaker_update();
-
-    uint16_t count = pit_devs[0].get_count(pit_devs[0].data, 2);
-    l              = count ? count : 0x10000;
-    if (l < 25)
-        speakon = 0;
-    else
-        speakon = new_out;
+    speaker_set_out(new_out);
 
     ppispeakon = new_out;
 }
@@ -1607,9 +1648,13 @@ pit_close(void *priv)
 
     if (dev == pit_devs[1].data)
         pit_devs[1].data = NULL;
+    if (dev == pit_ps2_watchdog)
+        pit_ps2_watchdog = NULL;
 
-    if (dev != NULL)
+    if (dev != NULL) {
+        timer_disable(&dev->callback_timer);
         free(dev);
+    }
 }
 
 static void *
@@ -1786,7 +1831,8 @@ pit_ps2_init(int type)
             break;
     }
 
-    ps2_pit->data = pit;
+    ps2_pit->data    = pit;
+    pit_ps2_watchdog = pit;
 
     ps2_pit->set_gate(ps2_pit->data, 0, 0);
     for (int i = 0; i < 3; i++) {
@@ -1840,6 +1886,14 @@ pit_set_clock(uint32_t clock)
         xt_cpu_multi = 3ULL;
 
         switch (cpu_s->rspeed) {
+            case 4915200:
+                /* EC 1834: 14.7456 MHz crystal, CPU at a third of it. */
+                cpuclock = 14745600.0;
+                break;
+            case 6000000:
+                /* 6 MHz 80186/80188 core with xt_cpu_multi = 3. */
+                cpuclock = 18000000.0;
+                break;
             case 7159092:
                 if (cpu_s->cpu_flags & CPU_ALTERNATE_XTAL) {
                     cpuclock     = 28636368.0;
@@ -1891,22 +1945,36 @@ pit_set_clock(uint32_t clock)
 #endif
         }
         
-        if (machines[machine].init == machine_xt_ibm5550_init) {
-            PITCONSTD = (cpuclock / 2000000.0); /* CLK input 2.0 MHz */
-            PITCONST  = (uint64_t) (PITCONSTD * (double) (1ULL << 32));
-        }
-
-        if ((cpuclock == 24000000.0) || (cpuclock == 48000000.0))
+        if ((cpuclock == 18000000.0) || (cpuclock == 24000000.0) || (cpuclock == 48000000.0))
             ISACONST     = (uint64_t) ((cpuclock / 14318184.0) * (double) (1ULL << 32));
         else
             ISACONST = (1ULL << 32ULL);
     }
+
+    /* The Multistation family clocks its 8253 from a 2.0 MHz source instead of
+       the PC's 1.19318 MHz, on the 8086 (5550) and the 286 (5535-M) alike, so
+       this must stay outside the CPU family branch above. */
+    if ((machines[machine].init == machine_xt_ibm5550_init) 
+    || (machines[machine].init == machine_xt_ibm5550m_init)
+    || (machines[machine].init == machine_xt_ibm5535_init)) {
+        PITCONSTD = (cpuclock / 2000000.0); /* CLK input 2.0 MHz */
+        PITCONST  = (uint64_t) (PITCONSTD * (double) (1ULL << 32));
+    }
+
+    /* The EC 1834 divides its 14.7456 MHz crystal by 12: 1.2288 MHz. */
+    if (machines[machine].init == machine_xt_ec1834_init) {
+        PITCONSTD = 12.0;
+        PITCONST  = (12ULL << 32ULL);
+    }
+
     xt_cpu_multi <<= 32ULL;
 
     /* Delay for empty I/O ports. */
+#if 0
     io_delay = (int) round(((double) cpu_s->rspeed) / 3000000.0);
-    if (machines[machine].init == machine_xt_ibm5550_init)
+    if ((machines[machine].init == machine_xt_ibm5550_init) || (machines[machine].init == machine_xt_ibm5535_init))
         io_delay = 8;
+#endif
 
 #ifdef WRONG_MDACONST
     MDACONST  = (uint64_t) (cpuclock / 2032125.0 * (double) (1ULL << 32));
@@ -1951,6 +2019,18 @@ pit_set_clock(uint32_t clock)
     device_speed_changed();
 }
 
+void *pit_ps2_watchdog = NULL;
+
+static void
+pit_ctr_set_clock_div(void *data, int counter_id, int div)
+{
+    pit_t *pit = (pit_t *) data;
+    ctr_t *ctr = &pit->counters[counter_id];
+
+    ctr->clock_div   = (div > 1) ? div : 1;
+    ctr->clock_phase = 0;
+}
+
 const pit_intf_t pit_classic_intf = {
     .read            = &pit_read,
     .write           = &pit_write,
@@ -1962,5 +2042,6 @@ const pit_intf_t pit_classic_intf = {
     .set_load_func   = &pit_ctr_set_load_func,
     .ctr_clock       = &ctr_clock,
     .set_pit_const   = &pit_set_pit_const,
+    .set_clock_div   = &pit_ctr_set_clock_div,
     .data            = NULL,
 };

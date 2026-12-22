@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QRect>
 #include <QRectF>
+#include <QSize>
 #include <QWidget>
 
 #include <atomic>
@@ -13,10 +14,11 @@
 #include <vector>
 
 class QWidget;
+struct monitor_t;
 
 class RendererCommon {
 public:
-    RendererCommon();
+    explicit RendererCommon(monitor_t *monitor);
 
     void         onResize(int width, int height);
     float        osdLayoutScaleHint() const;
@@ -41,18 +43,23 @@ public:
     /* Should the renderer take screenshots itself? */
     virtual bool rendererTakeScreenshot() { return false; }
 
-    int    r_monitor_index = 0;
+    monitor_t *const r_monitor;
     QRectF destinationF    = QRectF(0, 0, 1, 1); /* normalized to 0.0-1.0 range. */
 
 protected:
     bool eventDelegate(QEvent *event, bool &result);
     void drawStatusBarIcons(QPainter *painter);
 
+    /* Clips the destination to an output of the given size and crops the source to match. */
+    void visibleRects(int out_w, int out_h, QRect &visible_source, QRect &visible_destination) const;
+
     QRect    source { 0, 0, 0, 0 };
     QRect    destination;
+    QSize    output_size;
     QWidget *parentWidget { nullptr };
 
     double pixelRatio = 1.0;
+    bool   unscaled   = false;
 
     std::vector<std::atomic_flag> buf_usage;
 };

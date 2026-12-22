@@ -40,6 +40,11 @@
 
 #define BIT(x) (1 << (x))
 
+/* A command block list longer than this many commands is executed in slices,
+ * so that a list without an end cannot lock up the emulator. */
+#define CU_SLICE_COMMANDS 16
+#define CU_SLICE_DELAY_US 50
+
 #ifdef ENABLE_I8255X_LOG
 int i8255x_do_log = ENABLE_I8255X_LOG;
 
@@ -61,6 +66,8 @@ i8255x_log(const char *fmt, ...)
 #define PCI_PERIOD 30 /* 30 ns period = 33.333333 Mhz frequency */
 
 #define MAX_ETH_FRAME_SIZE 1514
+#define MAX_TX_FRAME_SIZE  2600
+#define DUMP_SIZE          596 /* internal state dump, without completion word */
 
 /* This driver supports several different devices which are declared here. */
 #define i82550      0x82550
@@ -82,7 +89,6 @@ i8255x_log(const char *fmt, ...)
 
 #define PCI_MEM_SIZE            (4 * 1024)
 #define PCI_IO_SIZE             64
-#define PCI_FLASH_SIZE          (128 * 1024)
 
 #define BITS(n, m) (((0xffffffffU << (31 - n)) >> (31 - n + m)) << m)
 
@@ -103,7 +109,7 @@ i8255x_log(const char *fmt, ...)
 #define  RX_RESUME      0x0002
 #define  RU_ABORT       0x0004
 #define  RX_ADDR_LOAD   0x0006
-#define  RX_RESUMENR    0x0007
+#define  RX_RESUMENR    0x0007  /* RBD resume. */
 #define INT_MASK        0x0100
 #define DRVR_INT        0x0200  /* Driver generated interrupt. */
 
@@ -225,21 +231,21 @@ typedef struct {
     uint8_t    irq_state;
     uint16_t   io_base;
     uint32_t   mem_base;
-    uint32_t   flash_base;
     uint16_t   pci_device_id;
     uint8_t    pci_revision;
     uint16_t   pci_subsystem_vendor_id;
     uint16_t   pci_subsystem_id;
 
     mem_mapping_t bar_mem;
-    mem_mapping_t bar_flash;
 
     /* Hash register (multicast mask array, multiple individual addresses). */
     uint8_t mult[8];
     netcard_t *nic;
-    uint8_t mac[6];
+    uint8_t mac[6];             /* individual address (IA setup) */
+    uint8_t bia[6];             /* burned-in address (EEPROM) */
     uint8_t scb_stat;           /* SCB stat/ack byte */
     uint8_t int_stat;           /* PCI interrupt status */
+    bool    mdi_int;            /* MDI cycle ended with its interrupt enabled */
     /* region must not be saved. */
     uint16_t mdimem[32];
     eeprom_t *eeprom;
@@ -248,10 +254,14 @@ typedef struct {
     uint32_t cu_base;           /* CU base address */
     uint32_t cu_offset;         /* CU address offset */
     uint32_t cu_offset_hpq;     /* CU address offset (high priority queue) */
+    bool     cu_pending;        /* command block list not finished yet */
+    bool     cu_pending_hpq;    /* same for the high priority queue */
+    pc_timer_t cu_timer;        /* continues the unfinished lists */
     /* (ru_base + ru_offset) address the RFD in the Receive Frame Area. */
     uint32_t ru_base;           /* RU base address */
     uint32_t ru_offset;         /* RU address offset */
     uint32_t ru_rbd_address;    /* RU position in RBD list (flexible mode) */
+    uint32_t ru_last_rbd;       /* RBD that ended the list, 0xffffffff if none */
     uint32_t statsaddr;         /* pointer to eepro100_stats_t */
 
     /* Temporary status information (no need to save these values),
@@ -270,8 +280,10 @@ typedef struct {
     uint8_t configuration[22];
 
     /* Quasi static device properties (no need to save them). */
-    uint16_t stats_size;
+    uint16_t stats_size;        /* size of the statistical counters dump */
+    uint16_t max_stats_size;    /* largest dump this chip supports */
     bool has_extended_tcb_support;
+    const e100_device_info_t *info;
 
     uint32_t link_state;
 } eepro100_t;
@@ -353,6 +365,17 @@ static const e100_device_info_t eepro100_devices[] = {
         .subsystem_vendor_id = 0x8086,
         .subsystem_id = 0x0001,
         .stats_size = 80,
+        .has_extended_tcb_support = true,
+        .power_management = true,
+    },{
+        .name = "i82558b_int",
+        .desc = "Intel i82558B Ethernet (integrated)",
+        .device = i82558B,
+        .device_id = 0x1229,
+        .revision = 0x05,
+        .subsystem_vendor_id = 0x8086,
+        .subsystem_id = 0x0007,
+        .stats_size = 76,
         .has_extended_tcb_support = true,
         .power_management = true,
     }
@@ -463,29 +486,48 @@ enable_interrupt(eepro100_t *s)
     }
 }
 
+/* Drive INTA# from the pending interrupt causes and the SCB interrupt masks. */
 static void
-eepro100_acknowledge(eepro100_t *s)
+eepro100_update_interrupt(eepro100_t *s)
 {
-    s->scb_stat &= ~s->mem[SCBAck];
-    s->mem[SCBAck] = s->scb_stat;
-    if (s->scb_stat == 0) {
+    uint8_t mask = ~s->mem[SCBIntmask];
+    uint8_t status;
+
+    /* The 82557 only has the M bit, not the masks for individual causes. */
+    if (!s->has_extended_tcb_support)
+        mask |= 0xfc;
+
+    status = s->scb_stat & (mask | 0x0f);
+
+    /* The MDI bit is set at the end of every MDI cycle, but it only causes an
+     * interrupt if the cycle was started with interrupt enable set. */
+    if (!s->mdi_int)
+        status &= ~0x08;
+
+    if (status && (mask & 0x01)) {
+        /* SCB mask and SCB Bit M do not disable interrupt. */
+        enable_interrupt(s);
+    } else {
         disable_interrupt(s);
     }
 }
 
 static void
+eepro100_acknowledge(eepro100_t *s)
+{
+    if (s->mem[SCBAck] & 0x08)
+        s->mdi_int = false;
+    s->scb_stat &= ~s->mem[SCBAck];
+    s->mem[SCBAck] = s->scb_stat;
+    eepro100_update_interrupt(s);
+}
+
+static void
 eepro100_interrupt(eepro100_t *s, uint8_t status)
 {
-    uint8_t mask = ~s->mem[SCBIntmask];
-    s->mem[SCBAck] |= status;
-    status = s->scb_stat = s->mem[SCBAck];
-    status &= (mask | 0x0f);
-    if (status && (mask & 0x01)) {
-        /* SCB mask and SCB Bit M do not disable interrupt. */
-        enable_interrupt(s);
-    } else if (s->int_stat) {
-        disable_interrupt(s);
-    }
+    s->scb_stat |= status;
+    s->mem[SCBAck] = s->scb_stat;
+    eepro100_update_interrupt(s);
 }
 
 static void
@@ -517,9 +559,11 @@ eepro100_rnr_interrupt(eepro100_t *s)
 }
 
 static void
-eepro100_mdi_interrupt(eepro100_t *s)
+eepro100_mdi_interrupt(eepro100_t *s, bool enabled)
 {
     /* MDI completed read or write cycle. */
+    if (enabled)
+        s->mdi_int = true;
     eepro100_interrupt(s, 0x08);
 }
 
@@ -554,6 +598,21 @@ net_crc32(const uint8_t *p, int len)
     return crc;
 }
 
+/* Frame check sequence, as transmitted (least significant byte first). */
+static uint32_t
+ethernet_fcs(const uint8_t *p, int len)
+{
+    uint32_t crc = 0xffffffff;
+
+    for (int i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (uint8_t j = 0; j < 8; j++)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+
+    return ~crc;
+}
+
 static uint32_t
 ldl_le_pci_dma(UNUSED(eepro100_t *s), uint32_t addr)
 {
@@ -586,38 +645,89 @@ stw_le_pci_dma(UNUSED(eepro100_t *s), uint32_t addr, uint16_t val)
     dma_bm_write(addr, (uint8_t *) &val, 2, 2);
 }
 
+static void update_stats_size(eepro100_t *s);
+static int  eepro100_do_receive(void *priv, uint8_t *buf, int size);
+
+/* Configure command defaults after a software or hardware reset. */
+static const uint8_t eepro100_config_default[22] = {
+    0x16, 0x08, 0x00, 0x00, 0x00, 0x00, 0x32, 0x00,
+    0x01, 0x00, 0x2e, 0x00, 0x60, 0x00, 0xf2, 0xc8,
+    0x00, 0x40, 0xf2, 0x00, 0x3f, 0x05
+};
+
 static void
-nic_selective_reset(eepro100_t *s)
+nic_eeprom_init(eepro100_t *s)
 {
     size_t   i;
     uint16_t sum = 0;
     uint16_t *eeprom_contents = s->eeprom->contents;
 
-    memcpy(eeprom_contents, s->mac, 6);
+    memcpy(eeprom_contents, s->bia, 6);
     eeprom_contents[EEPROM_ID] = EEPROM_ID_VALID;
     if (s->device == i82557B || s->device == i82557C)
-        eeprom_contents[5] = 0x0100;
-    eeprom_contents[EEPROM_PHY_ID] = 1;
+        eeprom_contents[EEPROM_ID] = 0x0100;
+    eeprom_contents[EEPROM_ID] |= 0x0001; /* RJ-45 connector */
+    /* Primary PHY record: device type 7 (82555) in bits 13:8, MDI address 1. */
+    eeprom_contents[EEPROM_PHY_ID] = 0x0701;
     for (i = 0; i < EEPROM_SIZE - 1; i++) {
         sum += eeprom_contents[i];
     }
     eeprom_contents[EEPROM_SIZE - 1] = 0xbaba - sum;
     i8255x_log("checksum=0x%04x\n", eeprom_contents[EEPROM_SIZE - 1]);
+}
+
+/* Port selective reset: the CU and RU go idle. The CU and RU base, the error
+   counters, the configuration, the IA and the multicast setup are kept. */
+static void
+nic_selective_reset(eepro100_t *s)
+{
+    disable_interrupt(s);
+    s->scb_stat = 0;
+    s->mdi_int  = false;
+
+    timer_disable(&s->cu_timer);
+    s->cu_pending     = false;
+    s->cu_pending_hpq = false;
 
     memset(s->mem, 0, sizeof(s->mem));
     e100_write_reg4(s, SCBCtrlMDI, BIT(21));
 
-    memcpy(&s->mdimem[0], &eepro100_mdi_default[0], sizeof(s->mdimem));
+    s->cu_offset      = 0;
+    s->cu_offset_hpq  = 0;
+    s->ru_offset      = 0;
+    s->ru_rbd_address = 0xffffffff;
+    s->ru_last_rbd    = 0xffffffff;
+    s->statsaddr      = 0;
+
+    /* EECS drops with the EEPROM control register, ending any EEPROM access. */
+    s->eeprom->tick = 0;
+    s->eeprom->eecs = 0;
+    s->eeprom->eesk = 0;
+    s->eeprom->eedo = 1;
 }
 
+/* Port software reset: everything except the PCI configuration space and the PHY. */
 static void
 nic_reset(void *opaque)
 {
     eepro100_t *s = opaque;
-    /* TODO: Clearing of hash register for selective reset, too? */
-    memset(&s->mult[0], 0, sizeof(s->mult));
-    s->ru_rbd_address = 0xffffffff;
+
     nic_selective_reset(s);
+
+    /* The IA reverts to the broadcast address and the hash table is cleared. */
+    memset(s->mac, 0xff, sizeof(s->mac));
+    memset(&s->mult[0], 0, sizeof(s->mult));
+
+    memcpy(s->configuration, eepro100_config_default, sizeof(s->configuration));
+    /* FDX# pin enable defaults to on for the 82558 B-step and later. */
+    if (s->device != i82557A && s->device != i82557B &&
+        s->device != i82557C && s->device != i82558A)
+        s->configuration[19] |= BIT(7);
+    update_stats_size(s);
+
+    s->cu_base = 0;
+    s->ru_base = 0;
+    memset(&s->statistics, 0, sizeof(s->statistics));
 }
 
 /* Commands that can be put in a command list entry. */
@@ -662,6 +772,23 @@ set_ru_state(eepro100_t *s, ru_state_t state)
 }
 
 static void
+update_stats_size(eepro100_t *s)
+{
+    if (s->max_stats_size == 80) {
+        if (s->configuration[6] & BIT(2)) /* TCO statistical counters */
+            s->stats_size = 80;
+        else if (s->configuration[6] & BIT(5)) /* no extended statistical counters (82557-compatible) */
+            s->stats_size = 64;
+        else /* 82558-compatible */
+            s->stats_size = 76;
+    } else if (s->configuration[6] & BIT(5)) { /* no extended statistical counters */
+        s->stats_size = 64;
+    } else {
+        s->stats_size = s->max_stats_size;
+    }
+}
+
+static void
 dump_statistics(eepro100_t *s)
 {
     /* Dump statistical data. Most data is never changed by the emulation
@@ -672,6 +799,34 @@ dump_statistics(eepro100_t *s)
     stl_le_pci_dma(s, s->statsaddr + 36, s->statistics.rx_good_frames);
     stl_le_pci_dma(s, s->statsaddr + 48, s->statistics.rx_resource_errors);
     stl_le_pci_dma(s, s->statsaddr + 60, s->statistics.rx_short_frame_errors);
+}
+
+/* Write the internal state dump. The micromachine and FIFO internals aren't
+ * emulated and read as zero. */
+static void
+dump_registers(eepro100_t *s, uint32_t address)
+{
+    uint8_t dump[DUMP_SIZE] = { 0 };
+
+    memcpy(&dump[24], &s->configuration[8], 14);
+    memcpy(&dump[39], s->mac, sizeof(s->mac));
+    memcpy(&dump[63], s->mult, sizeof(s->mult));
+
+    /* Statistical counters, in the reverse order of the counter dump. */
+    for (int i = 0; i < 16; i++) {
+        uint32_t val;
+
+        memcpy(&val, (const uint8_t *) &s->statistics + (i * 4), sizeof(val));
+        val = cpu_to_le32(val);
+        memcpy(&dump[(53 - i) * 4], &val, sizeof(val));
+    }
+
+    memcpy(&dump[66 * 4], &s->mem[SCBPort], 4);
+    memcpy(&dump[67 * 4], &s->mem[SCBPointer], 4);
+    memcpy(&dump[68 * 4], &s->mem[SCBStatus], 4);
+    memcpy(&dump[69 * 4], &s->mem[SCBStatus], 4);
+
+    dma_bm_write(address, dump, sizeof(dump), 4);
 }
 
 static void
@@ -691,7 +846,7 @@ tx_command(eepro100_t *s)
     uint32_t tbd_array = s->tx.tbd_array_addr;
     uint16_t tcb_bytes = s->tx.tcb_bytes & 0x3fff;
     /* Sends larger than MAX_ETH_FRAME_SIZE are allowed, up to 2600 bytes. */
-    uint8_t buf[2600];
+    uint8_t buf[MAX_TX_FRAME_SIZE];
     uint16_t size = 0;
     uint32_t tbd_address = s->cb_address + 0x10;
     /* Simplified mode: the frame data immediately follows the TxCB.
@@ -760,8 +915,15 @@ tx_command(eepro100_t *s)
             }
         }
     }
-    i8255x_log("sending frame, len=%d\n", size);
-    network_tx(s->nic, buf, size);
+    if ((s->configuration[10] & BITS(7, 6)) || (s->mdimem[0] & BIT(14))) {
+        /* Loopback in the controller (configuration byte 10) or in the PHY
+         * (control register): the frame returns to the RU, not the network. */
+        i8255x_log("looping frame back, len=%d\n", size);
+        eepro100_do_receive(s, buf, size);
+    } else {
+        i8255x_log("sending frame, len=%d\n", size);
+        network_tx(s->nic, buf, size);
+    }
     s->statistics.tx_good_frames++;
 }
 
@@ -784,11 +946,13 @@ set_multicast_list(eepro100_t *s)
 }
 
 static void
-action_command(eepro100_t *s, uint32_t *cu_offset)
+action_command(eepro100_t *s, bool hpq)
 {
-    /* The loop below won't stop if it gets special handcrafted data.
-       Therefore we limit the number of iterations. */
-    unsigned max_loop_count = 16;
+    uint32_t *cu_offset = hpq ? &s->cu_offset_hpq : &s->cu_offset;
+    bool     *pending   = hpq ? &s->cu_pending_hpq : &s->cu_pending;
+    unsigned  count     = 0;
+
+    *pending = false;
 
     for (;;) {
         bool bit_el;
@@ -796,18 +960,20 @@ action_command(eepro100_t *s, uint32_t *cu_offset)
         bool bit_i;
         bool bit_nc;
         uint16_t ok_status = STATUS_OK;
+
+        if (count++ == CU_SLICE_COMMANDS) {
+            /* Stay active and carry on with the list in a moment. */
+            *pending = true;
+            timer_set_delay_u64(&s->cu_timer, CU_SLICE_DELAY_US * TIMER_USEC);
+            return;
+        }
+
         s->cb_address = s->cu_base + *cu_offset;
         read_cb(s);
         bit_el = ((s->tx.command & COMMAND_EL) != 0);
         bit_s = ((s->tx.command & COMMAND_S) != 0);
         bit_i = ((s->tx.command & COMMAND_I) != 0);
         bit_nc = ((s->tx.command & COMMAND_NC) != 0);
-
-        if (max_loop_count-- == 0) {
-            /* Prevent an endless loop. */
-            i8255x_log("loop in action_command\n");
-            break;
-        }
 
         *cu_offset = s->tx.link;
         i8255x_log("val=(cu start), status=0x%04x, command=0x%04x, link=0x%08x\n",
@@ -832,6 +998,7 @@ action_command(eepro100_t *s, uint32_t *cu_offset)
                        s->configuration[6], s->configuration[7],
                        s->configuration[8], s->configuration[9],
                        s->configuration[10]);
+            update_stats_size(s);
             break;
         case CmdMulticastList:
             set_multicast_list(s);
@@ -851,6 +1018,11 @@ action_command(eepro100_t *s, uint32_t *cu_offset)
             i8255x_log("load microcode\n");
             /* Starting with offset 8, the command contains
              * 64 dwords microcode which we just ignore here. */
+            break;
+        case CmdDump:
+            /* The buffer address is an offset from the CU base. */
+            i8255x_log("dump, buffer offset=0x%08x\n", s->tx.tbd_array_addr);
+            dump_registers(s, s->cu_base + s->tx.tbd_array_addr);
             break;
         case CmdDiagnose:
             i8255x_log("diagnose\n");
@@ -884,13 +1056,40 @@ action_command(eepro100_t *s, uint32_t *cu_offset)
         }
     }
     i8255x_log("CU list empty\n");
-    /* List is empty. Now CU is idle or suspended. */
+    /* List is empty. Now CU is idle or suspended, unless the other queue still
+     * has commands left. */
+    if (s->cu_pending_hpq)
+        set_cu_state(s, cu_hqp_active);
+    else if (s->cu_pending)
+        set_cu_state(s, cu_active);
+}
+
+static void
+eepro100_cu_timer(void *priv)
+{
+    eepro100_t *s = (eepro100_t *) priv;
+
+    if (s->cu_pending_hpq)
+        action_command(s, true);
+    else if (s->cu_pending)
+        action_command(s, false);
+
+    if ((s->cu_pending || s->cu_pending_hpq) && !timer_is_enabled(&s->cu_timer))
+        timer_set_delay_u64(&s->cu_timer, CU_SLICE_DELAY_US * TIMER_USEC);
 }
 
 static void
 eepro100_cu_command(eepro100_t *s, uint8_t val)
 {
     cu_state_t cu_state;
+
+    /* The CU command field is only 3 bits wide on the 82557. Bit 7 was added
+     * on the 82558 for static resume and high priority queue resume. Intel's
+     * NT 4.0 PRO/100B diagnostics issue dump and reset statistics as 0xf0 and
+     * wait forever for it to complete, so accept that form on every chip. */
+    if (!s->has_extended_tcb_support || (val == (CU_DUMPSTATS | 0x80)))
+        val &= 0x70;
+
     switch (val) {
     case CU_NOP:
         /* No operation. */
@@ -904,7 +1103,7 @@ eepro100_cu_command(eepro100_t *s, uint8_t val)
         }
         set_cu_state(s, cu_active);
         s->cu_offset = e100_read_reg4(s, SCBPointer);
-        action_command(s, &s->cu_offset);
+        action_command(s, false);
         break;
     case CU_HPQ_START:
         cu_state = get_cu_state(s);
@@ -914,7 +1113,7 @@ eepro100_cu_command(eepro100_t *s, uint8_t val)
         set_cu_state(s, cu_hqp_active);
         s->cu_offset_hpq = e100_read_reg4(s, SCBPointer);
         i8255x_log("HPQ start at 0x%08x\n", s->cu_offset_hpq);
-        action_command(s, &s->cu_offset_hpq);
+        action_command(s, true);
         break;
     case CU_HPQ_RESUME:
         if (get_cu_state(s) != cu_hqp_active && get_cu_state(s) != cu_suspended) {
@@ -923,7 +1122,7 @@ eepro100_cu_command(eepro100_t *s, uint8_t val)
         if (get_cu_state(s) == cu_suspended) {
             i8255x_log("CU HPQ resuming\n");
             set_cu_state(s, cu_hqp_active);
-            action_command(s, &s->cu_offset_hpq);
+            action_command(s, true);
         }
         break;
     case CU_RESUME:
@@ -936,7 +1135,7 @@ eepro100_cu_command(eepro100_t *s, uint8_t val)
         if (get_cu_state(s) == cu_suspended) {
             i8255x_log("CU resuming\n");
             set_cu_state(s, cu_active);
-            action_command(s, &s->cu_offset);
+            action_command(s, false);
         }
         break;
     case CU_STATSADDR:
@@ -970,8 +1169,12 @@ eepro100_cu_command(eepro100_t *s, uint8_t val)
         memset(&s->statistics, 0, sizeof(s->statistics));
         break;
     case CU_SRESUME:
-        /* CU static resume. */
+        /* CU static resume. Ignored unless the CU is suspended. */
         i8255x_log("CU static resume\n");
+        if (get_cu_state(s) == cu_suspended) {
+            set_cu_state(s, cu_active);
+            action_command(s, false);
+        }
         break;
     default:
         i8255x_log("Undefined CU command\n");
@@ -991,7 +1194,8 @@ eepro100_ru_command(eepro100_t *s, uint8_t val)
             i8255x_log("RU state is %u, should be %u\n", get_ru_state(s), ru_idle);
         }
         set_ru_state(s, ru_ready);
-        s->ru_offset = e100_read_reg4(s, SCBPointer);
+        s->ru_offset   = e100_read_reg4(s, SCBPointer);
+        s->ru_last_rbd = 0xffffffff;
         i8255x_log("val=0x%02x (rx start)\n", val);
         break;
     case RX_RESUME:
@@ -1008,11 +1212,27 @@ eepro100_ru_command(eepro100_t *s, uint8_t val)
             eepro100_rnr_interrupt(s);
         }
         set_ru_state(s, ru_idle);
+        s->ru_last_rbd = 0xffffffff;
         break;
     case RX_ADDR_LOAD:
         /* Load RU base. */
         i8255x_log("val=0x%02x (RU base address)\n", val);
         s->ru_base = e100_read_reg4(s, SCBPointer);
+        break;
+    case RX_RESUMENR:
+        /* RBD resume. The manual lists this command without describing it.
+         * It takes no pointer, so the RU has to find the buffers added by the
+         * driver through the link of the RBD that ended the list. */
+        i8255x_log("val=0x%02x (RBD resume)\n", val);
+        if ((get_ru_state(s) == ru_no_resources) && (s->ru_last_rbd != 0xffffffff)) {
+            const uint32_t next = ldl_le_pci_dma(s, s->ru_last_rbd + 4);
+
+            if ((next != 0) && (next != 0xffffffff)) {
+                s->ru_rbd_address = next;
+                s->ru_last_rbd    = 0xffffffff;
+                set_ru_state(s, ru_ready);
+            }
+        }
         break;
     default:
         i8255x_log("val=0x%02x (undefined RU command)\n", val);
@@ -1199,6 +1419,17 @@ eepro100_read_mdi(eepro100_t *s)
 }
 
 static void
+eepro100_update_phy_link_status(void *priv)
+{
+    eepro100_t *s = priv;
+
+    if (!s->link_state)
+        s->mdimem[1] &= ~0x0004;
+    else
+        s->mdimem[1] |= 0x0004;
+}
+
+static void
 eepro100_write_mdi(eepro100_t *s)
 {
     uint32_t val = e100_read_reg4(s, SCBCtrlMDI);
@@ -1217,9 +1448,10 @@ eepro100_write_mdi(eepro100_t *s)
         i8255x_log("opcode must be 1 or 2 but is %u\n", opcode);
         data = 0;
     } else if (reg > 6) {
-        /* Unsupported register. */
-        i8255x_log("register must be 0...6 but is %u\n", reg);
-        data = 0;
+        /* The 82555 specific registers are read-only here. Register 16 holds
+         * the speed and duplex mode in use. */
+        i8255x_log("register %u\n", reg);
+        data = (opcode == 2) ? s->mdimem[reg] : 0;
     } else {
         i8255x_log("val=0x%08x (int=%u, opcode=%u, phy=%u, reg=%u, data=0x%04x\n",
                    val, raiseint, opcode, phy, reg, data);
@@ -1231,6 +1463,7 @@ eepro100_write_mdi(eepro100_t *s)
                     /* Reset status and control registers to default. */
                     s->mdimem[0] = eepro100_mdi_default[0];
                     s->mdimem[1] = eepro100_mdi_default[1];
+                    eepro100_update_phy_link_status(s);
                     data = s->mdimem[reg];
                 } else {
                     /* Restart Auto Configuration = Normal Operation */
@@ -1261,10 +1494,12 @@ eepro100_write_mdi(eepro100_t *s)
                     /* Reset status and control registers to default. */
                     s->mdimem[0] = eepro100_mdi_default[0];
                     s->mdimem[1] = eepro100_mdi_default[1];
+                    eepro100_update_phy_link_status(s);
                 }
                 break;
             case 1:            /* Status Register */
                 s->mdimem[reg] |= 0x0020;
+                eepro100_update_phy_link_status(s);
                 break;
             case 2:            /* PHY Identification Register (Word 1) */
             case 3:            /* PHY Identification Register (Word 2) */
@@ -1279,16 +1514,12 @@ eepro100_write_mdi(eepro100_t *s)
             }
             data = s->mdimem[reg];
         }
-        /* Emulation takes no time to finish MDI transaction.
-         * Set MDI bit in SCB status register. */
-        s->mem[SCBAck] |= 0x08;
-        val |= BIT(28);
-        if (raiseint) {
-            eepro100_mdi_interrupt(s);
-        }
     }
-    val = (val & 0xffff0000) + data;
+    /* Emulation takes no time to finish MDI transaction. The cycle also ends
+     * when no PHY answers. */
+    val = (val & 0xffff0000) | BIT(28) | data;
     e100_write_reg4(s, SCBCtrlMDI, val);
+    eepro100_mdi_interrupt(s, raiseint);
 }
 
 /*****************************************************************************
@@ -1301,7 +1532,8 @@ eepro100_write_mdi(eepro100_t *s)
 #define PORT_SELFTEST           1
 #define PORT_SELECTIVE_RESET    2
 #define PORT_DUMP               3
-#define PORT_SELECTION_MASK     3
+#define PORT_DUMP_WAKEUP        7
+#define PORT_SELECTION_MASK     0xf
 
 typedef struct {
     uint32_t st_sign;           /* Self Test Signature */
@@ -1326,6 +1558,8 @@ eepro100_write_port(eepro100_t *s)
         break;
     case PORT_SELFTEST:
         i8255x_log("selftest address=0x%08x\n", address);
+        /* The self-test runs between an internal selective reset and a full reset. */
+        nic_selective_reset(s);
         {
             eepro100_selftest_t data;
             dma_bm_read(address, (uint8_t *) &data, sizeof(data), 1);
@@ -1333,10 +1567,24 @@ eepro100_write_port(eepro100_t *s)
             data.st_result = 0;
             dma_bm_write(address, (uint8_t *) &data, sizeof(data), 1);
         }
+        nic_reset(s);
         break;
     case PORT_SELECTIVE_RESET:
-        i8255x_log("selective reset, selftest address=0x%08x\n", address);
+        i8255x_log("selective reset\n");
         nic_selective_reset(s);
+        break;
+    case PORT_DUMP:
+        i8255x_log("dump address=0x%08x\n", address);
+        dump_registers(s, address);
+        nic_selective_reset(s);
+        stl_le_pci_dma(s, address + DUMP_SIZE, 0xa006);
+        break;
+    case PORT_DUMP_WAKEUP:
+        i8255x_log("dump wake-up packet, address=0x%08x\n", address);
+        /* No wake-up packet is ever stored, so report an empty one. */
+        nic_selective_reset(s);
+        stl_le_pci_dma(s, address + 4, 0);
+        stl_le_pci_dma(s, address, 0xa000);
         break;
     default:
         i8255x_log("val=0x%08x\n", val);
@@ -1386,8 +1634,8 @@ eepro100_read1(eepro100_t *s, uint32_t addr)
         i8255x_log("addr=0x%02x val=0x%02x\n", addr, val);
         break;
     case SCBgstat:      /* General Status Register */
-        /* 100 Mbps full duplex, valid link */
-        val = 0x07;
+        /* 100 Mbps full duplex, link state follows emulator setting */
+        val = 0x06 | s->link_state;
         i8255x_log("addr=General Status val=0x%02x\n", val);
         break;
     default:
@@ -1575,7 +1823,10 @@ eepro100_write2(eepro100_t *s, uint32_t addr, uint16_t val)
 static void
 eepro100_write4(eepro100_t *s, uint32_t addr, uint32_t val)
 {
-    if (addr <= sizeof(s->mem) - sizeof(val)) {
+    /* SCBStatus, SCBAck, SCBCmd and SCBIntmask have per-byte semantics, so a
+       longword write that covers them must go through the word path instead of
+       being stored verbatim. */
+    if ((addr > SCBIntmask) && (addr <= sizeof(s->mem) - sizeof(val))) {
         e100_write_reg4(s, addr, val);
     }
 
@@ -1598,7 +1849,9 @@ eepro100_write4(eepro100_t *s, uint32_t addr, uint32_t val)
         break;
     default:
         i8255x_log("addr=0x%02x val=0x%08x\n", addr, val);
-        i8255x_log("unknown longword write\n");
+        eepro100_write2(s, addr, (uint16_t) val);
+        eepro100_write2(s, addr + 2, (uint16_t) (val >> 16));
+        break;
     }
 }
 
@@ -1711,65 +1964,6 @@ eepro100_mem_writel(uint32_t addr, uint32_t val, void *priv)
         eepro100_write4(s, addr & (PCI_MEM_SIZE - 1), val);
 }
 
-/* Flash access handlers (aliased to the same registers). */
-
-static uint8_t
-eepro100_flash_readb(uint32_t addr, void *priv)
-{
-    eepro100_t *s = priv;
-
-    if ((addr >= s->flash_base) && (addr < (s->flash_base + PCI_FLASH_SIZE)))
-        return eepro100_read1(s, addr & (PCI_FLASH_SIZE - 1));
-    return 0xff;
-}
-
-static uint16_t
-eepro100_flash_readw(uint32_t addr, void *priv)
-{
-    eepro100_t *s = priv;
-
-    if ((addr >= s->flash_base) && (addr < (s->flash_base + PCI_FLASH_SIZE)))
-        return eepro100_read2(s, addr & (PCI_FLASH_SIZE - 1));
-    return 0xffff;
-}
-
-static uint32_t
-eepro100_flash_readl(uint32_t addr, void *priv)
-{
-    eepro100_t *s = priv;
-
-    if ((addr >= s->flash_base) && (addr < (s->flash_base + PCI_FLASH_SIZE)))
-        return eepro100_read4(s, addr & (PCI_FLASH_SIZE - 1));
-    return 0xffffffff;
-}
-
-static void
-eepro100_flash_writeb(uint32_t addr, uint8_t val, void *priv)
-{
-    eepro100_t *s = priv;
-
-    if ((addr >= s->flash_base) && (addr < (s->flash_base + PCI_FLASH_SIZE)))
-        eepro100_write1(s, addr & (PCI_FLASH_SIZE - 1), val);
-}
-
-static void
-eepro100_flash_writew(uint32_t addr, uint16_t val, void *priv)
-{
-    eepro100_t *s = priv;
-
-    if ((addr >= s->flash_base) && (addr < (s->flash_base + PCI_FLASH_SIZE)))
-        eepro100_write2(s, addr & (PCI_FLASH_SIZE - 1), val);
-}
-
-static void
-eepro100_flash_writel(uint32_t addr, uint32_t val, void *priv)
-{
-    eepro100_t *s = priv;
-
-    if ((addr >= s->flash_base) && (addr < (s->flash_base + PCI_FLASH_SIZE)))
-        eepro100_write4(s, addr & (PCI_FLASH_SIZE - 1), val);
-}
-
 static int
 eepro100_do_receive(void *priv, uint8_t *buf, int size)
 {
@@ -1780,6 +1974,7 @@ eepro100_do_receive(void *priv, uint8_t *buf, int size)
     eepro100_t *s = priv;
     uint16_t rfd_status = 0xa000;
     uint8_t min_buf[60];
+    uint8_t crc_buf[MAX_TX_FRAME_SIZE + 4];
     static const uint8_t broadcast_macaddr[6] =
         { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
@@ -1796,19 +1991,20 @@ eepro100_do_receive(void *priv, uint8_t *buf, int size)
     if (s->configuration[8] & 0x80) {
         /* CSMA is disabled. */
         i8255x_log("received while CSMA is disabled\n");
-        return 0;
+        return size;
     } else if ((size > MAX_ETH_FRAME_SIZE + 4) && !(s->configuration[18] & BIT(3))) {
         /* Long frame and configuration byte 18/3 (long receive ok) not set:
          * Long frames are discarded. */
         i8255x_log("received long frame (%d byte), ignored\n", size);
         return size;
+    } else if (memcmp(buf, broadcast_macaddr, 6) == 0) {
+        /* Broadcast frame. Checked first, since the IA is the broadcast
+         * address after a reset until the IA setup command. */
+        i8255x_log("received broadcast, len=%d\n", size);
+        rfd_status |= 0x0002;
     } else if (memcmp(buf, s->mac, 6) == 0) {       /* !!! */
         /* Frame matches individual address. */
         i8255x_log("received frame for me, len=%d\n", size);
-    } else if (memcmp(buf, broadcast_macaddr, 6) == 0) {
-        /* Broadcast frame. */
-        i8255x_log("received broadcast, len=%d\n", size);
-        rfd_status |= 0x0002;
     } else if (buf[0] & 0x01) {
         /* Multicast frame. */
         i8255x_log("received multicast, len=%d\n", size);
@@ -1846,13 +2042,25 @@ eepro100_do_receive(void *priv, uint8_t *buf, int size)
     }
 
     if (get_ru_state(s) != ru_ready) {
-        /* No resources available. */
+        /* The RU discards frames when it isn't ready. RNR was already raised
+         * when it left the ready state, and only frames discarded in the
+         * no resources state are counted. */
         i8255x_log("no resources, state=%u\n", get_ru_state(s));
-        /* TODO: RNR interrupt only at first failed frame? */
-        eepro100_rnr_interrupt(s);
-        s->statistics.rx_resource_errors++;
-        return 0;
+        if (get_ru_state(s) == ru_no_resources)
+            s->statistics.rx_resource_errors++;
+        return size;
     }
+
+    if ((s->configuration[18] & BIT(2)) && (size <= MAX_TX_FRAME_SIZE)) {
+        /* Receive CRC Transfer: the CRC is stored and counted as well. */
+        const uint32_t crc = cpu_to_le32(ethernet_fcs(buf, size));
+
+        memcpy(crc_buf, buf, size);
+        memcpy(&crc_buf[size], &crc, sizeof(crc));
+        buf = crc_buf;
+        size += sizeof(crc);
+    }
+
     eepro100_rx_t rx;
     dma_bm_read(s->ru_base + s->ru_offset,
                 (uint8_t *) &rx, sizeof(eepro100_rx_t), 1);
@@ -1869,11 +2077,6 @@ eepro100_do_receive(void *priv, uint8_t *buf, int size)
                rfd_command, rx.link, rx.rx_buf_addr, rfd_size);
     stw_le_pci_dma(s, s->ru_base + s->ru_offset +
                 offsetof(eepro100_rx_t, status), rfd_status);
-    /* Receive CRC Transfer not supported. */
-    if (s->configuration[18] & BIT(2)) {
-        i8255x_log("Receive CRC Transfer\n");
-        return 0;
-    }
     if (rfd_flexible) {
         uint16_t header    = (size < rfd_size) ? size : rfd_size;
         uint16_t remaining = size - header;
@@ -1918,6 +2121,7 @@ eepro100_do_receive(void *priv, uint8_t *buf, int size)
                 /* EL bit is set, so that was the last RBD. */
                 i8255x_log("receive: Running out of RBDs\n");
                 s->ru_rbd_address = 0xffffffff;
+                s->ru_last_rbd    = rbd_address;
                 set_ru_state(s, ru_no_resources);
                 eepro100_rnr_interrupt(s);
                 break;
@@ -1939,6 +2143,7 @@ eepro100_do_receive(void *priv, uint8_t *buf, int size)
     if (rfd_command & COMMAND_EL) {
         /* Takes precedence over S. */
         i8255x_log("receive: Running out of frames\n");
+        s->ru_last_rbd = 0xffffffff;
         set_ru_state(s, ru_no_resources);
     } else if (rfd_command & COMMAND_S) {
         /* S bit is set. */
@@ -1954,13 +2159,13 @@ eepro100_set_link_status(void *priv, uint32_t link_state)
 {
     eepro100_t *s = priv;
 
-    s->link_state = link_state;
+    s->link_state = !(link_state & NET_LINK_DOWN);
 
-    return 1;
+    return 0;
 }
 
 static void
-e100_pci_reset(eepro100_t *s, e100_device_info_t *info)
+e100_pci_reset(eepro100_t *s, const e100_device_info_t *info)
 {
     uint32_t device = s->device;
     uint8_t *pci_conf = s->pci_conf;
@@ -1978,7 +2183,7 @@ e100_pci_reset(eepro100_t *s, e100_device_info_t *info)
     /* Maximum Latency */
     pci_conf[PCI_REG_MAX_LAT] = 0x18;
 
-    s->stats_size = info->stats_size;
+    s->max_stats_size = info->stats_size;
     s->has_extended_tcb_support = info->has_extended_tcb_support;
 
     switch (device) {
@@ -1999,12 +2204,6 @@ e100_pci_reset(eepro100_t *s, e100_device_info_t *info)
     default:
         i8255x_log("Device %X is undefined!\n", device);
     }
-
-    /* Standard TxCB. */
-    s->configuration[6] |= BIT(4);
-
-    /* Standard statistical counters. */
-    s->configuration[6] |= BIT(5);
 
     if (info->power_management) {
         /* Power Management Capabilities */
@@ -2070,16 +2269,8 @@ eepro100_pci_read(UNUSED(int func), int addr, UNUSED(int len), void *priv)
             return s->pci_conf[addr & 0xFF] & 0xf0;
         case 0x14:
             return (s->pci_conf[addr & 0xFF] & 0xc0) | 0x01;
-        case 0x18:
-            return 0;
-        case 0x19:
-            return 0;
-        case 0x1a:
-            return s->pci_conf[addr & 0xFF] & 0xfe;
-        case 0x1b:
-            return s->pci_conf[addr & 0xFF];
-        case 0x1c ... 0x27:
-            return 0;   /* BARs 3-5 do not exist on the 8255x */
+        case 0x18 ... 0x27:
+            return 0;   /* BARs 2-5 do not exist on the 8255x */
         case 0x30 ... 0x33:
             return 0;   /* No expansion ROM */
         case 0x2c:
@@ -2113,7 +2304,6 @@ eepro100_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, voi
                              eepro100_io_writeb, eepro100_io_writew, eepro100_io_writel,
                              priv);
             mem_mapping_disable(&s->bar_mem);
-            mem_mapping_disable(&s->bar_flash);
             s->pci_conf[addr & 0xFF] = val;
             if ((val & PCI_COMMAND_IO) && s->io_base)
                 io_sethandler(s->io_base, PCI_IO_SIZE,
@@ -2124,8 +2314,6 @@ eepro100_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, voi
                        ((val & PCI_COMMAND_IO) && s->io_base) ? "handler SET" : "handler NOT set");
             if ((val & PCI_COMMAND_MEM) && s->bar_mem.size && s->mem_base)
                 mem_mapping_enable(&s->bar_mem);
-            if ((val & PCI_COMMAND_MEM) && s->bar_flash.size && s->flash_base)
-                mem_mapping_enable(&s->bar_flash);
             break;
         case 0x05:
             s->pci_conf[addr & 0xFF] = val & 1;
@@ -2183,27 +2371,12 @@ eepro100_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, voi
                 i8255x_log("io handler SKIPPED (cmd IO=0)\n");
             }
             break;
-        case 0x18:
-        case 0x19:
-        case 0x1a:
-        case 0x1b:
-            mem_mapping_disable(&s->bar_flash);
-            s->pci_conf[addr & 0xFF] = val;
-            s->flash_base = (s->pci_conf[0x1b] << 24) | (s->pci_conf[0x1a] << 16) |
-                            (s->pci_conf[0x19] << 8) | s->pci_conf[0x18];
-            s->flash_base &= 0xfffe0000;
-            if (s->flash_base != 0) {
-                mem_mapping_set_addr(&s->bar_flash, s->flash_base, PCI_FLASH_SIZE);
-                if (!(s->pci_conf[0x04] & PCI_COMMAND_MEM))
-                    mem_mapping_disable(&s->bar_flash);
-            }
-            break;
         case 0x2c:
         case 0x2d:
         case 0x2e:
         case 0x2f:
             break;   /* Subsystem ID registers are read-only */
-        case 0x1c ... 0x27:
+        case 0x18 ... 0x27:
         case 0x30 ... 0x33:
             break;   /* Non-existent BARs and expansion ROM */
         case 0x3c:
@@ -2224,7 +2397,7 @@ nic_init_pci(eepro100_t *s)
     pci_conf[0x01] = 0x80;
     pci_conf[0x02] = (s->pci_device_id) & 0xff;
     pci_conf[0x03] = (s->pci_device_id) >> 8;
-    pci_conf[0x04] = 0x07; /* command: IO, memory, bus master */
+    pci_conf[0x04] = 0x00; /* command: all decoders off until configured */
     pci_conf[0x06] = 0x80;
     pci_conf[0x07] = 0x02; /* status */
     pci_conf[0x08] = s->pci_revision; /* revision */
@@ -2299,7 +2472,8 @@ nic_init(const device_t *info)
         mac_bytes[5] = (mac & 0xff);
     }
 
-    memcpy(s->mac, mac_bytes, 6);
+    memcpy(s->bia, mac_bytes, 6);
+    nic_eeprom_init(s);
 
     mem_mapping_add(&s->bar_mem, 0, 0,
                     eepro100_mem_readb, eepro100_mem_readw, eepro100_mem_readl,
@@ -2307,16 +2481,16 @@ nic_init(const device_t *info)
                     NULL, MEM_MAPPING_EXTERNAL, s);
     mem_mapping_disable(&s->bar_mem);
 
-    mem_mapping_add(&s->bar_flash, 0, 0,
-                    eepro100_flash_readb, eepro100_flash_readw, eepro100_flash_readl,
-                    eepro100_flash_writeb, eepro100_flash_writew, eepro100_flash_writel,
-                    NULL, MEM_MAPPING_EXTERNAL, s);
-    mem_mapping_disable(&s->bar_flash);
+    timer_add(&s->cu_timer, eepro100_cu_timer, s, 0);
 
+    s->info = device_info;
     nic_init_pci(s);
-    e100_pci_reset(s, (e100_device_info_t *) device_info);
+    e100_pci_reset(s, device_info);
+    memcpy(&s->mdimem[0], &eepro100_mdi_default[0], sizeof(s->mdimem));
 
-    s->nic = network_attach(s, s->mac, eepro100_do_receive, eepro100_set_link_status);
+    s->nic = network_attach(s, s->bia, eepro100_do_receive, eepro100_set_link_status);
+    s->link_state = !(s->nic->link_state & NET_LINK_DOWN);
+    eepro100_update_phy_link_status(s);
     s->nic->byte_period = NET_PERIOD_100M;
     pci_add_card((info->local & 0x0100) ? PCI_ADD_NETWORK : PCI_ADD_NORMAL,
                  eepro100_pci_read, eepro100_pci_write, s, &s->pci_slot);
@@ -2330,14 +2504,33 @@ nic_close(void *priv)
 {
     eepro100_t *s = priv;
 
+    timer_disable(&s->cu_timer);
+    netcard_close(s->nic);
+
     free(s->eeprom);
     free(s);
 }
 
+/* Hardware reset (RST#): also resets the PCI configuration space and the PHY. */
 static void
 eepro100_reset(void *priv)
 {
     eepro100_t *s = priv;
+
+    io_removehandler(s->io_base, PCI_IO_SIZE,
+                     eepro100_io_readb, eepro100_io_readw, eepro100_io_readl,
+                     eepro100_io_writeb, eepro100_io_writew, eepro100_io_writel,
+                     s);
+    mem_mapping_disable(&s->bar_mem);
+    s->io_base  = 0;
+    s->mem_base = 0;
+
+    memset(s->pci_conf, 0, sizeof(s->pci_conf));
+    nic_init_pci(s);
+    e100_pci_reset(s, s->info);
+
+    memcpy(&s->mdimem[0], &eepro100_mdi_default[0], sizeof(s->mdimem));
+    eepro100_update_phy_link_status(s);
 
     nic_reset(s);
 }
@@ -2525,7 +2718,7 @@ const device_t i82558b_onboard_device = {
     .name          = "Intel SB82558B (On-Board)",
     .internal_name = "i82558b_onboard",
     .flags         = DEVICE_PCI,
-    .local         = 0x0002 | 0x0100,
+    .local         = 0x0007 | 0x0100,
     .init          = nic_init,
     .close         = nic_close,
     .reset         = eepro100_reset,

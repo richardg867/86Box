@@ -223,9 +223,9 @@ cli_render_log(const char *fmt, ...)
 #endif
 
 void
-cli_render_blank(void)
+cli_render_blank(monitor_t *monitor)
 {
-    if (render_data.block || ((monitor_index_global == 0) && monitors[1].target_buffer))
+    if (render_data.block || (monitor != cli_render_monitor))
         return;
     thread_wait_event(render_data.render_complete, -1);
     thread_reset_event(render_data.render_complete);
@@ -236,9 +236,9 @@ cli_render_blank(void)
 }
 
 void
-cli_render_gfx(char *str)
+cli_render_gfx(monitor_t *monitor, const char *str)
 {
-    if (render_data.block || ((monitor_index_global == 0) && monitors[1].target_buffer))
+    if (render_data.block || (monitor != cli_render_monitor))
         return;
 
     /* Perform an image render if this terminal supports graphics. */
@@ -268,7 +268,7 @@ cli_render_gfx(char *str)
     }
 
     /* Render infobox otherwise. */
-    cli_render_gfx_box(str);
+    cli_render_gfx_box(monitor, str);
 }
 
 void
@@ -312,9 +312,9 @@ cli_render_gfx_blit(bitmap_t *bitmap, int x, int y, int w, int h)
 }
 
 void
-cli_render_gfx_box(char *str)
+cli_render_gfx_box(monitor_t *monitor, const char *str)
 {
-    if (render_data.block || ((monitor_index_global == 0) && monitors[1].target_buffer))
+    if (render_data.block || (monitor != cli_render_monitor))
         return;
     thread_wait_event(render_data.render_complete, -1);
     thread_reset_event(render_data.render_complete);
@@ -331,13 +331,13 @@ cli_render_gfx_box(char *str)
 }
 
 void
-cli_render_cga(uint8_t y, uint8_t rowcount,
+cli_render_cga(monitor_t *monitor, uint8_t y, uint8_t rowcount,
                int xlimit, int xinc,
                const uint8_t *fb, uint32_t fb_base, uint32_t fb_mask, uint8_t fb_step,
                uint8_t do_render, uint8_t do_blink,
                uint32_t ca, uint8_t con)
 {
-    if (render_data.block || ((monitor_index_global == 0) && monitors[1].target_buffer))
+    if (render_data.block || (monitor != cli_render_monitor))
         return;
     thread_wait_event(render_data.render_complete, -1);
     thread_reset_event(render_data.render_complete);
@@ -360,12 +360,12 @@ cli_render_cga(uint8_t y, uint8_t rowcount,
 }
 
 void
-cli_render_mda(int xlimit, uint8_t rowcount,
+cli_render_mda(monitor_t *monitor, int xlimit, uint8_t rowcount,
                const uint8_t *fb, uint16_t fb_base,
                uint8_t do_render, uint8_t do_blink,
                uint16_t ca, uint8_t con)
 {
-    if (render_data.block || ((monitor_index_global == 0) && monitors[1].target_buffer))
+    if (render_data.block || (monitor != cli_render_monitor))
         return;
     thread_wait_event(render_data.render_complete, -1);
     thread_reset_event(render_data.render_complete);
@@ -399,7 +399,7 @@ cli_render_write_title(wchar_t *s)
 {
     /* Copy title. */
     int len                = wcslen(s);
-    len                    = MIN(len, sizeof(render_data.title) - 1);
+    len                    = MIN(len, sizeof_w(render_data.title) - 1);
     render_data.title[len] = '\0'; /* avoid potential race conditions leading to unbounded strings */
     wcsncpy(render_data.title, s, len);
 
@@ -643,8 +643,12 @@ cli_render_findclosest(uint32_t color, uint8_t *best_4bit, uint8_t *best_8bit)
 }
 
 void
-cli_render_setpal(uint8_t index, uint32_t color)
+cli_render_setpal(monitor_t *monitor, uint8_t index, uint32_t color)
 {
+    /* The palette of a display which isn't being shown doesn't matter. */
+    if (monitor && (monitor != cli_render_monitor))
+        return;
+
     /* Don't re-calculate if the color hasn't changed. */
     color &= 0xffffff;
     if (palette_24bit[index] == color)
@@ -1535,7 +1539,7 @@ no_libsixel:
         if (i & 4)
             color |= 0xaa0000;
         palette_24bit[i] = ~color; /* force processing */
-        cli_render_setpal(i, color);
+        cli_render_setpal(NULL, i, color);
     }
 
     /* Start rendering thread. */

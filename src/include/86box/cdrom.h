@@ -9,8 +9,10 @@
  *          Generic CD-ROM drive core header.
  *
  * Authors: Miran Grca, <mgrca8@gmail.com>
+ *          Nat Portillo, <claunia@claunia.com>
  *
  *          Copyright 2016-2019 Miran Grca.
+ *          Copyright 2025 Nat Portillo.
  */
 #ifndef EMU_CDROM_H
 #define EMU_CDROM_H
@@ -23,19 +25,37 @@
 #define EMU_VERSION_EX    "3.50" /* frozen due to IDE re-detection behavior on Windows */
 #endif
 
-#define CDROM_NUM                   8
+#include <86box/media.h>
+
+#define CDROM_NUM                   MEDIA_MAX_DRIVES
+
+struct _device_;
 
 #define CD_STATUS_EMPTY             0
 #define CD_STATUS_DATA_ONLY         1
 #define CD_STATUS_DVD               2
+#define CD_STATUS_HDDVD             3
+#define CD_STATUS_BLURAY            9
 #define CD_STATUS_PAUSED            4
 #define CD_STATUS_PLAYING           5
 #define CD_STATUS_STOPPED           6
 #define CD_STATUS_PLAYING_COMPLETED 7
 #define CD_STATUS_HOLD              8
-#define CD_STATUS_DVD_REJECTED      16
+#define CD_STATUS_HDDVD_REJECTED    16
+#define CD_STATUS_BLURAY_REJECTED   17
+#define CD_STATUS_DVD_REJECTED      18
 #define CD_STATUS_HAS_AUDIO         0xc
-#define CD_STATUS_MASK              0x1f
+#define CD_STATUS_MASK              0x3f
+
+#define CD_BLANK_NOT 0x00
+#define CD_BLANK_CDR 0x01
+#define CD_BLANK_CDRW 0x02
+
+/* Approximate sector limits (2048-byte sectors) for capacity clamping and media heuristics. */
+#define CD_MAX_SECTORS      445500      /* 99-minute CD-R, largest practical CD */
+#define DVD_MAX_SECTORS     4150000     /* ~8.5 GB */
+#define HDDVD_MAX_SECTORS   15000000    /* ~30 GB */
+#define BD_MAX_SECTORS      25000000    /* ~50 GB (dual-layer, no BDXL) */
 
 #define CD_SECTOR_FLAG_SCRAMBLED    0x80000000
 
@@ -101,26 +121,67 @@ extern "C" {
 
 enum {
     CDROM_BUS_DISABLED =  0,
-    CDROM_BUS_PHILIPS  =  1,
-    CDROM_BUS_SONY     =  2,
-    CDROM_BUS_HITACHI  =  3,
+    CDROM_BUS_PHILIPS  = 13, /* 1 conflicts with MFM in shared storage settings. */
     CDROM_BUS_MKE      =  4,
     CDROM_BUS_MITSUMI  =  5,
     CDROM_BUS_LPT      =  6,
     CDROM_BUS_ATAPI    =  8,
     CDROM_BUS_SCSI     =  9,
-    CDROM_BUS_USB      = 10
+    CDROM_BUS_USB      = 10,
+    CDROM_BUS_HITACHI  = 12, /* Shared settings bus IDs: 3 is ESDI, 11 is FDC. */
+    CDROM_BUS_CM100    = 14,
+    CDROM_BUS_SONY     = 15
 };
 
+/* Legacy Mitsumi configurations have no model and report D10. */
+#define CDROM_MITSUMI_DEFAULT "mitsumi_fx001d"
+
+#define BUS_TYPE_PHILIPS            CDROM_BUS_PHILIPS
+#define BUS_TYPE_HITACHI            CDROM_BUS_HITACHI
+#define BUS_TYPE_MITSUMI            CDROM_BUS_MITSUMI
 #define BUS_TYPE_MKE                CDROM_BUS_MKE
 #define BUS_TYPE_IDE                CDROM_BUS_ATAPI
 #define BUS_TYPE_SCSI               CDROM_BUS_SCSI
+#define BUS_TYPE_CM100              CDROM_BUS_CM100
+#define BUS_TYPE_SONY               CDROM_BUS_SONY
 #define BUS_TYPE_BOTH              -2
 #define BUS_TYPE_NONE              -1
 
 #define CDV                         EMU_VERSION_EX
 
-static const struct cdrom_drive_types_s {
+/**
+ * @brief Disc types: one per MMC profile, and PD.
+ *
+ * Recordable discs are told apart from pressed ones because drives read and
+ * write them at different speeds, or not at all.
+ */
+enum {
+    CDROM_MEDIA_CD_ROM,    /**< Pressed CD of any content: CD-DA, CD-ROM, mixed mode, VCD, ... */
+    CDROM_MEDIA_CD_R,      /**< Finalized or not. */
+    CDROM_MEDIA_CD_RW,
+    CDROM_MEDIA_DVD_ROM,   /**< Pressed DVD of any content. */
+    CDROM_MEDIA_DVD_RAM,
+    CDROM_MEDIA_HDDVD_ROM,
+    CDROM_MEDIA_BD_ROM,
+    CDROM_MEDIA_PD,        /**< PD (Phase-change Dual) cartridge: no MMC profile, as PD drives serve it on a LUN of its own. */
+    CDROM_MEDIA_COUNT
+};
+
+/** @name PD drive slot contents
+ * @{ */
+#define CDROM_PD_SLOT_EMPTY         0
+#define CDROM_PD_SLOT_CD            1
+#define CDROM_PD_SLOT_PD            2
+/** @} */
+
+/** @brief A drive's speeds for one disc type: 0 if not supported, -1 if the user picks it. */
+typedef struct cdrom_media_speed_t {
+    int8_t read;
+    int8_t write;
+} cdrom_media_speed_t;
+
+/** @brief The drive models, in cdrom_table.c; the last one has an empty internal name. */
+extern const struct cdrom_drive_types_s {
     const char   *vendor;
     const char   *model;
     const char   *revision;
@@ -129,253 +190,18 @@ static const struct cdrom_drive_types_s {
     const int     bus_type;
     /* SCSI standard for SCSI (or both) devices, early for IDE. */
     const int     scsi_std;
-    const int     speed;
     const int     inquiry_len;
     const int     caddy;
-    const int     is_dvd;
     const int     transfer_max[4];
     /* Optional protocol identity overrides. NULL preserves the existing generated identity. */
     const char   *identify_model;
     const char   *inquiry_vendor;
     const char   *inquiry_model;
-} cdrom_drive_types[] = {
-    { EMU_NAME,   "86B_CD",           CDV,    "",          "86cd",           BUS_TYPE_BOTH, 2, -1, 36, 0, 0, {  4,  2,  2,  5 } },
-    { EMU_NAME,   "86B_CD",           "1.00", "",          "86cd100",        BUS_TYPE_BOTH, 1, -1, 36, 1, 0, {  0, -1, -1, -1 } }, /* SCSI-1 / early ATAPI generic - second on purpose so the later variant is the default. */
-    { EMU_NAME,   "86B_DVD",          "5.00", "",          "86dvd",          BUS_TYPE_BOTH, 2, -1, 36, 0, 1, {  4,  2,  2,  5 } },
-    { "ACER",     "656A",             "8.4D", "656A 043",  "acer_656a",      BUS_TYPE_IDE,  0,  8, 36, 0, 0, {  3,  2,  2, -1 } },
-    { "ACER",     "8432IA",           "5.AX", "",          "acer_8432ia",    BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2,  2 } }, /* TODO: to find the real dump of this CD-ROM model. */
-    { "AOpen",    "CD-924E",          "A205", "",          "aopen_924e",     BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  0 } },
-    { "AOpen",    "CD-948E",          "4.02", "",          "aopen_948e",     BUS_TYPE_IDE,  0, 48, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "AOpen",    "CD-952E",          "2.01", "",          "aopen_952e",     BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "AOpen",    "CD-956E",          "2480", "",          "aopen_956e",     BUS_TYPE_IDE,  0, 56, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "AOpen",    "DVD-9632",         "1.15", "",          "aopen_9632",     BUS_TYPE_IDE,  0, 32, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "ASUS",     "CD-S500/A",        "1.41", "",          "asus_500",       BUS_TYPE_IDE,  0, 50, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "ASUS",     "CD-S520/A4",       "1.6K", "",          "asus_520",       BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "ASUS",     "DVD-E616P2",       "1.08", "",          "asus_e616",      BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "AZT",      "CDA46802I",        "1.15", "",          "azt_cda",        BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  3,  0,  0,  0 } },
-    { "BENQ",     "CD-656A",          "56AI", "",          "benq_656a",      BUS_TYPE_IDE,  0, 56, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "BTC",      "CD-ROM BCD16XA",   "U2.2", "",          "btc_16xa",       BUS_TYPE_IDE,  0, 16, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "BTC",      "CD-ROM BCD24X",    "U2.0", "",          "btc_24x",        BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  0 } },
-    { "BTC",      "CD-ROM BCD24XHM",  "V1.0", "",          "btc_24xhm",      BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  1 } }, /* Later version of BCD24X */
-    { "BTC",      "CD-ROM BCD36XH",   "U1.0", "",          "btc_36xh",       BUS_TYPE_IDE,  0, 36, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "CREATIVE", "CD2422E",          "MC10", "",          "creative_2422",  BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "CREATIVE", "CD3621E",          "ZC10", "",          "creative_3621",  BUS_TYPE_IDE,  0, 36, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "CREATIVE", "CD5220E",          "2.02", "",          "creative_5220",  BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "CREATIVEDVD-ROM", "DVD2240E",  "1.7A", "",          "creative_d2240", BUS_TYPE_IDE,  0, 20, 36, 0, 1, {  4,  2,  2,  4 } }, /* The "CREATIVEDVD-ROM" name is used by the real drive, not a mistake */
-    { "ECS",      "300ESD",           "V200", "",          "ecs_300",        BUS_TYPE_IDE,  0,  3, 36, 0, 0, {  2, -1, -1, -1 } }, /* Firmware revision not yet confirmed */
-    { "ECS",      "600ESD",           "V300", "",          "ecs_600",        BUS_TYPE_IDE,  0,  6, 36, 0, 0, {  3, -1, -1, -1 } },
-    { "GOLDSTAR", "CRD-8160B",        "3.14", "",          "goldstar",       BUS_TYPE_IDE,  0, 16, 36, 0, 0, {  4,  2,  1, -1 } },
-    { "GOLDSTAR", "CRD-8240B",        "1.11", "",          "goldstar_8240b", BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  1, -1 } },
-    { "GOLDSTAR", "CRD-8320B",        "1.10", "",          "goldstar_8320b", BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  1, -1 } },
-    { "GOLDSTAR", "CRD-8400B",        "1.02", "",          "gs_8400b_102",   BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2, -1 }, "CRD-8400B", "LG", "CD-ROM CRD-8400B" },
-    { "GOLDSTAR", "CRD-8400B",        "1.03", "",          "gs_8400b_103",   BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2, -1 }, "CRD-8400B", "LG", "CD-ROM CRD-8400B" },
-    { "GOLDSTAR", "CRD-8400B",        "1.12", "",          "goldstar_8400b", BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "GOLDSTAR", "CRD-8484B",        "1.03", "",          "goldstar_8484b", BUS_TYPE_IDE,  0, 48, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "GOLDSTAR", "GCD-R542B",        "1.20", "",          "goldstar_r542b", BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  3,  2,  1, -1 } },
-    { "GOLDSTAR", "GCD-R560B",        "1.00", "",          "goldstar_r560b", BUS_TYPE_IDE,  0,  6, 36, 0, 0, {  3,  2,  2, -1 } },
-    { "GOLDSTAR", "GCD-R580B",        "1.04", "",          "goldstar_r580b", BUS_TYPE_IDE,  0,  8, 36, 0, 0, {  3,  2,  2, -1 } },
-    { "HITACHI",  "CDR-7930",         "A5  ", "",          "hitachi_r7930",  BUS_TYPE_IDE,  0,  8, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "HITACHI",  "CDR-8130",         "0020", "",          "hitachi_r8130",  BUS_TYPE_IDE,  0, 16, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "HITACHI",  "CDR-8330",         "0007", "",          "hitachi_r8330",  BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "HITACHI",  "CDR-8435",         "0010", "",          "hitachi_r8435",  BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "HITACHI",  "DVD-ROM GD-2000",  "A012", "",          "hitachi_2000",   BUS_TYPE_IDE,  0, 20, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "HITACHI",  "DVD-ROM GD-2500",  "0101", "",          "hitachi_2500",   BUS_TYPE_IDE,  0, 24, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "HITACHI",  "GD-7500",          "A1  ", "",          "hitachi_7500",   BUS_TYPE_IDE,  0, 40, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "HL-DT-ST", "CD-ROM GCR-8526B", "1.01", "",          "hldtst_8526b",   BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "HL-DT-ST", "DVDROM GDR-8082N", "0002", "",          "hldtst_8082",    BUS_TYPE_IDE,  0, 24, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "HL-DT-ST", "DVDROM GDR-8163B", "0L23", "",          "hldtst_8163",    BUS_TYPE_IDE,  0, 52, 36, 0, 1, {  4,  2,  2,  4 } }, /* DVD version of GCR-8526B */
-    { "HL-DT-ST", "DVDRAM GSA-4160B", "A302", "",          "hldtst_4160",    BUS_TYPE_IDE,  0, 40, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "HL-DT-ST", "DVDRAM GSA-H42L",  "SL01", "",          "hldtst_h42l",    BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  5 } },
-    { "HP",       "7200e",            "1.34", "",          "hp_7200",        BUS_TYPE_IDE,  0,  6, 36, 0, 0, {  3,  1,  1,  1 } },
-    { "HP",       "DVD1040i",         "4H13", "",          "hp_1040i",       BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "KENWOOD",  "CD-ROM UCR-421",   "208E", "",          "kenwood_421",    BUS_TYPE_IDE,  0, 72, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "LEOPTICS", "CD-ROM 24X",       "4.6C", "",          "leoptics_24x",   BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "LG",       "CD-ROM CRD-8160B", "1.15", "",          "lg_8160b",       BUS_TYPE_IDE,  0, 16, 36, 0, 0, {  4,  2,  1, -1 } }, /* Later version of GoldStar CRD-8160B */
-    { "LG",       "CD-ROM CRD-8240B", "1.19", "",          "lg_8240b",       BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  1, -1 } }, /* Later version of GoldStar CRD-8240B */
-    { "LG",       "CD-ROM CRN-8245B", "1.30", "",          "lg_8245b",       BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2, -1 } }, /* Notebook version of CRD-8240B */
-    { "LG",       "CD-ROM CRD-8322B", "1.24", "",          "lg_8322b",       BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2,  0 } },
-    { "LG",       "CD-ROM CRD-8400C", "1.02", "",          "lg_8400c",       BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "LG",       "CD-ROM CRD-8482B", "1.00", "",          "lg_8482b",       BUS_TYPE_IDE,  0, 48, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "LG",       "CD-ROM CRD-8522B", "2.03", "",          "lg_8522b",       BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "LG",       "DVDROM DRD-820B",  "1.04", "",          "lg_d820b",       BUS_TYPE_IDE,  0, 24, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "LG",       "DVDROM DRD-8160B", "1.01", "",          "lg_d8160b",      BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "LITEON",  "CD-ROM LTN204",     "1017", "LTN204",    "liteon_204",     BUS_TYPE_IDE,  0, 20, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "LITEON",  "CD-ROM LTN242",     "2048", "LTN242",    "liteon_242",     BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "LITEON",  "CD-ROM LTN242",     "HP12", "LTN242",    "liteon_ltn242",  BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "LITEON",  "CD-ROM LTN301",     "1027", "LTN301",    "liteon_301",     BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "LITEON",  "CD-ROM LTN382",     "2019", "LTN382",    "liteon_382",     BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2,  1 } }, /* Early version of LTN-403L */
-    { "LITEON",  "CD-ROM LTN403L",    "DQ19", "LTN403L",   "liteon_403",     BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "LITEON",  "CD-ROM LTR48125S",  "1S07", "LTR48125S", "liteon_48125s",  BUS_TYPE_IDE,  0, 48, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "LITEON",  "CD-ROM LTN526D",    "YSR5", "LTN526D",   "liteon_526d",    BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  2 } }, /* Confirmed to be 52x, was the basis for deducing the other one's speed. */
-    { "LITEON",  "CD-ROM LTD166",     "9S14", "LTD166",    "liteon_166d",    BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "LITE-ON", " DVD+RW LDW-401S",  "ES0G", "",          "liteon_401s",    BUS_TYPE_IDE,  0, 40, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "LITE-ON", " DVDRW SOHW-812S",  "US0A", "",          "liteon_812s",    BUS_TYPE_IDE,  0, 40, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "LITE-ON", " DVDRW SOHW-1633S", "BS0G", "",          "liteon_812s",    BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "LITE-ON", " DVD SOHD-167T",    "9S13", "",          "liteon_167t",    BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "MAD DOG",  "LIGHTNING 56X",    "1.0 ", "",          "maddog_56x",     BUS_TYPE_IDE,  0, 56, 36, 0, 0, {  4,  2,  2,  4 } }, /* TODO: to find the real dump of this CD-ROM model. */
-    { "MAD DOG",  "ENTERTAINER 16X",  "1.0 ", "",          "maddog_16x",     BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } }, /* TODO: to find the real dump of this CD-ROM model. */
-    { "MATSHITA", "CR-571",           "1.0e", "",          "matshita_571",   BUS_TYPE_IDE,  0,  2, 36, 0, 0, {  0, -1, -1, -1 } },
-    { "MATSHITA", "CR-572",           "1.0j", "",          "matshita_572",   BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  0, -1, -1, -1 } },
-    { "MATSHITA", "CR-574",           "P.11", "",          "matshita_574",   BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  2, -1, -1, -1 } },
-    { "MATSHITA", "CD-ROM CR-581-B",  "1.05", "",          "matshita_581",   BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "MATSHITA", "CD-ROM CR-583",    "1.07", "",          "matshita_583",   BUS_TYPE_IDE,  0,  8, 36, 0, 0, {  3,  2,  1, -1 } },
-    { "MATSHITA", "CD-ROM CR-585",    "Z18P", "",          "matshita_585",   BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  0 } }, /* Early version of CR-587(?) */
-    { "MATSHITA", "CD-ROM CR-587",    "7S13", "",          "matshita_587",   BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "MATSHITA", "CD-ROM CR-588",    "LS15", "",          "matshita_588",   BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "MATSHITA", "CD-ROM CR-594-C",  "PA05", "",          "matshita_594",   BUS_TYPE_IDE,  0, 48, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "MATSHITA", "DVD-ROM SR-8587",  "CA5B", "",          "matshita_8587",  BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "MATSHITA", "DVD-ROM SR-8584",  "e15C", "",          "matshita_8584",  BUS_TYPE_IDE,  0, 52, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "MITSUMI",  "FX400E",           "K02 ", "",          "mitsumi_400e",   BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  3,  2,  2, -1 } }, /* Early version of CRMC-FX400G */
-    { "MITSUMI",  "CRMC-FX400G",      "l07 ", "",          "mitsumi_400c",   BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "MITSUMI",  "CRMC-FX600S",      "p07 ", "",          "mitsumi_600s",   BUS_TYPE_IDE,  0,  6, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "MITSUMI",  "CRMC-FX810T4",     "a03 ", "",          "mitsumi_810t4",  BUS_TYPE_IDE,  0,  8, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "MITSUMI",  "CRMC-FX120T",      "w02 ", "",          "mitsumi_120t",   BUS_TYPE_IDE,  0, 12, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "MITSUMI",  "CRMC-FX240S",      "g05 ", "",          "mitsumi_240s",   BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "MITSUMI",  "CRMC-FX322M",      "p01 ", "",          "mitsumi_322m",   BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "MITSUMI",  "CR-480ATE",        "1.0E", "",          "mitsumi_480ate", BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "MITSUMI",  "CRMC-FX4820T",     "D02A", "",          "mitsumi_4820t",  BUS_TYPE_IDE,  0, 48, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "NEC",      "CD-ROM DRIVE:260", "1.00", "",          "nec_260_early",  BUS_TYPE_IDE,  1,  2, 36, 1, 0, {  0, -1, -1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:260", "1.01", "",          "nec_260",        BUS_TYPE_IDE,  1,  4, 36, 1, 0, {  0, -1, -1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:272", "3.02", "",          "nec_272",        BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  0, -1, -1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:273", "4.20", "",          "nec_273_early",  BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  2, -1, -1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:273", "4.25", "",          "nec_273",        BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  3, -1, -1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:280", "1.05", "",          "nec_280_early",  BUS_TYPE_IDE,  0,  6, 36, 1, 0, {  3,  2,  2, -1 } },
-    { "NEC",      "CD-ROM DRIVE:280", "3.08", "",          "nec_280",        BUS_TYPE_IDE,  0,  8, 36, 1, 0, {  4,  2,  1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:289", "1.00", "",          "nec_289",        BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  0 } },
-    { "NEC",      "CDR-1300A",        "1.05", "",          "nec_1300a",      BUS_TYPE_IDE,  0,  6, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "NEC",      "CDR-1801A",        "J111", "",          "nec_1801a",      BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "NEC",      "CDR-1900A",        "1.00", "",          "nec_1900a",      BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "NEC",      "CDR-3002A",        "C000", "",          "nec_3002a",      BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "NEC",      "ND-1300A",         "1.0B", "",          "nec_d1300a",     BUS_TYPE_IDE,  0, 40, 36, 0, 1, {  4,  2,  2,  5 } },
-    { "NEC",      "ND-3500A",         "2.1A", "",          "nec_d3500a",     BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  5 } }, /* 48x version of ND-1300A */
-    { "NEWMAX",   "CCD-7120",         "4.00", "",          "newmax_7120",    BUS_TYPE_IDE,  0, 16, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "OCTEK",    "CDR-810",          "1020", "",          "octek_810",      BUS_TYPE_IDE,  0, 10, 36, 0, 0, {  3,  2,  2, -1 } },
-    { "PHILIPS",  "CD-ROM PCA323CD",  "2.5 ", "",          "philips_323",    BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "PHILIPS",  "CDD4401/31",       "C1.7", "",          "philips_4401",   BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "PHILIPS",  "CD-ROM PCA403CD",  "U31P", "",          "philips_403",    BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "PHILIPS",  "CDD4801/71",       "C1.3", "",          "philips_4801",   BUS_TYPE_IDE,  0, 48, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "PIONEER",  "CD-ROM DR-A12X",   "1.00", "",          "pioneer_a12x",   BUS_TYPE_IDE,  0, 12, 36, 0, 0, {  4,  2,  1, -1 } },
-    { "PIONEER",  "CD-ROM DR-U24X",   "1.00", "",          "pioneer_u24x",   BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2 , 0 } },
-    { "PIONEER",  "DVD-115LH",        "1.24", "",          "pioneer_115lh",  BUS_TYPE_IDE,  0, 40, 36, 0, 1, {  4,  2,  2 , 2 } },
-    { "PIONEER",  "DVD-121",          "196L", "",          "pioneer_121",    BUS_TYPE_IDE,  0, 40, 36, 0, 1, {  4,  2,  2 , 4 } }, /* Later(?) variant of DVD-115LH */
-    { "PIONEER",  "DVD-RAM DVR-MCC",  "1.00", "",          "pioneer_mcc",    BUS_TYPE_IDE,  0, 24, 36, 0, 1, {  4,  2,  2 , 4 } },
-    { "PIONEER",  "DVD-RAM DVR-106D", "1.08", "",          "pioneer_106d",   BUS_TYPE_IDE,  0, 32, 36, 0, 1, {  4,  2,  2 , 5 } },
-    { "PIONEER",  "DVD-RAM DVR-110D", "1.41", "",          "pioneer_110d",   BUS_TYPE_IDE,  0, 40, 36, 0, 1, {  4,  2,  2 , 5 } }, /* 40x version of DVR-106D */
-    { "PLEXTOR",  "DVD-ROM PX-800A",  "81HA", "",          "pioneer_800a",   BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2 , 2 } },
-    { "RICOH",    "MP7040A",          "1.60", "",          "ricoh_7040",     BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "SAMSUNG",  "CD-ROM SCR-3231",  "S101", "",          "samsung_3231",   BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2, -1 } },
-    { "SAMSUNG",  "CD-ROM SC-140",    "BS14", "",          "samsung_140",    BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2,  0 } },
-    { "SAMSUNG",  "CD-ROM SC-148F",   "PS07", "",          "samsung_148f",   BUS_TYPE_IDE,  0, 48, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "SAMSUNG",  "CD-ROM SC-152",    "C400", "",          "samsung_152",    BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "SAMSUNG",  "DVD-ROM SD-616E",  "F503", "",          "samsung_616e",   BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "SAMSUNG",  "DVD-ROM SH-D162C", "TS05", "",          "samsung_162c",   BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } }, /* Later variant of SD-616E */
-    { "SANYO",    "CRD-254P",         "1.05", "",          "sanyo_crd254p",  BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  2, -1, -1, -1 } },
-    { "SANYO",    "CRD-820P",         "1.04", "",          "sanyo_crd820p",  BUS_TYPE_IDE,  0, 20, 36, 0, 0, {  3,  2,  2, -1 } },
-    { "SONY",     "CD-ROM CDU76",     "1.0i", "",          "sony_76",        BUS_TYPE_IDE,  0,  4, 36, 0, 0, {  2, -1, -1, -1 } },
-    { "SONY",     "CD-ROM CDU311",    "3.0h", "",          "sony_311",       BUS_TYPE_IDE,  0,  8, 36, 0, 0, {  3,  2,  1, -1 } },
-    { "SONY",     "CD-ROM CDU611",    "2.2c", "",          "sony_611",       BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  3,  2,  2, -1 } },
-    { "SONY",     "CD-ROM CDU4011",   "B2BA", "",          "sony_4011",      BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2,  1 } },
-    { "SONY",     "CD-ROM CDU5225",   "NYS4", "",          "sony_5225",      BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "SONY",     "DVD-ROM DRU-530A", "U305", "",          "sony_530a",      BUS_TYPE_IDE,  0, 40, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "SONY",     "DVD-ROM DRU-710A", "11BA", "",          "sony_710a",      BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  2 } },
-    { "SONY",     "DVD-ROM DRU-810A", "71BD", "",          "sony_810a",      BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } }, /* Updated version of DRU-710A */
-    { "SONY",     "DVD-ROM DDU1612",  "BA01", "",          "sony_1612",      BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  4 } },
-    { "SONY",     "DVD-ROM DDU1615",  "B2EE", "",          "sony_1615",      BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  5 } }, /* Updated version of DDU1612 */
-    { "TEAC",     "CD 55A",           "2.10", "",          "teac_55a",       BUS_TYPE_IDE,  1,  4, 36, 0, 0, {  2, -1, -1, -1 } }, /* Firmware revision confirmed in its manual, although it's not %100 confirmed yet. */
-    { "TEAC",     "CD-SN250",         "N.0A", "",          "teac_520",       BUS_TYPE_IDE,  0, 10, 36, 0, 0, {  3,  2,  1,  0 } },
-    { "TEAC",     "CD-516E",          "1.0G", "",          "teac_516e",      BUS_TYPE_IDE,  0, 16, 36, 0, 0, {  3,  2,  2,  1 } },
-    { "TEAC",     "CD-224E",          "4.0D", "",          "teac_224e",      BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  1 } }, /* Slimline CD-ROM drive */
-    { "TEAC",     "CD-524EA",         "3.0D", "",          "teac_524ea",     BUS_TYPE_IDE,  0, 24, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "TEAC",     "CD-532E",          "2.0A", "",          "teac_532e",      BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  3,  2,  2, -1 } },
-    { "TEAC",     "CD-532EA",         "3.0A", "",          "teac_532ea",     BUS_TYPE_IDE,  0, 32, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "TEAC",     "CD-540E",          "2.0U", "",          "teac_540e",      BUS_TYPE_IDE,  0, 40, 36, 0, 0, {  4,  2,  2,  2 } },
-    { "TEAC",     "CD-P520E",         "2.0R", "",          "teac_520e",      BUS_TYPE_IDE,  0, 52, 36, 0, 0, {  4,  2,  2,  4 } },
-    { "TEAC",     "DV-516D",          "1.0A", "",          "teac_516d",      BUS_TYPE_IDE,  0, 48, 36, 0, 1, {  4,  2,  2,  2 } }, /* Firmware revision not yet confirmed */
-    { "TOSHIBA",  "CD-ROM XM-5302TA", "0305", "",          "toshiba_5302ta", BUS_TYPE_IDE,  0,  4, 96, 0, 0, {  0, -1, -1, -1 } },
-    { "TOSHIBA",  "CD-ROM XM-1502B",  "RA70", "",          "toshiba_1502b",  BUS_TYPE_IDE,  0, 10, 96, 0, 0, {  3,  2,  1, -1 } }, /* Slimline CD-ROM drive */
-    { "TOSHIBA",  "CD-ROM XM-5702B",  "TA70", "",          "toshiba_5702b",  BUS_TYPE_IDE,  0, 12, 96, 0, 0, {  3,  2,  1, -1 } },
-    { "TOSHIBA",  "CD-ROM XM-6002B",  "VE70", "",          "toshiba_6002b",  BUS_TYPE_IDE,  0, 16, 96, 0, 0, {  3,  2,  2, -1 } },
-    { "TOSHIBA",  "CD-ROM XM-6102B",  "WA70", "",          "toshiba_6102b",  BUS_TYPE_IDE,  0, 24, 96, 0, 0, {  3,  2,  2, -1 } },
-    { "TOSHIBA",  "CD-ROM SD-C2612",  "1D21", "",          "toshiba_c2612",  BUS_TYPE_IDE,  0, 24, 96, 0, 0, {  4,  2,  2,  1 } }, /* Slimline version of XM-6102B */
-    { "TOSHIBA",  "CD-ROM XM-6202B",  "1512", "",          "toshiba_6202b",  BUS_TYPE_IDE,  0, 32, 96, 0, 0, {  4,  2,  2,  0 } },
-    { "TOSHIBA",  "CD-ROM XM-6402B",  "1008", "",          "toshiba_6402b",  BUS_TYPE_IDE,  0, 32, 96, 0, 0, {  4,  2,  2,  2 } }, /* Updated version of XM-6202B */
-    { "TOSHIBA",  "CD-ROM XM-6502B",  "1013", "",          "toshiba_6502b",  BUS_TYPE_IDE,  0, 40, 96, 0, 0, {  4,  2,  2,  2 } },
-    { "TOSHIBA",  "CD-ROM XM-6702B",  "1007", "",          "toshiba_6702b",  BUS_TYPE_IDE,  0, 48, 96, 0, 0, {  4,  2,  2,  2 } },
-    { "TOSHIBA",  "DVD-ROM SD-M1202", "1020", "",          "toshiba_m1202",  BUS_TYPE_IDE,  0, 32, 96, 0, 1, {  4,  2,  2,  2 } },
-    { "TOSHIBA",  "DVD-ROM SD-M1402", "1010", "",          "toshiba_m1402",  BUS_TYPE_IDE,  0, 40, 96, 0, 1, {  4,  2,  2,  2 } },
-    { "TOSHIBA",  "DVD-ROM SD-M1802", "1B08", "",          "toshiba_m1802",  BUS_TYPE_IDE,  0, 48, 96, 0, 1, {  4,  2,  2,  2 } },
-    { "TOSHIBA",  "DVD-ROM SD-M1912", "TM01", "",          "toshiba_m1912",  BUS_TYPE_IDE,  0, 48, 96, 0, 1, {  4,  2,  2,  4 } }, /* DVD-ROM model produced under their TSST brand */
-    { "TOSHIBA",  "DVD-ROM SD-M2012", "TU01", "",          "toshiba_m2012",  BUS_TYPE_IDE,  0, 48, 96, 0, 1, {  4,  2,  2,  5 } }, /* DVD-ROM model produced under their TSST brand; updated version of SD-M1912 */
-    { "WEARNES",  "CDD-110",          "1.02", "",          "wearnes_110",    BUS_TYPE_IDE,  1,  2, 36, 0, 0, {  0, -1, -1, -1 } },
-    { "CHINON",   "CD-ROM CDS-431",   "H42 ", "",          "chinon_431",     BUS_TYPE_SCSI, 1,  1, 36, 1, 0, { -1, -1, -1, -1 } },
-    { "CHINON",   "CD-ROM CDX-435",   "M62 ", "",          "chinon_435",     BUS_TYPE_SCSI, 1,  2, 36, 1, 0, { -1, -1, -1, -1 } },
-    { "DEC",      "RRD42   (C) DEC",  "4.5d", "",          "dec_42",         BUS_TYPE_SCSI, 1,  1, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "DEC",      "RRD45   (C) DEC",  "0436", "",          "dec_45",         BUS_TYPE_SCSI, 1,  4, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "GRUNDIG",  "CDR100",           "1.20", "",          "grundig_100",    BUS_TYPE_SCSI, 2,  4, 36, 0, 0, { -1, -1, -1, -1 } }, /* Early version of Philips CDD2000 */
-    { "MATSHITA", "CD-ROM CR-501",    "1.0b", "",          "matshita_501",   BUS_TYPE_SCSI, 1,  1, 36, 1, 0, { -1, -1, -1, -1 } },
-    { "MATSHITA", "CD-ROM CR-504",    "4.0i", "",          "matshita_504",   BUS_TYPE_SCSI, 1,  4, 36, 0, 0, { -1, -1, -1, -1 } }, /* Also known as AppleCD 600i */
-    { "MATSHITA", "CD-ROM CR-506",    "8.0h", "",          "matshita_506",   BUS_TYPE_SCSI, 1,  8, 36, 0, 0, { -1, -1, -1, -1 } }, /* Also known as AppleCD 1200i */
-    { "MATSHITA", "CD-ROM CR-508",    "XS03", "",          "matshita_508",   BUS_TYPE_SCSI, 2, 24, 36, 0, 0, { -1, -1, -1, -1 } }, /* SCSI version of CR-585 */
-    { "NEC",      "CD-ROM DRIVE:25",  "1.0a", "",          "nec_25",         BUS_TYPE_SCSI, 1,  2, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:38",  "1.00", "",          "nec_38",         BUS_TYPE_SCSI, 2,  1, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:75",  "1.03", "",          "nec_75",         BUS_TYPE_SCSI, 1,  1, 36, 1, 0, { -1, -1, -1, -1 } }, /* The speed of the following two is guesswork based on the CDR-74. */
-    { "NEC",      "CD-ROM DRIVE:77",  "1.06", "",          "nec_77",         BUS_TYPE_SCSI, 1,  1, 36, 1, 0, { -1, -1, -1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:211", "1.00", "",          "nec_211",        BUS_TYPE_SCSI, 2,  3, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "NEC",      "CD-ROM DRIVE:464", "1.05", "",          "nec_464",        BUS_TYPE_SCSI, 2,  3, 36, 0, 0, { -1, -1, -1, -1 } }, /* The speed of the following two is guesswork based on the CDR-400. */
-    { "NEC",      "CD-ROM DRIVE:900", "2.5a", "",          "nec_900",        BUS_TYPE_SCSI, 2,  4, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "PHILIPS",  "CDD2000",          "1.26", "",          "philips_2000",   BUS_TYPE_SCSI, 2,  4, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "PHILIPS",  "CDD2600",          "1.07", "",          "philips_2600",   BUS_TYPE_SCSI, 2,  6, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "PIONEER",  "CD-ROM DRM-604X",  "2403", "",          "pioneer_604x",   BUS_TYPE_SCSI, 2,  4, 47, 0, 0, { -1, -1, -1, -1 } }, /* NOTE: The real thing is a CD changer drive! */
-    { "PIONEER",  "CD-ROM DR-U124X",  "4021", "",          "pioneer_u124x",  BUS_TYPE_SCSI, 2,  4, 47, 0, 0, { -1, -1, -1, -1 } }, /* Another (updated?) variant of DRM-604X */
-    { "PIONEER",  "CD-ROM DR-U16S",   "0066", "",          "pioneer_u16s",   BUS_TYPE_SCSI, 2, 36, 47, 0, 0, { -1, -1, -1, -1 } },
-    { "PIONEER",  "DVD-ROM DVD-305S", "1.00", "",          "pioneer_305s",   BUS_TYPE_SCSI, 2, 40, 47, 0, 1, { -1, -1, -1, -1 } },
-    { "PLEXTOR",  "CD-ROM PX-43CH",   "0204", "",          "plextor_43ch",   BUS_TYPE_SCSI, 2,  4, 36, 1, 0, { -1, -1, -1, -1 } }, /* Caddy. */
-    { "PLEXTOR",  "CD-ROM PX-83CS",   "1.01", "",          "plextor_83cs",   BUS_TYPE_SCSI, 2,  8, 36, 1, 0, { -1, -1, -1, -1 } }, /* Caddy. */
-    { "PLEXTOR",  "CD-ROM PX-12CS",   "1.04", "",          "plextor_12cs",   BUS_TYPE_SCSI, 2, 12, 36, 1, 0, { -1, -1, -1, -1 } }, /* Caddy. */
-    { "PLEXTOR",  "CD-ROM PX-12TS",   "1.01", "",          "plextor_12ts",   BUS_TYPE_SCSI, 2, 12, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "PLEXTOR",  "CD-ROM PX-20TSi",  "0101", "",          "plextor_20ts",   BUS_TYPE_SCSI, 1, 20, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "PLEXTOR",  "CD-ROM PX-32TS",   "1.03", "",          "plextor_32ts",   BUS_TYPE_SCSI, 2, 32, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "PLEXTOR",  "CD-ROM PX-40TS",   "1.14", "",          "plextor_40ts",   BUS_TYPE_SCSI, 2, 40, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "SANYO",    "CRD-254SH",        "1.05", "",          "sanyo_crd254sh", BUS_TYPE_SCSI, 2,  4, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "ShinaKen", "CD-ROM DM-3x1S",   "1.04", "",          "shinaken_3x1s",  BUS_TYPE_SCSI, 1,  3, 36, 0, 0, { -1, -1, -1, -1 } }, /* The speed of the following two is guesswork based on the name. */
-    { "SONY",     "CD-ROM CDU-541",   "1.0i", "",          "sony_541",       BUS_TYPE_SCSI, 1,  1, 36, 1, 0, { -1, -1, -1, -1 } },
-    { "SONY",     "CD-ROM CDU-561",   "1.9a", "",          "sony_561",       BUS_TYPE_SCSI, 2,  2, 36, 1, 0, { -1, -1, -1, -1 } }, /* Also known as AppleCD 300 */
-    { "SONY",     "CD-ROM CDU-76S",   "1.00", "",          "sony_76s",       BUS_TYPE_SCSI, 2,  4, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "TEAC",     "CD 50",            "1.00", "",          "teac_50",        BUS_TYPE_SCSI, 2,  4, 36, 1, 0, { -1, -1, -1, -1 } }, /* The speed of the following two is guesswork based on the R55S. */
-    { "TEAC",     "CD-ROM R55S",      "1.0R", "",          "teac_55s",       BUS_TYPE_SCSI, 2,  4, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "TEAC",     "CD-516S",          "2.0H", "",          "teac_516s",      BUS_TYPE_SCSI, 1, 16, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "TEAC",     "CD-ROM R56S",      "1.0R", "",          "teac_56s",       BUS_TYPE_SCSI, 2, 24, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "TEAC",     "CD-532S",          "3.0A", "",          "teac_532s",      BUS_TYPE_SCSI, 1, 32, 36, 0, 0, { -1, -1, -1, -1 } },
-    { "TEXEL",    "CD-ROM DM-3024",   "1.00", "",          "texel_3024",     BUS_TYPE_SCSI, 2,  2, 36, 1, 0, { -1, -1, -1, -1 } }, /* Texel is Plextor according to Plextor's own EU website. */
-    /*
-       Unusual 2.23x according to Google, I'm rounding it upwards to 3x.
-       Assumed caddy based on the DM-3024.
-     */
-    { "TEXEL",    "CD-ROM DM-3028",   "1.06", "", "texel_3028",     BUS_TYPE_SCSI, 2,  3, 36, 1, 0, { -1, -1, -1, -1 } }, /* Caddy. */
-    /*
-       The characteristics are a complete guesswork because I can't find
-       this one on Google.
-
-       Also, INQUIRY length is always 96 on these Toshiba drives.
-     */
-    { "TOSHIBA",  "CD-ROM DRIVE:XM",  "3433", "",          "toshiba_xm",     BUS_TYPE_SCSI, 2,  2, 96, 0, 0, { -1, -1, -1, -1 } }, /* Tray. */
-    { "TOSHIBA",  "CD-ROM XM-3201B",  "3232", "",          "toshiba_3201b",  BUS_TYPE_SCSI, 1,  1, 96, 1, 0, { -1, -1, -1, -1 } }, /* Caddy. */
-    { "TOSHIBA",  "CD-ROM XM-3301TA", "0272", "",          "toshiba_3301ta", BUS_TYPE_SCSI, 2,  2, 96, 0, 0, { -1, -1, -1, -1 } }, /* Tray. */
-    { "TOSHIBA",  "CD-ROM XM-3701B",  "0236", "",          "toshiba_3701b",  BUS_TYPE_SCSI, 2,  6, 96, 0, 0, { -1, -1, -1, -1 } }, /* Tray. */
-    { "TOSHIBA",  "CD-ROM XM-4101B",  "EA40", "",          "toshiba_4101b",  BUS_TYPE_SCSI, 1,  2, 96, 0, 0, { -1, -1, -1, -1 } }, /* Tray. */
-    { "TOSHIBA",  "CD-ROM XM-5401B",  "1036", "",          "toshiba_5401b",  BUS_TYPE_SCSI, 2,  4, 96, 0, 0, { -1, -1, -1, -1 } }, /* Tray. */
-    { "TOSHIBA",  "CD-ROM XM-5701TA", "3136", "",          "toshiba_5701a",  BUS_TYPE_SCSI, 2, 12, 96, 0, 0, { -1, -1, -1, -1 } }, /* Tray; SCSI version of XM-5702B. */
-    { "TOSHIBA",  "CD-ROM XM-6401TA", "1404", "",          "toshiba_6401a",  BUS_TYPE_SCSI, 2, 32, 96, 0, 0, { -1, -1, -1, -1 } }, /* Tray; SCSI version of XM-6402B. */
-    { "TOSHIBA",  "DVD-ROM SD-M1401", "1008", "",          "toshiba_m1401",  BUS_TYPE_SCSI, 2, 40, 96, 0, 1, { -1, -1, -1, -1 } }, /* Tray. */
-    { "MATSHITA", "CR-562",           "0.75", "",          "cr562",          BUS_TYPE_MKE , 0,  2,  0, 0, 0, { -1, -1, -1, -1 } },
-    { "MATSHITA", "CR-562",           "0.76", "",          "cr562_076",      BUS_TYPE_MKE , 0,  2,  0, 0, 0, { -1, -1, -1, -1 } },
-    { "MATSHITA", "CR-562",           "0.80", "",          "cr562_080",      BUS_TYPE_MKE , 0,  2,  0, 0, 0, { -1, -1, -1, -1 } },
-    { "MATSHITA", "CR-562",           "081k", "",          "cr562_081k",     BUS_TYPE_MKE , 0,  2,  0, 0, 0, { -1, -1, -1, -1 } },
-    { "MATSHITA", "CR-563",           "0.74", "",          "cr563",          BUS_TYPE_MKE , 0,  2,  0, 0, 0, { -1, -1, -1, -1 } },
-    { "MATSHITA", "CR-563",           "0.75", "",          "cr563_075",      BUS_TYPE_MKE , 0,  2,  0, 0, 0, { -1, -1, -1, -1 } },
-    { "MATSHITA", "CR-563",           "0.80", "",          "cr563_080",      BUS_TYPE_MKE , 0,  2,  0, 0, 0, { -1, -1, -1, -1 } },
-    { "",         "",                 "",     "",          "",               BUS_TYPE_NONE, 0, -1,  0, 0, 0, { -1, -1, -1, -1 } }
-};
+    const cdrom_media_speed_t media[CDROM_MEDIA_COUNT]; /**< Indexed by CDROM_MEDIA_*. */
+    const uint8_t single_sector_pio; /**< One logical block per DRQ for ATAPI PIO reads. */
+    const uint8_t audio_hold_frames; /**< Frames per pickup revolution after CD-DA playback, or zero for a fixed position. */
+    const uint8_t legacy_atapi; /**< Pre-ATAPI-standard behaviour: zero signature, packet-style IDENTIFY PACKET DEVICE, zero completion interrupt reason. */
+} cdrom_drive_types[];
 
 /* To shut up the GCC compilers. */
 struct cdrom;
@@ -415,6 +241,32 @@ typedef struct raw_track_info_t {
     uint8_t  pf;
 } raw_track_info_t;
 
+/* State of a recordable disc, as reported by the get_write_info op. */
+#define CD_WSTATE_BLANK       0
+#define CD_WSTATE_APPENDABLE  1
+#define CD_WSTATE_CLOSED      2
+
+/* Special track values for the write_to_toc op; 1 to 99 close that track. */
+#define CD_WTOC_ABORT         0x00    /* Drop a test write's cue sheet. */
+#define CD_WTOC_CLOSE_DISC    0xa2    /* Close the session, no further sessions. */
+#define CD_WTOC_CLOSE_SESSION 0xb0    /* Close the session, allow another one. */
+
+typedef struct cdrom_write_info_t {
+    int      state;           /* CD_WSTATE_* */
+    int      session_open;    /* The last session is incomplete. */
+    int      sessions;        /* Sessions on the disc, including the invisible one. */
+    int      ls_first_track;  /* First track in the last session. */
+    int      next_track;      /* Number of the invisible or incomplete track. */
+    uint32_t track_start;     /* Start of that track. */
+    uint32_t nwa;             /* Next writable address. */
+    uint32_t free_blocks;
+    uint32_t lead_in_start;   /* Lead-in of the next session, as an LBA + 150 frame. */
+    int      track_packet;    /* The incomplete track is an incremental one. */
+    uint32_t fixed_packet;    /* Packet size of a formatted disc, 0 if it is not one. */
+    uint32_t after_reserved;  /* NWA of the track after a reservation, 0 if none */
+    uint32_t after_free;
+} cdrom_write_info_t;
+
 /* Define the various CD-ROM drive operations (ops). */
 typedef struct cdrom_ops_t {
     int      (*get_track_info)(const void *local, const uint32_t track,
@@ -432,8 +284,39 @@ typedef struct cdrom_ops_t {
     int      (*has_audio)(const void *local);
     int      (*has_data)(const void *local);
     int      (*is_empty)(const void *local);
+    int      (*send_cuesheet)(const void *local, const uint8_t *buffer,
+                              int len);
+    /* The buffer holds a full 2352-byte sector, mode is 0 for audio. */
+    int      (*write_sector)(const void *local, const uint8_t *buffer,
+                             const int32_t sector, const int write_type,
+                             const int mode, const int ctl);
+    int      (*write_to_toc)(const void *local, const uint8_t track);
     void     (*close)(void *local);
     void     (*load)(const void *local);
+    /* Return 13 ASCII MCN digits and nonzero if a catalog number is present. */
+    int      (*get_mcn)(const void *local, uint8_t *mcn);
+    /* Recordable media only, NULL for everything else. */
+    void     (*get_write_info)(const void *local, cdrom_write_info_t *wi);
+    /* Data block type the cue sheet assigns to a sector, nonzero if it has none. */
+    int      (*get_sao_block_type)(const void *local, const int32_t sector, int *data_block_type);
+    /* SYNCHRONIZE CACHE, which is what ends a session-at-once recording. */
+    int      (*flush)(const void *local, const int multi_session);
+    /* Takes the full sector, and the Q sub-channel that says where it belongs. */
+    int      (*write_raw)(const void *local, const uint8_t *buffer, const uint8_t *q,
+                          const int32_t sector);
+    int      (*blank)(const void *local, const int type, const uint32_t lba);
+    int      (*format)(const void *local, const uint32_t blocks, const uint32_t packet_size,
+                       const int grow);
+    int      (*reserve_track)(const void *local, const uint32_t size);
+    /* DPM angle in turns and density in turns per sector; -1 without DPM, 0 outside the table. */
+    int      (*get_dpm)(const void *local, const uint32_t sector,
+                        double *angle, double *density);
+    /* Random-writable (DVD-RAM) media only: writes one 2048-byte user block. */
+    int      (*write_block)(const void *local, const uint8_t *buffer, const uint32_t sector);
+    /** CDROM_MEDIA_CD_R or CDROM_MEDIA_CD_RW for images of recordable CDs; NULL if pressed CDs only. */
+    int      (*get_cd_media_type)(const void *local);
+    /** Optional: called once when cdrom_load() is complete. The backend may call the core only after this. */
+    void     (*activate)(void *local);
 } cdrom_ops_t;
 
 typedef struct cdrom {
@@ -442,17 +325,23 @@ typedef struct cdrom {
     union {
         uint8_t           res;
         uint8_t           res0;      /* Reserved for other ID's. */
+        uint8_t           hitachi_channel;
         uint8_t           mke_channel;
         uint8_t           ide_channel;
         uint8_t           scsi_device_id;
     };
 
     uint8_t            bus_type;     /* 0 = ATAPI, 1 = SCSI */
+    uint8_t            lpt_bridge;   /* bus LPT: the bridge, HDD_LPT_* */
     uint8_t            bus_mode;     /* Bit 0 = PIO suported;
                                         Bit 1 = DMA supportd. */
     uint8_t            cd_status;    /* Struct variable reserved for
                                         media status. */
+    uint8_t            blank_media;
     uint8_t            speed;
+    uint8_t            dvd_speed;   /* user-selected DVD speed for generic 86B_DVD */
+    uint8_t            hd_speed;    /* user-selected HD (HD DVD/BD) speed for generics */
+    uint8_t            restricted_capacity; /* 1 = enforce media size limits (default) */
     uint8_t            cur_speed;
 
     void              *priv;
@@ -488,6 +377,7 @@ typedef struct cdrom {
 
     void               (*insert)(void *priv);
     void               (*close)(void *priv);
+    void               (*insert_blank)(void *priv);
     uint32_t           (*get_volume)(void *p, int channel);
     uint32_t           (*get_channel)(void *p, int channel);
 
@@ -500,6 +390,7 @@ typedef struct cdrom {
     uint8_t            extra_buffer[296];
 
     int32_t            is_chinon;
+    int32_t            is_philips;
     int32_t            is_pioneer;
     int32_t            is_plextor;
     int32_t            is_sony;
@@ -511,6 +402,9 @@ typedef struct cdrom {
     /* Only used on Windows hosts for disc change notifications. */
     uint8_t            host_letter;
     uint8_t            mode2;
+
+    uint8_t            write_speed;
+    uint8_t            cur_write_speed;
 
     int                no_check;
 
@@ -525,6 +419,24 @@ typedef struct cdrom {
 
     int               audio_read;
     int               formed_mode2;
+    /* The cached sector is a Mode 1 sector built by us, EDC/ECC not filled in yet. */
+    int               edc_missing;
+
+    uint8_t           media_type;    /**< The disc's CDROM_MEDIA_*, valid while cd_status says a disc is in. */
+    uint8_t           dvd_ram;       /* The disc is a DVD-RAM (random-writable, ops->write_block). */
+    uint8_t           dvd_ram_wp;    /* Its write-protect tab is set, or the image is read-only. */
+    uint8_t           swapped;       /* The disc went in for another, the drive never empty in between. */
+
+    double            dpm_angle;     /* DPM angle in turns under the head at dpm_time, < 0 = unknown. */
+    double            dpm_time;      /* Emulated time in us of the last DPM seek. */
+
+    uint8_t           pd_slot;         /* CDROM_PD_SLOT_EMPTY / CD / PD */
+    uint8_t           pd_one_lun;      /* 0 = TWO-LUN (default), 1 = ONE-LUN ("DOS mode") */
+    uint8_t           pd_lun_1f_quirk; /* 0 = clean 0x7F on LUNs 2-7, 1 = LF-1195C 0x1F quirk */
+    uint8_t           pd_wp;           /* 1 = PD cartridge write-protected */
+
+    const struct _device_ *interface_owner; /* Private interface owning this drive, or NULL. */
+    int               interface_owner_instance;
 } cdrom_t;
 
 extern cdrom_t cdrom[CDROM_NUM];
@@ -550,10 +462,26 @@ extern void            cdrom_get_inquiry_model(const int type, char *name, const
 extern char           *cdrom_get_revision(const int type);
 extern int             cdrom_get_scsi_std(const int type);
 extern int             cdrom_is_early(const int type);
+extern int             cdrom_is_legacy_atapi(const int type);
+extern int             cdrom_reads_media(const int type, const int media);
+extern int             cdrom_writes_media(const int type, const int media);
 extern int             cdrom_is_dvd(const int type);
+extern int             cdrom_is_bd(const int type);
+extern int             cdrom_is_hd_dvd(const int type);
+extern int             cdrom_is_cdr(const int type);
+extern int             cdrom_is_cdrw(const int type);
+extern int             cdrom_is_writable(const int type);
+extern int             cdrom_is_dvdram(const int type);
+extern int             cdrom_is_pd(const int type);
 extern int             cdrom_is_generic(const int type);
 extern int             cdrom_is_caddy(const int type);
 extern int             cdrom_get_speed(const int type);
+extern int             cdrom_get_dvd_speed(const int type);
+extern int             cdrom_get_hd_speed(const int type);
+extern int             cdrom_get_write_speed(const int type);
+extern int             cdrom_media_is_cd(const cdrom_t *dev);
+extern int             cdrom_get_active_speed(const cdrom_t *dev);
+extern int             cdrom_get_active_write_speed(const cdrom_t *dev);
 extern int             cdrom_get_inquiry_len(const int type);
 extern int             cdrom_has_dma(const int type);
 extern int             cdrom_get_transfer_max(const int type, const int mode);
@@ -571,7 +499,10 @@ extern int             cdrom_get_type(const int model);
 extern int             cdrom_lba_to_msf_accurate(const int lba);
 extern void            cdrom_interleave_subch(uint8_t *d, const uint8_t *s);
 extern void            cdrom_deinterleave_subch(uint8_t *d, const uint8_t *s);
+extern int             cdrom_has_dpm(const cdrom_t *dev);
+extern double          cdrom_dpm_period(cdrom_t *dev, const int num);
 extern double          cdrom_seek_time(const cdrom_t *dev);
+extern double          cdrom_seek_time_to(cdrom_t *dev, const uint32_t lba);
 extern void            cdrom_stop(cdrom_t *dev);
 extern void            cdrom_seek(cdrom_t *dev, const uint32_t pos, const uint8_t vendor_type);
 extern int             cdrom_has_data(cdrom_t *dev);
@@ -593,10 +524,12 @@ extern void            cdrom_get_current_subchannel(cdrom_t *dev, uint8_t *b, co
 extern void            cdrom_get_current_subchannel_sony(cdrom_t *dev, uint8_t *b, const int msf);
 extern uint8_t         cdrom_get_audio_status_pioneer(cdrom_t *dev, uint8_t *b);
 extern uint8_t         cdrom_get_audio_status_sony(cdrom_t *dev, uint8_t *b, const int msf);
-extern void            cdrom_get_current_subcodeq(cdrom_t *dev, uint8_t *b);
-extern uint8_t         cdrom_get_current_subcodeq_playstatus(cdrom_t *dev, uint8_t *b);
+extern void            cdrom_get_current_subcodeq(cdrom_t *dev, uint8_t *b, int nec);
+extern uint8_t         cdrom_get_current_subcodeq_playstatus(cdrom_t *dev, uint8_t *b, int nec);
 extern int             cdrom_read_toc(const cdrom_t *dev, uint8_t *b, const int type,
                                       const uint8_t start_track, const int msf, const int max_len);
+extern int             cdrom_read_pma(const cdrom_t *dev, uint8_t *b, const int max_len);
+extern int             cdrom_read_atip(const cdrom_t *dev, uint8_t *b, const int max_len);
 extern int             cdrom_read_toc_sony(const cdrom_t *dev, uint8_t *b, const uint8_t start_track,
                                            const int msf, const int max_len);
 extern void            cdrom_get_track_buffer(cdrom_t *dev, uint8_t *buf);
@@ -624,20 +557,96 @@ extern int             cdrom_load(cdrom_t *dev, const char *fn, const int skip_i
 
 extern void            cdrom_global_init(void);
 extern void            cdrom_hard_reset(void);
+/* Forward declared: cdrom.h is included where scsi_device.h is not. */
+struct scsi_device_t;
+extern struct scsi_device_t *cdrom_get_lpt_device(const uint8_t port);
 extern void            cdrom_close(void);
 extern void            cdrom_insert(const uint8_t id);
 extern void            cdrom_exit(const uint8_t id);
 extern int             cdrom_is_empty(const uint8_t id);
 extern int             cdrom_is_playing(const uint8_t id);
 extern int             cdrom_is_paused(const uint8_t id);
+/**
+ * @brief Mounts an image, a folder or an ioctl:// host drive in a CD-ROM drive.
+ *
+ * Signals the change to the emulated machine and reports it
+ * (media_changed()).
+ *
+ * @param id       Drive number.
+ * @param path     Image path; NULL or an empty string ejects.
+ * @param wp       Unused.
+ * @param left_out If not NULL, set to 0.
+ * @return 0. A failed load leaves the drive empty.
+ */
+extern int             cdrom_mount(const uint8_t id, const char *path, int wp, int *left_out);
+/**
+ * @brief Ejects the disc from a CD-ROM drive and reports the change.
+ *
+ * Does nothing if the drive is empty.
+ *
+ * @param id Drive number.
+ */
 extern void            cdrom_eject(const uint8_t id);
+/**
+ * @brief Reloads the previous image into an empty CD-ROM drive (tray close)
+ *        and reports the change.
+ *
+ * Does nothing if the drive has a disc or no different previous image.
+ *
+ * @param id Drive number.
+ */
 extern void            cdrom_reload(const uint8_t id);
+/**
+ * @brief Inserts a blank recordable disc (CD_BLANK_CDR or CD_BLANK_CDRW) and
+ *        reports the change.
+ *
+ * The guest burns the disc to fn when it closes a session.
+ *
+ * @param dev  The drive; it must be empty.
+ * @param fn   The image the disc is written to.
+ * @param type CD_BLANK_CDR or CD_BLANK_CDRW.
+ * @return 0, or non-zero if the disc could not be created (the drive is left
+ *         empty).
+ */
+extern int             cdrom_insert_blank(cdrom_t *dev, const char *fn, const int type);
+extern int             cdrom_blank(cdrom_t *dev, const int type, const uint32_t lba);
+extern int             cdrom_format(cdrom_t *dev, const uint32_t blocks, const uint32_t packet_size,
+                                    const int grow);
+extern int             cdrom_reserve_track(cdrom_t *dev, const uint32_t size);
+extern int             cdrom_get_format_capacities(const cdrom_t *dev, uint8_t *b);
+extern int             cdrom_is_blank(const cdrom_t *dev);
+/**
+ * @brief Creates an empty DVD-RAM disc image.
+ *
+ * The format follows the extension: .vhd makes a dynamic VHD, .qcow2 a
+ * QCOW2 image, and anything else a raw image of 2048-byte sectors.
+ *
+ * @param fn     The image to create; an existing file is overwritten.
+ * @param blocks Number of 2048-byte user blocks, 0 for a 4.7 GB disc.
+ * @return 0, or non-zero if the image could not be created.
+ */
+extern int             cdrom_create_dvdram(const char *fn, const uint32_t blocks);
+/* Non-zero if the image is a DVD-RAM disc kept in a hard disk image format. */
+extern int             cdrom_image_is_dvdram(const char *fn);
+extern int             cdrom_image_is_dvdram_iso(const char *fn);
+extern int             cdrom_image_is_pd(const char *fn);
+extern int             cdrom_create_pd(const char *fn, const uint32_t sectors);
 
 extern void            cdrom_compute_ecc_block(cdrom_t *dev, uint8_t *parity, const uint8_t *data,
                                                uint32_t major_count, uint32_t minor_count,
                                                uint32_t major_mult, uint32_t minor_inc, int m2f1);
 extern unsigned long   cdrom_crc32(unsigned long crc, const unsigned char *buf,
                                    size_t len);
+extern int             cdrom_send_cuesheet(cdrom_t *dev, const uint8_t *buffer, int len);
+extern int             cdrom_read_buffer_capacity(cdrom_t *dev, uint8_t *buffer, int block);
+extern int             cdrom_write_to_toc(cdrom_t *dev, const uint8_t track);
+extern int             cdrom_writesector(cdrom_t *dev, const uint8_t *buffer, int sector,
+                                         int write_type, int data_block_type, int ctl);
+extern int             cdrom_get_write_block_size(const cdrom_t *dev, int sector, int write_type,
+                                                  int data_block_type);
+extern int             cdrom_flush_writes(cdrom_t *dev, const int multi_session);
+extern void            cdrom_build_raw_sector(cdrom_t *dev, uint8_t *b, const int lba, const int mode,
+                                              const int form, const int sub_header);
 extern unsigned short  cdrom_crc16(unsigned short crc, const unsigned char *buf,
                                    size_t len);
 

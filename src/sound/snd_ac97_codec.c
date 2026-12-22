@@ -11,6 +11,7 @@
  * Authors: RichardG, <richardg867@gmail.com>
  *
  *          Copyright 2021-2025 RichardG.
+ *          Copyright 2026 Xeon3D.
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -23,6 +24,9 @@
 #include <86box/device.h>
 #include <86box/io.h>
 #include <86box/snd_ac97.h>
+#ifdef USE_SOFTMODEM
+#    include <86box/modem/modem_softmodem.h>
+#endif
 #include <86box/plat_fallthrough.h>
 
 static const struct {
@@ -44,14 +48,25 @@ static const struct {
 } ac97_codecs[] = {
   // clang-format off
     {
+        /* AC'97 1.03 predecessor of the AD1881: no extended audio ID; the
+           sample rates come from the generators at 78h/7Ah, selected by 76h. */
+        .device      = &ad1819_device,
+        .min_rate    = 7000,
+        .max_rate    = 48000,
+        .misc_flags  = AC97_AUDIO | AC97_MONOOUT | AC97_PCBEEP | AC97_PHONE | AC97_VIDEO | AC97_AUXIN | AC97_POP | AC97_MS | AC97_LPBK | AC97_AD_SRG,
+        .reset_flags = (1 << AC97_3D_SHIFT),
+        .pcsr_mask   = 0xbf,
+        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x74, 0x0000, 0xff07}, {0, 0x76, 0x0404, 0xdde5}, {0, 0x78, 48000, 0xffff}, {0, 0x7a, 48000, 0xffff}, {0}}
+    },
+    {
         .device      = &ad1881_device,
         .min_rate    = 7000,
         .max_rate    = 48000,
-        .misc_flags  = AC97_AUDIO | AC97_MASTER_6B | AC97_MONOOUT | AC97_PCBEEP | AC97_PHONE | AC97_VIDEO | AC97_AUXIN | AC97_POP | AC97_MS | AC97_LPBK,
+        .misc_flags  = AC97_AUDIO | AC97_MASTER_6B | AC97_MONOOUT | AC97_PCBEEP | AC97_PHONE | AC97_VIDEO | AC97_AUXIN | AC97_POP | AC97_MS | AC97_LPBK | AC97_AD_SRG,
         .reset_flags = (1 << AC97_3D_SHIFT), /* datasheet contradicts itself on AC97_HPOUT */
         .extid_flags = AC97_VRA,
         .pcsr_mask   = 0xbf,
-        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x74, 0x0000, 0xff07}, {0, 0x76, 0x0404, 0xdde5}, {0, 0x78, 48000, 0x0000}, {0, 0x7a, 48000, 0x0000}, {0}}
+        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x74, 0x0000, 0xff07}, {0, 0x76, 0x0404, 0xdde5}, {0, 0x78, 48000, 0xffff}, {0, 0x7a, 48000, 0xffff}, {0}}
     },
     {
         .device      = &ak4540_device,
@@ -95,7 +110,10 @@ static const struct {
         .extid_flags = AC97_SDAC,
         .pcsr_mask   = 0xff,
         .eascr_mask  = 0x02,
-        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x6c, 0x0000, 0x0003}, {0, 0x74, 0x0000, 0x0003}, {0}}
+        /* 0x72 reads 0x8000 on a real SQ2500's STAC9708. The Aureal driver checks it: with
+           bit 15 clear it applies its "LA4 rear inversion" workaround (writes 0x0007 here and
+           negates the Vortex EQ, so front and rear leave the chip in opposite polarity). */
+        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x6c, 0x0000, 0x0003}, {0, 0x6e, 0x0000, 0x000f}, {0, 0x72, 0x8000, 0x0007}, {0, 0x74, 0x0000, 0x0003}, {0}}
     },
     {
         .device      = &stac9721_device,
@@ -131,7 +149,7 @@ static const struct {
         .modem_flags = AC97_LIN1 | AC97_LIN2,
         .gpi_mask    = 0xe83a,
         .gpo_mask    = 0xfc3f,
-        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x5a, 0x0142, 0x0000}, {0, 0x5c, 0xf010, 0xfefd}, {0, 0x5e, 0x004c, 0x0000}, {0, 0x62, 0x0000, 0x01f8}, {0, 0x64, 0x0080, 0x0000}, {0}}
+        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x5a, 0x0142, 0x0000}, {0, 0x5c, 0xf010, 0xfefd}, {0, 0x5e, 0x004c, 0x0000}, {0, 0x62, 0x2000, 0x01f8}, {0, 0x64, 0x0080, 0x0000}, {0}}
     }
 #endif
   // clang-format on
@@ -155,19 +173,29 @@ ac97_codec_log(const char *fmt, ...)
 #    define ac97_codec_log(fmt, ...)
 #endif
 
+/* AC'97 volume and gain controls step 1.5 dB (master 0 to -94.5 dB, the 5-bit
+   gains +12 to -34.5 dB with 08h at 0 dB), not 2 dB as the AK4531 of the
+   ES1370 does: 32767 * 10^((n - 63) * 1.5 / 20), index 63 being 0 dB. */
 static const int32_t codec_attn[] = {
     // clang-format off
-        0,     0,     0,     0,      0,      0,      0,      0,    0,    0,     0,     0,     0,     0,     0,     0,
-        1,     1,     1,     1,      2,      2,      2,      3,    4,    5,     6,     8,    10,    12,    16,    20,
-       25,    32,    41,    51,     65,     82,    103,    130,  164,  206,   260,   327,   412,   519,   653,   822,
-     1036,  1304,  1641,  2067,   2602,   3276,   4125,   5192, 6537, 8230, 10362, 13044, 16422, 20674, 26027, 32767,
-    41305, 52068, 65636, 82739, 104299, 131477, 165737, 208925
+        1,     1,     1,     1,     1,     1,     2,     2,     2,     3,     3,     4,     5,     6,     7,     8,
+       10,    12,    14,    16,    20,    23,    28,    33,    39,    46,    55,    65,    78,    92,   110,   130,
+      155,   184,   219,   260,   309,   368,   437,   519,   617,   734,   872,  1036,  1232,  1464,  1740,  2067,
+     2457,  2920,  3471,  4125,  4903,  5827,  6925,  8231,  9782, 11626, 13818, 16422, 19518, 23197, 27570, 32767,
+    38944, 46285, 55009, 65379, 77703, 92350, 109758, 130448
     // clang-format on
 };
 
-ac97_codec_t **ac97_codec             = NULL;
-int            ac97_codec_count       = 0;
-int            ac97_codec_id          = 0;
+/* Controllers waiting for codecs, latest on top. A controller that adds its own codec right away
+   comes off again, leaving the slots of an earlier one (such as a chipset's AC-link) available to
+   codecs added later on as cards. */
+#define AC97_CONTROLLERS_MAX 8
+static struct {
+    ac97_codec_t **slots;
+    int            count;
+    int            id;
+} ac97_controllers[AC97_CONTROLLERS_MAX];
+static int ac97_controllers_num = 0;
 
 static void ac97_codec_reset_ex(ac97_codec_t *dev, uint8_t flags);
 
@@ -368,31 +396,37 @@ line_gain:
             i |= (ac97_codecs[dev->model].eascr_mask << 11) & 0x7800;
             val = (val & i) | (prev & ~i);
 
-            /* Reset DAC sample rates to 48 KHz (96 KHz with DRA) if VRA is being cleared. */
+            /* Reset DAC and PCM ADC sample rates to 48 KHz (96 KHz with DRA) if VRA is being cleared.
+               VRA covers the PCM L/R ADC (32h) too, per AC'97 2.x; VRM only the Mic ADC (34h). */
             if (!(val & AC97_VRA)) {
-                for (i = 0x2c; i <= 0x30; i += 2)
+                for (i = 0x2c; i <= 0x32; i += 2)
                     dev->regs[i >> 1] = 48000;
             }
 
-            /* Reset ADC sample rates to 48 KHz if VRM is being cleared. */
-            if (!(val & AC97_VRM)) {
-                for (i = 0x32; i <= 0x34; i += 2)
-                    dev->regs[i >> 1] = 48000;
-            }
+            /* Reset the Mic ADC sample rate to 48 KHz if VRM is being cleared. */
+            if (!(val & AC97_VRM))
+                dev->regs[0x34 >> 1] = 48000;
             break;
 
         case 0x2c: /* PCM Front DAC Rate */
         case 0x32: /* PCM L/R ADC Rate */
 rate_vrx:          /* Writable only if VRA/VRM is set. */
-            i = (reg >= 0x32) ? AC97_VRM : AC97_VRA;
+            i = (reg >= 0x34) ? AC97_VRM : AC97_VRA;
             if (!(ac97_codecs[dev->model].extid_flags & i))
                 return;
 rate:
-            /* Limit to supported sample rate range. */
-            if (val < ac97_codecs[dev->model].min_rate)
-                val = ac97_codecs[dev->model].min_rate;
-            else if (val > ac97_codecs[dev->model].max_rate)
-                val = ac97_codecs[dev->model].max_rate;
+            /* Limit to supported sample rate range. A codec without a range
+               of its own (the ICE1232 / VT1611A) takes AC'97's 8 to 48 kHz;
+               with none, every rate written became 0. */
+            {
+                const uint32_t min_rate = ac97_codecs[dev->model].min_rate ? ac97_codecs[dev->model].min_rate : 8000;
+                const uint32_t max_rate = ac97_codecs[dev->model].max_rate ? ac97_codecs[dev->model].max_rate : 48000;
+
+                if (val < min_rate)
+                    val = min_rate;
+                else if (val > max_rate)
+                    val = max_rate;
+            }
             break;
 
         case 0x2e: /* PCM Surround DAC Rate */
@@ -516,7 +550,9 @@ modem_gain:
             break;
 
         case 0x54: /* GPIO Pin Status */
-            val = dev->regs[reg >> 1] & ~val; /* clear sticky inputs */
+            /* Output-configured pins (reg 4Ch bit = 0) drive GPO directly. */
+            ac97_codec_setgpo(dev, (dev->gpo & dev->regs[0x4c >> 1]) | (val & ~dev->regs[0x4c >> 1]));
+            val = dev->regs[reg >> 1] & ~(val & dev->regs[0x4c >> 1]); /* clear sticky inputs */
             break;
 
         case 0x60 ... 0x6e: /* Extended */
@@ -558,6 +594,11 @@ modem_gain:
                 dev->vendor_reg_pages[(i << 3) | ((reg & 0x0e) >> 1)] = val;
                 return;
             }
+
+            /* Analog Devices sample rate generators, written with or without VRA
+               (the AD1819 has none, and its drivers use these). */
+            if ((ac97_codecs[dev->model].misc_flags & AC97_AD_SRG) && ((reg == 0x78) || (reg == 0x7a)))
+                goto rate;
             break;
 
         case 0x7c: /* Vendor ID1 */
@@ -569,6 +610,23 @@ modem_gain:
     }
 
     dev->regs[reg >> 1] = val;
+
+#ifdef USE_SOFTMODEM
+    if ((reg == 0x40) && dev->softmodem)
+        softmodem_set_rate((modem_softmodem_t *) dev->softmodem, val);
+#endif
+
+    /* Analog Devices: generator 1 (7A) is the DAC rate at 2C, generator 0 (78)
+       the ADC rate at 32; 76 says which one each converter runs from. */
+    if (ac97_codecs[dev->model].misc_flags & AC97_AD_SRG) {
+        if ((reg == 0x2a) || (reg == 0x2c) || (reg == 0x32)) {
+            dev->regs[0x7a >> 1] = dev->regs[0x2c >> 1];
+            dev->regs[0x78 >> 1] = dev->regs[0x32 >> 1];
+        } else if ((reg == 0x78) || (reg == 0x7a)) {
+            dev->regs[0x2c >> 1] = dev->regs[0x7a >> 1];
+            dev->regs[0x32 >> 1] = dev->regs[0x78 >> 1];
+        }
+    }
 }
 
 void
@@ -604,11 +662,18 @@ ac97_codec_reset_ex(ac97_codec_t *dev, uint8_t flags)
         dev->regs[0x1c >> 1] = AC97_MUTE;     /* record gain */
         if (ac97_codecs[dev->model].reset_flags & AC97_MICPCM)
             dev->regs[0x1e >> 1] = AC97_MUTE; /* mic record gain */
-        if (ac97_codecs[dev->model].misc_flags & AC97_LDAC)
+        /* The center/LFE and surround volumes reset to 8080h, mute on at
+           0 dB (AC '97 Component Specification 2.2, section 5.8.4, p. 61),
+           but only for the DACs the codec has: LDAC, CDAC and SDAC in the
+           Extended Audio ID register 28h (p. 59). A field with no DAC behind
+           it reads 0 (section 4.5.2, p. 39), and a driver detects a 4-channel
+           codec from SDAC plus a surround volume that resets to 8080h
+           (p. 41). */
+        if (ac97_codecs[dev->model].extid_flags & AC97_LDAC)
             dev->regs[0x36 >> 1] = AC97_MUTE_L;
-        if (ac97_codecs[dev->model].misc_flags & AC97_CDAC)
+        if (ac97_codecs[dev->model].extid_flags & AC97_CDAC)
             dev->regs[0x36 >> 1] |= AC97_MUTE_R;
-        if (ac97_codecs[dev->model].misc_flags & AC97_SDAC)
+        if (ac97_codecs[dev->model].extid_flags & AC97_SDAC)
             dev->regs[0x38 >> 1] = AC97_MUTE_L | AC97_MUTE_R;
 
         /* Set flags. */
@@ -654,8 +719,8 @@ ac97_codec_reset_ex(ac97_codec_t *dev, uint8_t flags)
     }
 
     /* Set vendor ID. */
-    dev->regs[0x7c >> 1] = ac97_codecs[dev->model].device->local >> 16;
-    dev->regs[0x7e >> 1] = ac97_codecs[dev->model].device->local;
+    dev->regs[0x7c >> 1] = dev->vendor_id >> 16;
+    dev->regs[0x7e >> 1] = dev->vendor_id;
 
     /* Set vendor-specific registers. */
     if (ac97_codecs[dev->model].vendor_regs) {
@@ -667,8 +732,15 @@ ac97_codec_reset_ex(ac97_codec_t *dev, uint8_t flags)
         }
     }
 
-    if (flags & AC97_MODEM)
+    if (flags & AC97_MODEM) {
         dev->gpi = dev->gpo = 0;
+#ifdef USE_SOFTMODEM
+        if (dev->softmodem) {
+            softmodem_reset((modem_softmodem_t *) dev->softmodem);
+            softmodem_set_rate((modem_softmodem_t *) dev->softmodem, dev->regs[0x40 >> 1]);
+        }
+#endif
+    }
 }
 
 void
@@ -677,10 +749,19 @@ ac97_codec_getattn(void *priv, uint8_t reg, int *l, int *r)
     const ac97_codec_t *dev = (ac97_codec_t *) priv;
     uint16_t            val = dev->regs[reg >> 1];
 
-    /* Apply full mute and powerdowns. */
-    int full_mute = (reg < 0x36);
+    /* Apply full mute and powerdowns. Each powerdown bit silences only the
+       block it names (AC '97 Component Specification 2.2, Table 27, p. 57,
+       and section 8, p. 84): PR2 and PR3 (26h bits 10 and 11) power down the
+       analog mixer, which every output path crosses, while PR1 (26h bit 9)
+       powers down only the front PCM out DACs, behind PCM Out Volume 18h.
+       Line In, CD and the other analog inputs keep playing through the mixer
+       with PR1 set. The surround, center and LFE DACs have their own
+       powerdowns, PRJ, PRI and PRK in 2Ah (p. 60). */
+    int      full_mute = (reg < 0x36);
+    uint16_t pwrdn     = dev->regs[0x26 >> 1];
     if ((full_mute && (val & AC97_MUTE)) ||                     /* full mute */
-        (dev->regs[0x26 >> 1] & 0x0e00) ||                      /* DAC powerdown */
+        (pwrdn & 0x0c00) ||                                     /* analog mixer powerdown */
+        ((reg == 0x18) && (pwrdn & 0x0200)) ||                  /* front PCM DAC powerdown */
         ((reg == 0x38) && (dev->regs[0x2a >> 1] & AC97_PRJ))) { /* surround DAC powerdown */
         *l = 0;
         *r = 0;
@@ -688,7 +769,14 @@ ac97_codec_getattn(void *priv, uint8_t reg, int *l, int *r)
         /* Determine attenuation value. */
         uint8_t l_val = ((reg == 0x06) || (reg == 0x0c) || (reg == 0x0e)) ? val : (val >> 8); /* mono controls only have the right bits */
         uint8_t r_val = val;
-        if (reg <= 0x06) { /* 6-bit level */
+        /* Master, Aux Out and Mono Out (02h to 06h) and the surround,
+           center and LFE volumes (36h and 38h) are attenuation-only levels
+           where 0 is 0 dB (AC '97 Component Specification 2.2, sections
+           5.7.2 and 5.8.4, pp. 51 and 61). The mixer gains between them
+           (0Ch to 18h) are 5-bit gains where 08h is 0 dB. A codec without
+           the sixth level bit stores 1xxxxx as 011111 on write, so the same
+           6-bit lookup serves both widths. */
+        if ((reg <= 0x06) || (reg >= 0x36)) { /* 6-bit level */
             *l = codec_attn[0x3f - (l_val & 0x3f)];
             *r = codec_attn[0x3f - (r_val & 0x3f)];
         } else { /* 5-bit gain */
@@ -717,6 +805,13 @@ ac97_codec_getrate(void *priv, uint8_t reg)
 
     /* Get configured sample rate, which is always 48000 if VRA/VRM is not set. */
     uint32_t ret = dev->regs[reg >> 1];
+
+    /* Analog Devices: the DAC runs from generator 1 with DLSR (76 bit 10) set,
+       the ADC with ALSR (76 bit 8), else from generator 0. */
+    if ((reg == 0x2c) && (ac97_codecs[dev->model].misc_flags & AC97_AD_SRG))
+        ret = dev->regs[((dev->regs[0x76 >> 1] & 0x0400) ? 0x7a : 0x78) >> 1];
+    else if ((reg == 0x32) && (ac97_codecs[dev->model].misc_flags & AC97_AD_SRG))
+        ret = dev->regs[((dev->regs[0x76 >> 1] & 0x0100) ? 0x7a : 0x78) >> 1];
 
     /* If this is the PCM DAC, double sample rate if DRA is set. */
     if ((reg == 0x2c) && (dev->regs[0x2a >> 1] & AC97_DRA))
@@ -748,7 +843,38 @@ ac97_codec_setgpo(void *priv, uint16_t gpo)
     ac97_codec_log("AC97 Codec %d: setgpo(%04X)\n", dev->codec_id, gpo);
 
     dev->gpo = gpo & ac97_codecs[dev->model].gpo_mask;
+#ifdef USE_SOFTMODEM
+    if (dev->softmodem)
+        softmodem_set_gpo((modem_softmodem_t *) dev->softmodem, dev->gpo);
+#endif
 }
+
+#ifdef USE_SOFTMODEM
+/* Exchange one sample with the line. *aout_tx and *aout_rx are the transmit
+   and receive paths of the call progress monitor output (AOUT), which a board
+   wires to the Phone input of its audio codec (MONO_PHONE on the AMR riser).
+   The Si3036 sets their levels in 5Ch, which the PCTEL and Smart Link drivers
+   write to switch the speaker as ATM asks: bits 15:14 for the receive path
+   and 13:12 for the transmit path, each 0, -6 or -12 dB or mute (inferred from
+   the drivers' writes, matching the AOUT fields of the other Silicon Labs
+   DAAs). */
+void
+ac97_codec_modem_sample(ac97_codec_t *dev, int16_t tx_sample, int16_t *rx_sample,
+                        int16_t *aout_tx, int16_t *aout_rx)
+{
+    if (dev && dev->softmodem) {
+        softmodem_sample((modem_softmodem_t *) dev->softmodem, tx_sample, rx_sample);
+
+        uint16_t aout     = dev->regs[0x5c >> 1];
+        uint8_t  rx_level = (aout >> 14) & 3;
+        uint8_t  tx_level = (aout >> 12) & 3;
+        *aout_tx          = (tx_level == 3) ? 0 : (tx_sample >> tx_level);
+        *aout_rx          = (rx_level == 3) ? 0 : (*rx_sample >> rx_level);
+    } else {
+        *rx_sample = *aout_tx = *aout_rx = 0;
+    }
+}
+#endif
 
 static void *
 ac97_codec_init(const device_t *info)
@@ -760,26 +886,26 @@ ac97_codec_init(const device_t *info)
             break;
     }
     if (dev->model >= (sizeof(ac97_codecs) / sizeof(ac97_codecs[0]))) {
-        fatal("AC97 Codec %d: Unknown ID %c%c%c%02X\n", ac97_codec_id, (uint32_t) ((info->local >> 24) & 0xff), (uint32_t) ((info->local >> 16) & 0xff), (uint32_t) ((info->local >> 8) & 0xff), (uint32_t) (info->local & 0xff));
+        fatal("AC97 Codec: Unknown ID %c%c%c%02X\n", (uint32_t) ((info->local >> 24) & 0xff), (uint32_t) ((info->local >> 16) & 0xff), (uint32_t) ((info->local >> 8) & 0xff), (uint32_t) (info->local & 0xff));
         free(dev);
         return NULL;
     }
-    ac97_codec_log("AC97 Codec %d: init(%c%c%c%02X)\n", ac97_codec_id,
+    ac97_codec_log("AC97 Codec: init(%c%c%c%02X)\n",
                    (ac97_codecs[dev->model].device->local >> 24) & 0xff, (ac97_codecs[dev->model].device->local >> 16) & 0xff,
                    (ac97_codecs[dev->model].device->local >> 8) & 0xff, ac97_codecs[dev->model].device->local & 0xff);
 
-    /* Associate this codec to the current controller. */
-    if (!ac97_codec || (ac97_codec_count <= 0)) {
-        pclog("AC97 Codec %d: No controller to associate codec\n", ac97_codec_id);
+    /* Associate this codec to the latest controller with a free slot. */
+    if (!ac97_controllers_num) {
+        pclog("AC97 Codec: No controller to associate codec\n");
         free(dev);
         return NULL;
     }
-    *ac97_codec = dev;
-    if (--ac97_codec_count == 0)
-        ac97_codec = NULL;
-    else
-        ac97_codec++;
-    dev->codec_id = ac97_codec_id++;
+    int top = ac97_controllers_num - 1;
+    *ac97_controllers[top].slots++ = dev;
+    dev->codec_id = ac97_controllers[top].id++;
+    if (--ac97_controllers[top].count == 0)
+        ac97_controllers_num--;
+    dev->vendor_id = info->local;
 
     /* Allocate vendor-specific register pages if required. */
     if (ac97_codecs[dev->model].vendor_regs) {
@@ -798,10 +924,41 @@ ac97_codec_init(const device_t *info)
         }
     }
 
+#ifdef USE_SOFTMODEM
+    if (info->local == AC97_CODEC_SI3036) {
+        /* Drivers insist on the silicon revision they were made for. */
+        dev->vendor_id = (dev->vendor_id & ~0xff) | (device_get_config_int("codec_revision") & 0xff);
+        dev->softmodem = softmodem_init(ac97_codec_setgpi, dev);
+    }
+#endif
+
     /* Initialize codec registers. */
     ac97_codec_reset(dev);
 
     return dev;
+}
+
+/* Offer a controller's codec slots to the codecs added next. */
+void
+ac97_codec_attach(ac97_codec_t **slots, int count)
+{
+    if (count <= 0)
+        return;
+    if (ac97_controllers_num == AC97_CONTROLLERS_MAX) {
+        memmove(&ac97_controllers[0], &ac97_controllers[1], (AC97_CONTROLLERS_MAX - 1) * sizeof(ac97_controllers[0]));
+        ac97_controllers_num--;
+    }
+    ac97_controllers[ac97_controllers_num].slots = slots;
+    ac97_controllers[ac97_controllers_num].count = count;
+    ac97_controllers[ac97_controllers_num].id    = 0;
+    ac97_controllers_num++;
+}
+
+/* Forget the controllers of the previous machine on hard reset. */
+void
+ac97_codec_reset_controllers(void)
+{
+    ac97_controllers_num = 0;
 }
 
 static void
@@ -812,6 +969,13 @@ ac97_codec_close(void *priv)
         return;
 
     ac97_codec_log("AC97 Codec %d: close()\n", dev->codec_id);
+
+#ifdef USE_SOFTMODEM
+    if (dev->softmodem) {
+        softmodem_close((modem_softmodem_t *) dev->softmodem);
+        dev->softmodem = NULL;
+    }
+#endif
 
     if (dev->vendor_reg_pages)
         free(dev->vendor_reg_pages);
@@ -827,6 +991,20 @@ ac97_codec_get(uint32_t id)
     }
     return &tr28023_device; /* fallback */
 }
+
+const device_t ad1819_device = {
+    .name          = "Analog Devices AD1819",
+    .internal_name = "ad1819",
+    .flags         = DEVICE_AC97,
+    .local         = AC97_CODEC_AD1819,
+    .init          = ac97_codec_init,
+    .close         = ac97_codec_close,
+    .reset         = ac97_codec_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
 
 const device_t ad1881_device = {
     .name          = "Analog Devices AD1881",
@@ -859,7 +1037,7 @@ const device_t ak4540_device = {
 const device_t alc100_device = {
     .name          = "Avance Logic ALC100",
     .internal_name = "alc100",
-    .flags         = DEVICE_AC97,
+    .flags         = DEVICE_AC97 | DEVICE_AUDIO_IN, /* see ice1232_device */
     .local         = AC97_CODEC_ALC100,
     .init          = ac97_codec_init,
     .close         = ac97_codec_close,
@@ -901,7 +1079,11 @@ const device_t cs4297a_device = {
 const device_t ice1232_device = {
     .name          = "ICEnsemble ICE1232 / VIA VT1611A",
     .internal_name = "ice1232",
-    .flags         = DEVICE_AC97,
+    /* audio input -- this, the ALC100 and the WM9701A are the
+       on-board sound (snd_device) of the VIA 686 boards, whose AC'97
+       controller records through them; Settings enables audio input for
+       the machine's internal sound by this flag. */
+    .flags         = DEVICE_AC97 | DEVICE_AUDIO_IN,
     .local         = AC97_CODEC_ICE1232,
     .init          = ac97_codec_init,
     .close         = ac97_codec_close,
@@ -971,7 +1153,7 @@ const device_t w83971d_device = {
 const device_t wm9701a_device = {
     .name          = "Wolfson WM9701A",
     .internal_name = "wm9701a",
-    .flags         = DEVICE_AC97,
+    .flags         = DEVICE_AC97 | DEVICE_AUDIO_IN, /* see ice1232_device */
     .local         = AC97_CODEC_WM9701A,
     .init          = ac97_codec_init,
     .close         = ac97_codec_close,
@@ -994,6 +1176,6 @@ const device_t si3036_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = softmodem_config
 };
 #endif

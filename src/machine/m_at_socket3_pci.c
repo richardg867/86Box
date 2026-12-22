@@ -42,6 +42,7 @@
 #include <86box/port_92.h>
 #include <86box/video.h>
 #include <86box/flash.h>
+#include <86box/scsi.h>
 #include <86box/scsi_ncr53c8xx.h>
 #include <86box/hwm.h>
 #include <86box/machine.h>
@@ -373,7 +374,7 @@ machine_at_pc330_6573_init(const machine_t *model)
     device_add_params(machine_get_kbc_device(machine), (void *) model->kbc_params);
 
     device_add_params(&fdc37c6xx_device, (void *) (FDC37C665 | FDC37C6XX_IDE_SEC));
-    device_add(&ide_opti611_vlb_device);
+    device_add(machine_get_ide_device(machine));
     device_add(&intel_flash_bxt_device);
 
     return ret;
@@ -474,7 +475,7 @@ machine_at_pb450_init(const machine_t *model)
     device_add(&opti822_device);
     device_add_params(machine_get_kbc_device(machine), (void *) model->kbc_params);
     device_add_params(&fdc37c6xx_device, (void *) (FDC37C665 | FDC37C6XX_IDE_SEC));
-    device_add(&ide_opti611_vlb_device);
+    device_add(machine_get_ide_device(machine));
     device_add(&intel_flash_bxt_device);
     device_add(&phoenix_486_jumper_pci_device);
 
@@ -534,7 +535,7 @@ machine_at_bat4ip3e_init(const machine_t *model)
     device_add_params(machine_get_kbc_device(machine), (void *) model->kbc_params);
 
     device_add(&i420ex_device);
-    device_add(&ide_cmd640_pci_single_channel_device);
+    device_add(machine_get_ide_device(machine));
     device_add_params(&fdc37c6xx_device, (void *) (FDC37C665 | FDC37C6XX_IDE_SEC));
 
     return ret;
@@ -602,8 +603,8 @@ machine_at_ninja_init(const machine_t *model)
 {
     int ret;
 
-    ret = bios_load_linear_combined("roms/machines/ninja/1008AY0_.BIO",
-                                    "roms/machines/ninja/1008AY0_.BI1", 0x1c000, 128);
+    ret = bios_load_intel("roms/machines/ninja/1008AY0_.BIO", NULL,
+                      131072, 1);
 
     if (bios_only || !ret)
         return ret;
@@ -690,7 +691,8 @@ machine_at_486sp3_init(const machine_t *model)
     device_add(&sst_flash_29ee010_device);
 
     device_add(&i420tx_device);
-    device_add(&ncr53c810_onboard_pci_device);
+    if ((scsi_card_current[0] == SCSI_CARD_INTERNAL) && machine_get_scsi_device(machine))
+        device_add(machine_get_scsi_device(machine));
 
     return ret;
 }
@@ -700,8 +702,8 @@ machine_at_alfredo_init(const machine_t *model)
 {
     int ret;
 
-    ret = bios_load_linear_combined("roms/machines/alfredo/1010AQ0_.BIO",
-                                    "roms/machines/alfredo/1010AQ0_.BI1", 0x1c000, 128);
+    ret = bios_load_intel("roms/machines/alfredo/1010AQ0_.BIO", NULL,
+                  131072, 1);
 
     if (bios_only || !ret)
         return ret;
@@ -759,7 +761,8 @@ machine_at_486sp3g_init(const machine_t *model)
     device_add(&sst_flash_29ee010_device);
 
     device_add(&i420zx_device);
-    device_add(&ncr53c810_onboard_pci_device);
+    if ((scsi_card_current[0] == SCSI_CARD_INTERNAL) && machine_get_scsi_device(machine))
+        device_add(machine_get_scsi_device(machine));
 
     return ret;
 }
@@ -855,7 +858,7 @@ machine_at_sb486pv_init(const machine_t *model)
 
     device_add_params(machine_get_kbc_device(machine), (void *) model->kbc_params);
     device_add(&sio_zb_device);
-    device_add(&ide_rz1000_pci_single_channel_device);
+    device_add(machine_get_ide_device(machine));
     device_add_params(&i82091aa_device, (void *) I82091AA_26E);
     if (!strcmp(fn, "roms/machines/sb486pv/amiboot.rom"))
         device_add(&intel_flash_bxt_device);
@@ -994,7 +997,7 @@ machine_at_acerp3_init(const machine_t *model)
 
     device_add_params(&fdc37c6xx_device, (void *) (FDC37C665 | FDC37C6XX_IDE_PRI));
     device_close(&ide_pci_2ch_device);
-    device_add(&ide_cmd640_pci_legacy_only_device);
+    device_add(machine_get_ide_device(machine));
 
     if (gfxcard[0] == VID_INTERNAL)
         device_add(&gd5434_onboard_pci_device);
@@ -1219,16 +1222,143 @@ machine_at_4saw2_init(const machine_t *model)
     return ret;
 }
 
+static const device_config_t zida4dps_config[] = {
+    // clang-format off
+    {
+        .name           = "bios",
+        .description    = "BIOS Version",
+        .type           = CONFIG_BIOS,
+        .default_string = "4dps",
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = {
+            {
+                .name          = "AwardBIOS v4.50G - Revision 09/21/95 (Taken/J-Bond OEM)",
+                .internal_name = "4dps_0995tjb",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/uni4967.awa", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.50G - Revision 1.4",
+                .internal_name = "4dps_14",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/4dps14.bin", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.50G - Revision 1.6",
+                .internal_name = "4dps_16",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/4dps_160.bin", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.50G - Revision 01/10/96 (Taken/J-Bond OEM)",
+                .internal_name = "4dps_0196tjb",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/uni496-p.bin", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.50G - Revision 4.01",
+                .internal_name = "4dps_401",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/4dps401e.bin", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.50PG - Revision 1.5AF",
+                .internal_name = "4dps_15af",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/4dps-v10.awa", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.51G - Revision 10/07/96 (Taken/J-Bond OEM)",
+                .internal_name = "4dps_1096tjb",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/PCI400.BIN", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.51G - Revision 1.71",
+                .internal_name = "4dps_171",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/4DPS_171.BIN", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.51PG - Revision 1.72F (Funworld OEM)",
+                .internal_name = "4dps",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/4DPS172G.BIN", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.51PG - Revision 4.00A (patched)",
+                .internal_name = "4dps_400a",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 131072,
+                .files         = { "roms/machines/4dps/4dps400b.bin", "" }
+            },
+            { .files_no = 0 }
+        }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
+const device_t zida4dps_device = {
+    .name          = "Zida 4DPS",
+    .internal_name = "4dps",
+    .flags         = 0,
+    .local         = 0,
+    .init          = NULL,
+    .close         = NULL,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = zida4dps_config
+};
+
 int
 machine_at_4dps_init(const machine_t *model)
 {
-    int ret;
+    int         ret = 0;
+    const char *fn;
 
-    ret = bios_load_linear("roms/machines/4dps/4DPS172G.BIN",
-                           0x000e0000, 131072, 0);
-
-    if (bios_only || !ret)
+    /* No ROMs available */
+    if (!device_available(model->device))
         return ret;
+
+    device_context(model->device);
+    fn  = device_get_bios_file(machine_get_device(machine), device_get_config_bios("bios"), 0);
+    ret = bios_load_linear(fn, 0x000e0000, 131072, 0);
+    device_context_restore();
 
     machine_at_common_init(model);
 
@@ -1340,8 +1470,8 @@ machine_at_pl4600c_init(const machine_t *model)
         machine_snd = device_add(machine_get_snd_device(machine));
 
     if (fdc_current[0] == FDC_INTERNAL) {
-        fdd_set_turbo(0, 1);
-        fdd_set_turbo(1, 1);
+        fdd_set_turbo(&drives[0], 1);
+        fdd_set_turbo(&drives[1], 1);
     }
 
     return ret;
@@ -1370,7 +1500,7 @@ machine_at_ecs486_init(const machine_t *model)
 
     device_add(&umc_hb4_device);
     device_add(&umc_8886f_device);
-    device_add(&ide_cmd640_pci_legacy_only_device);
+    device_add(machine_get_ide_device(machine));
     device_add_params(&fdc37c6xx_device, (void *) FDC37C665);
     device_add(&intel_flash_bxt_device);
 
@@ -1436,7 +1566,7 @@ machine_at_actiontower8400_init(const machine_t *model)
     device_add(&umc_hb4_device);
     device_add(&umc_8886f_device);
     device_add_params(&fdc37c6xx_device, (void *) FDC37C665);
-    device_add(&ide_cmd640_pci_device);
+    device_add(machine_get_ide_device(machine));
     device_add(&intel_flash_bxt_device); // The ActionPC 2600 has this so I'm gonna assume this does too.
 
     device_add_params(machine_get_kbc_device(machine), (void *) model->kbc_params);
@@ -1470,6 +1600,46 @@ machine_at_m919_init(const machine_t *model)
     device_add(&umc_hb4_device);
     device_add(&umc_8886af_device); /* AF is correct - the BIOS does IDE writes to ports 108h and 109h. */
     device_add_params(&um866x_device, (void *) UM8663BF);
+    device_add(&sst_flash_29ee010_device);
+
+    return ret;
+}
+
+/* PC Chips M915i: same UMC UM8881F/UM8886BF platform as the M919.
+   Board differences vs M919 (manual/RetroWeb): 4x PCI slots (M919: 3),
+   2x VLB (M919: 1; bus_flags MACHINE_PCIV already includes VLB, slot count
+   is not modelled beyond that), and NO onboard Super I/O / FDC / COM / LPT -
+   onboard is IDE only (UM8886BF). The UM8663BF added below therefore stands
+   in for the add-in ISA I/O card such a board needs for FDC/COM/LPT/game
+   (86Box has no ISA multi-I/O card; without it floppies/COM/LPT could not
+   work at all). PCI slot IRQ rotations below follow the BIOS $IRT records
+   verbatim: dev12 (1,2,3,4), dev13 (2,3,4,1), dev14 (3,4,1,2), dev15 (4,1,2,3)
+   ($IRT header is 04 03: four records follow, but AMI's INT1A B10E handler
+   mistakenly uses the second byte, 3, as the count). */
+int
+machine_at_m915i_init(const machine_t *model)
+{
+    int ret;
+
+    ret = bios_load_linear("roms/machines/m915i/9150914s.rom",
+                           0x000e0000, 131072, 0);
+
+    if (bios_only || !ret)
+        return ret;
+
+    machine_at_common_init(model);
+
+    pci_init(PCI_CONFIG_TYPE_1);
+    pci_register_slot(0x10, PCI_CARD_NORTHBRIDGE, 0, 0, 0, 0);
+    pci_register_slot(0x12, PCI_CARD_SOUTHBRIDGE, 1, 2, 3, 4);
+    pci_register_slot(0x0C, PCI_CARD_NORMAL,      1, 2, 3, 4);
+    pci_register_slot(0x0D, PCI_CARD_NORMAL,      2, 3, 4, 1);
+    pci_register_slot(0x0E, PCI_CARD_NORMAL,      3, 4, 1, 2);
+    pci_register_slot(0x0F, PCI_CARD_NORMAL,      4, 1, 2, 3);
+
+    device_add(&umc_hb4_device);
+    device_add(&umc_8886af_device); /* AF is correct - the BIOS does IDE writes to ports 108h and 109h. */
+    device_add_params(&um866x_device, (void *) UM8663BF); /* add-in I/O card stand-in, see comment above */
     device_add(&sst_flash_29ee010_device);
 
     return ret;

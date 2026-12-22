@@ -102,6 +102,7 @@ typedef struct vbe_mode_info_t {
 static video_timings_t timing_bochs  = { .type = VIDEO_PCI, .write_b = 2, .write_w = 2, .write_l = 1, .read_b = 20, .read_w = 20, .read_l = 21 };
 
 typedef struct bochs_vbe_t {
+    struct bochs_vbe_t *reset_state;
     svga_t        svga;
 
     uint8_t       pci_conf_status;
@@ -129,8 +130,6 @@ typedef struct bochs_vbe_t {
     void *        i2c;
     void *        ddc;
 } bochs_vbe_t;
-
-static bochs_vbe_t *reset_state = NULL;
 
 static void
 gen_mode_info(int hdisplay, int vdisplay, float vrefresh, vbe_mode_info_t* mode_info)
@@ -337,7 +336,8 @@ bochs_vbe_recalctimings(svga_t* svga)
 
         if (svga->bpp == 4) {
             svga->rowoffset = (dev->vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH] / 2) >> 3;
-            svga->memaddr_latch  = (dev->vbe_regs[VBE_DISPI_INDEX_Y_OFFSET] * svga->rowoffset) +
+            /* rowoffset counts 8-byte units, the start address 4-byte units. */
+            svga->memaddr_latch  = (dev->vbe_regs[VBE_DISPI_INDEX_Y_OFFSET] * (svga->rowoffset << 1)) +
                                    (dev->vbe_regs[VBE_DISPI_INDEX_X_OFFSET] >> 3);
 
             svga->fullchange = 3;
@@ -397,7 +397,7 @@ bochs_vbe_inw(const uint16_t addr, void *priv)
         ret = dev->vbe_index;
     else  switch (dev->vbe_index) {
         default:
-            ret = dev->vbe_regs[dev->vbe_index];
+            ret = (dev->vbe_index < 16) ? dev->vbe_regs[dev->vbe_index] : 0xffff;
             break;
         case VBE_DISPI_INDEX_XRES:
             ret = vbe_get_caps ? VBE_DISPI_MAX_XRES : dev->vbe_regs[dev->vbe_index];
@@ -475,7 +475,7 @@ bochs_vbe_outw(const uint16_t addr, const uint16_t val, void *priv)
                                     (dev->vbe_index == VBE_DISPI_INDEX_Y_OFFSET))) {
                 if (svga->bpp == 4) {
                     svga->rowoffset = (dev->vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH] / 2) >> 3;
-                    svga->memaddr_latch  = (dev->vbe_regs[VBE_DISPI_INDEX_Y_OFFSET] * svga->rowoffset) +
+                    svga->memaddr_latch  = (dev->vbe_regs[VBE_DISPI_INDEX_Y_OFFSET] * (svga->rowoffset << 1)) +
                                     (dev->vbe_regs[VBE_DISPI_INDEX_X_OFFSET] >> 3);
                 } else {
                     const uint32_t pitch = ((svga->bpp == 15) ? 2 : (svga->bpp / 8));
@@ -492,9 +492,10 @@ bochs_vbe_outw(const uint16_t addr, const uint16_t val, void *priv)
             break;
 
         case VBE_DISPI_INDEX_BANK:
-            if (val & VBE_DISPI_BANK_RD)
+            /* Without either bit (the older interface), the bank applies to both. */
+            if ((val & VBE_DISPI_BANK_RD) || !(val & (VBE_DISPI_BANK_RD | VBE_DISPI_BANK_WR)))
                 dev->svga.read_bank = (val & 0x1ff) * (dev->bank_gran << 10);
-            if (val & VBE_DISPI_BANK_WR)
+            if ((val & VBE_DISPI_BANK_WR) || !(val & (VBE_DISPI_BANK_RD | VBE_DISPI_BANK_WR)))
                 dev->svga.write_bank = (val & 0x1ff) * (dev->bank_gran << 10);
             break;
 
@@ -507,18 +508,21 @@ bochs_vbe_outw(const uint16_t addr, const uint16_t val, void *priv)
             break;
 
         case VBE_DISPI_INDEX_ENABLE: {
-            uint32_t new_bank_gran;
+            uint32_t       new_bank_gran;
+            const uint16_t old_enable = dev->vbe_regs[dev->vbe_index];
             dev->vbe_regs[dev->vbe_index] = val;
-            if ((val & VBE_DISPI_ENABLED) &&
-                !(dev->vbe_regs[VBE_DISPI_ENABLED] & VBE_DISPI_ENABLED)) {
-                dev->vbe_regs[dev->vbe_index] = val;
+            if ((val & VBE_DISPI_ENABLED) && !(old_enable & VBE_DISPI_ENABLED)) {
                 dev->vbe_regs[VBE_DISPI_INDEX_X_OFFSET] = 0;
                 dev->vbe_regs[VBE_DISPI_INDEX_Y_OFFSET] = 0;
                 dev->vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH] = 0;
                 svga_recalctimings(&dev->svga);
                 if (!(val & VBE_DISPI_NOCLEARMEM)) {
-                    memset(dev->svga.vram, 0,
-                           (size_t) dev->vbe_regs[VBE_DISPI_INDEX_YRES] * dev->svga.rowoffset);
+                    /* In 4bpp mode rowoffset is in 8-byte units. */
+                    size_t len = (size_t) dev->vbe_regs[VBE_DISPI_INDEX_YRES] *
+                                 ((dev->svga.bpp == 4) ? (dev->svga.rowoffset << 3) : dev->svga.rowoffset);
+                    if (len > dev->svga.vram_max)
+                        len = dev->svga.vram_max;
+                    memset(dev->svga.vram, 0, len);
                 }
             } else
                 dev->svga.read_bank = dev->svga.write_bank = 0;
@@ -585,7 +589,7 @@ bochs_vbe_out(uint16_t addr, uint8_t val, void *priv)
                         if (!svga->hoverride)
                             svga->memaddr_latch   = ((svga->crtc[0xc] << 8) | svga->crtc[0xd]) + ((svga->crtc[8] & 0x60) >> 5);
                     } else {
-                        svga->fullchange = changeframecount;
+                        svga->fullchange = svga->monitor->mon_changeframecount;
                         svga_recalctimings(svga);
                     }
                 }
@@ -710,13 +714,13 @@ bochs_vbe_disable_handlers(bochs_vbe_t *dev)
     mem_mapping_disable(&dev->bios_rom.mapping);
 
     /* Save all the mappings and the timers because they are part of linked lists. */
-    reset_state->linear_mapping_2 = dev->linear_mapping_2;
-    reset_state->linear_mapping   = dev->linear_mapping;
-    reset_state->svga.mapping     = dev->svga.mapping;
-    reset_state->bios_rom.mapping = dev->bios_rom.mapping;
+    dev->reset_state->linear_mapping_2 = dev->linear_mapping_2;
+    dev->reset_state->linear_mapping   = dev->linear_mapping;
+    dev->reset_state->svga.mapping     = dev->svga.mapping;
+    dev->reset_state->bios_rom.mapping = dev->bios_rom.mapping;
 
-    reset_state->svga.timer       = dev->svga.timer;
-    reset_state->svga.timer_8514  = dev->svga.timer_8514;
+    dev->reset_state->svga.timer       = dev->svga.timer;
+    dev->reset_state->svga.timer_8514  = dev->svga.timer_8514;
 }
 
 static void
@@ -749,9 +753,10 @@ bochs_vbe_pci_write(const int func, const int addr, UNUSED(const int len), const
             if (dev->pci_conf_status & PCI_COMMAND_MEM) {
                 mem_mapping_enable(&dev->svga.mapping);
                 if ((dev->pci_regs[0x13] != 0x00) && (dev->pci_regs[0x13] != 0xff)) {
-                    mem_mapping_enable(&dev->linear_mapping);
+                    /* The BAR may have been written while memory decoding was off. */
+                    mem_mapping_set_addr(&dev->linear_mapping, (uint32_t) dev->pci_regs[0x13] << 24, 0x01000000);
                     if (dev->pci_regs[0x13] != 0xe0)
-                        mem_mapping_enable(&dev->linear_mapping_2);
+                        mem_mapping_set_addr(&dev->linear_mapping_2, 0xe0000000, 0x01000000);
                 }
                 if (dev->pci_rom_enable && (dev->rom_addr != 0x0000) && (dev->rom_addr < 0xfff8))
                     mem_mapping_set_addr(&dev->bios_rom.mapping, dev->rom_addr << 16, 0x10000);
@@ -804,11 +809,11 @@ bochs_vbe_reset(void *priv)
 {
     bochs_vbe_t *dev = (bochs_vbe_t *) priv;
 
-    if (reset_state != NULL) {
+    if (dev->reset_state != NULL) {
         bochs_vbe_disable_handlers(dev);
-        reset_state->slot = dev->slot;
+        dev->reset_state->slot = dev->slot;
 
-        *dev = *reset_state;
+        *dev = *dev->reset_state;
     }
 }
 
@@ -816,7 +821,6 @@ static void *
 bochs_vbe_init(const device_t *info)
 {
     bochs_vbe_t *dev = calloc(1, sizeof(bochs_vbe_t));
-    reset_state = calloc(1, sizeof(bochs_vbe_t));
 
     dev->id5_val = device_get_config_int("revision");
     dev->vram_size = device_get_config_int("memory") * (1 << 20);
@@ -840,7 +844,7 @@ bochs_vbe_init(const device_t *info)
         dev->bios_rom.rom[0x7fff] -= (0xbe - 0x11);
     }
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_bochs);
+    video_inform_card(&dev->svga.timing, &timing_bochs, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     svga_init(info, &dev->svga, dev, dev->vram_size,
               bochs_vbe_recalctimings,
@@ -882,7 +886,8 @@ bochs_vbe_init(const device_t *info)
 
     pci_add_card(PCI_ADD_NORMAL, bochs_vbe_pci_read, bochs_vbe_pci_write, dev, &dev->slot);
 
-    *reset_state = *dev;
+    dev->reset_state = malloc(sizeof(*dev->reset_state));
+    *dev->reset_state = *dev;
 
     return dev;
 }
@@ -903,8 +908,7 @@ bochs_vbe_close(void *priv)
 
     svga_close(&dev->svga);
 
-    free(reset_state);
-    reset_state = NULL;
+    free(dev->reset_state);
 
     free(dev);
 }
@@ -922,7 +926,7 @@ bochs_vbe_force_redraw(void *priv)
 {
     bochs_vbe_t *bochs_vbe = (bochs_vbe_t *) priv;
 
-    bochs_vbe->svga.fullchange = changeframecount;
+    bochs_vbe->svga.fullchange = bochs_vbe->svga.monitor->mon_changeframecount;
 }
 
 static const device_config_t bochs_vbe_config[] = {

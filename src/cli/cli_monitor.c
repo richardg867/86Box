@@ -30,23 +30,18 @@
 #    include <unistd.h>
 #endif
 #include <86box/86box.h>
-#include <86box/cartridge.h>
-#include <86box/scsi_device.h>
-#include <86box/cdrom.h>
 #include <86box/cli.h>
 #include <86box/config.h>
 #include <86box/device.h>
 #include <86box/timer.h>
-#include <86box/fdd.h>
-#include <86box/mo.h>
+#include <86box/media.h>
 #include <86box/plat.h>
 #include <86box/plat_dir.h>
 #include <86box/plat_dynld.h>
+#include <86box/runctl.h>
 #include <86box/thread.h>
 #include <86box/version.h>
 #include <86box/video.h>
-#include <86box/rdisk.h>
-#include <86box/scsi_tape.h>
 
 #define MONITOR_CMD_EXIT      0x01
 #define MONITOR_CMD_UNBOUNDED 0x02
@@ -158,10 +153,9 @@ static void *libedit_handle = NULL;
 #endif
 
 typedef struct {
-    void       *func;
-    int         ndrives;
-    uint8_t     allow_dir;
-    const char *drive;
+    media_kind_t kind;
+    uint8_t      allow_dir;
+    const char  *drive;
 } media_cmd_t;
 
 static int
@@ -221,19 +215,52 @@ static int
 cli_monitor_parsemediaid(media_cmd_t *cmd, char *id_s)
 {
     int id;
-    if ((sscanf(id_s, "%d", &id) != 1) || (id < 0) || (id >= cmd->ndrives)) {
-        fprintf(CLI_RENDER_OUTPUT, "Invalid %s ID, expected 0-%d.\n", cmd->drive, cmd->ndrives);
+    if ((sscanf(id_s, "%d", &id) != 1) || (id < 0) || (id >= media_drive_count(cmd->kind))) {
+        fprintf(CLI_RENDER_OUTPUT, "Invalid %s ID, expected 0-%d.\n", cmd->drive, media_drive_count(cmd->kind) - 1);
         return -1;
     }
     return id;
 }
 
 static void
+cli_monitor_mediaresult(media_result_t ret)
+{
+    /* Explain why a media command did nothing. */
+    switch (ret) {
+        case MEDIA_OK:
+            break;
+
+        case MEDIA_ERR_INVALID:
+            fprintf(CLI_RENDER_OUTPUT, "No such drive.\n");
+            break;
+
+        case MEDIA_ERR_NO_DEVICE:
+            fprintf(CLI_RENDER_OUTPUT, "The drive is not attached.\n");
+            break;
+
+        case MEDIA_ERR_FOLDER:
+            fprintf(CLI_RENDER_OUTPUT, "Could not build an image from the folder or archive.\n");
+            break;
+
+        case MEDIA_ERR_LOAD:
+            fprintf(CLI_RENDER_OUTPUT, "Could not load the image.\n");
+            break;
+
+        case MEDIA_ERR_PLAYLIST:
+            fprintf(CLI_RENDER_OUTPUT, "Could not read the playlist, or it lists no images.\n");
+            break;
+
+        default:
+            fprintf(CLI_RENDER_OUTPUT, "The operation failed.\n");
+            break;
+    }
+}
+
+static void
 cli_monitor_mediaload(int argc, char **argv, const void *priv)
 {
     /* Read media command information. */
-    media_cmd_t *cmd                                     = (media_cmd_t *) priv;
-    void (*mount_func)(uint8_t id, char *fn, uint8_t wp) = cmd->func;
+    media_cmd_t *cmd = (media_cmd_t *) priv;
 
     /* Read and validate ID. */
     int id = cli_monitor_parsemediaid(cmd, argv[1]);
@@ -254,16 +281,15 @@ cli_monitor_mediaload(int argc, char **argv, const void *priv)
             cmd->drive, id,
             argv[2]);
 
-    /* Call mount function. */
-    mount_func(id, argv[2], wp);
+    /* Mount image. */
+    cli_monitor_mediaresult(media_mount(cmd->kind, id, argv[2], wp, NULL));
 }
 
 static void
 cli_monitor_mediaload_nowp(int argc, char **argv, const void *priv)
 {
     /* Read media command information. */
-    media_cmd_t *cmd                         = (media_cmd_t *) priv;
-    void (*mount_func)(uint8_t id, char *fn) = cmd->func;
+    media_cmd_t *cmd = (media_cmd_t *) priv;
 
     /* Read and validate ID. */
     int id = cli_monitor_parsemediaid(cmd, argv[1]);
@@ -278,16 +304,15 @@ cli_monitor_mediaload_nowp(int argc, char **argv, const void *priv)
     fprintf(CLI_RENDER_OUTPUT, "Inserting image into %s %d: %s\n",
             cmd->drive, id, argv[2]);
 
-    /* Call mount function. */
-    mount_func(id, argv[2]);
+    /* Mount image. */
+    cli_monitor_mediaresult(media_mount(cmd->kind, id, argv[2], 0, NULL));
 }
 
 static void
 cli_monitor_mediaeject(int argc, char **argv, const void *priv)
 {
     /* Read media command information. */
-    media_cmd_t *cmd               = (media_cmd_t *) priv;
-    void (*eject_func)(uint8_t id) = cmd->func;
+    media_cmd_t *cmd = (media_cmd_t *) priv;
 
     /* Read and validate ID. */
     int id = cli_monitor_parsemediaid(cmd, argv[1]);
@@ -298,28 +323,8 @@ cli_monitor_mediaeject(int argc, char **argv, const void *priv)
     fprintf(CLI_RENDER_OUTPUT, "Ejecting image from %s %d.\n",
             cmd->drive, id);
 
-    /* Call eject function. */
-    eject_func(id);
-}
-
-static void
-cli_monitor_mediaeject_mountblank_nowp(int argc, char **argv, const void *priv)
-{
-    /* Read media command information. */
-    media_cmd_t *cmd                         = (media_cmd_t *) priv;
-    void (*mount_func)(uint8_t id, char *fn) = cmd->func;
-
-    /* Read and validate ID. */
-    int id = cli_monitor_parsemediaid(cmd, argv[1]);
-    if (id < 0)
-        return;
-
-    /* Provide feedback. */
-    fprintf(CLI_RENDER_OUTPUT, "Ejecting image from %s %d.\n",
-            cmd->drive, id);
-
-    /* Call eject function. */
-    mount_func(id, "");
+    /* Eject image. */
+    cli_monitor_mediaresult(media_eject(cmd->kind, id));
 }
 
 static void
@@ -460,22 +465,39 @@ cli_monitor_hardreset(int argc, char **argv, const void *priv)
 static void
 cli_monitor_pause(int argc, char **argv, const void *priv)
 {
-    plat_pause(dopause ^ 1);
-    fprintf(CLI_RENDER_OUTPUT, "Emulated machine %spaused.\n", dopause ? "" : "un");
+    run_status_t st;
+    runctl_status(&st);
+    if (!runctl_can_toggle_pause(&st)) {
+        fprintf(CLI_RENDER_OUTPUT, "Pause is controlled by automation or the debugger.\n");
+        return;
+    }
+
+    runctl_toggle_pause();
+    fprintf(CLI_RENDER_OUTPUT, "Emulated machine %spaused.\n", runctl_paused() ? "" : "un");
 }
 
 static void
 cli_monitor_fastfwd(int argc, char **argv, const void *priv)
 {
-    extern bool fast_forward;
-    fast_forward ^= 1;
-    fprintf(CLI_RENDER_OUTPUT, "Emulated machine %sfast forwarded.\n", fast_forward ? "" : "no longer ");
+    run_status_t st;
+    runctl_status(&st);
+    if (!runctl_can_toggle_fast_forward(&st)) {
+        fprintf(CLI_RENDER_OUTPUT, "Fast forward is controlled by automation.\n");
+        return;
+    }
+
+    runctl_toggle_fast_forward();
+    fprintf(CLI_RENDER_OUTPUT, "Emulated machine %sfast forwarded.\n", (runctl_mode() == RUN_MODE_FAST) ? "" : "no longer ");
 }
 
 static void
 cli_monitor_fullscreen(int argc, char **argv, const void *priv)
 {
     video_fullscreen ^= 1;
+#ifdef USE_SDL_UI
+    extern int fullscreen_pending;
+    fullscreen_pending = 1;
+#endif
     fprintf(CLI_RENDER_OUTPUT, "Fullscreen mode %s.\n", video_fullscreen ? "entered" : "exited");
 }
 
@@ -498,6 +520,13 @@ cli_monitor_screenshot_hook(char *path, uint32_t *buf, int start_x, int start_y,
 }
 
 static void
+cli_monitor_screenshot_request(monitor_t *monitor, void *priv)
+{
+    if (monitor->flags & VIDEO_MONITOR_SCREENSHOT)
+        monitor->mon_screenshots_raw++;
+}
+
+static void
 cli_monitor_screenshot(int argc, char **argv, const void *priv)
 {
     /* Set up screenshot hook. */
@@ -506,8 +535,7 @@ cli_monitor_screenshot(int argc, char **argv, const void *priv)
 
     /* Take raw screenshot. */
     startblit();
-    for (int i = 0; i < MONITORS_NUM; i++)
-        monitors[i].mon_screenshots_raw++;
+    video_monitor_for_each(cli_monitor_screenshot_request, NULL);
     endblit();
     device_force_redraw();
 
@@ -531,11 +559,7 @@ cli_monitor_version(int argc, char **argv, const void *priv)
                  "x86_64, "
 #endif
 #ifdef USE_DYNAREC
-#    ifdef USE_NEW_DYNAREC
-                 "new dynarec"
-#    else
-                 "old dynarec"
-#    endif
+                 "dynarec"
 #else
                  "no dynarec"
 #endif
@@ -579,15 +603,15 @@ static const struct {
      .args_max = 3,
      .category = MONITOR_CATEGORY_MEDIALOAD,
      .handler  = cli_monitor_mediaload,
-     .priv     = &(const media_cmd_t) { floppy_mount, FDD_NUM, 0, "floppy drive" } },
+     .priv     = &(const media_cmd_t) { MEDIA_FLOPPY, 1, "floppy drive" } },
     { .name     = "cdload",
      .helptext = "Load CD-ROM image <filename> into drive <id>.",
      .args     = (const char *[]) { "id", "filename" },
      .args_min = 2,
      .args_max = 2,
      .category = MONITOR_CATEGORY_MEDIALOAD,
-     .handler  = cli_monitor_mediaload,
-     .priv     = &(const media_cmd_t) { cdrom_mount, CDROM_NUM, 1, "CD-ROM drive" } },
+     .handler  = cli_monitor_mediaload_nowp,
+     .priv     = &(const media_cmd_t) { MEDIA_CDROM, 1, "CD-ROM drive" } },
     { .name     = "rdiskload",
      .helptext = "Load removable disk image <filename> into drive <id>.\n[wp] enables write protection when set to 1.",
      .args     = (const char *[]) { "id", "filename", "wp" },
@@ -595,7 +619,7 @@ static const struct {
      .args_max = 3,
      .category = MONITOR_CATEGORY_MEDIALOAD,
      .handler  = cli_monitor_mediaload,
-     .priv     = &(const media_cmd_t) { rdisk_load, RDISK_NUM, 0, "removable disk drive" } },
+     .priv     = &(const media_cmd_t) { MEDIA_RDISK, 1, "removable disk drive" } },
     { .name     = "moload",
      .helptext = "Load MO disk image <filename> into drive <id>.\n[wp] enables write protection when set to 1.",
      .args     = (const char *[]) { "id", "filename", "wp" },
@@ -603,7 +627,7 @@ static const struct {
      .args_max = 3,
      .category = MONITOR_CATEGORY_MEDIALOAD,
      .handler  = cli_monitor_mediaload,
-     .priv     = &(const media_cmd_t) { mo_mount, MO_NUM, 0, "MO drive" } },
+     .priv     = &(const media_cmd_t) { MEDIA_MO, 1, "MO drive" } },
     { .name     = "tapeload",
      .helptext = "Load tape image <filename> into drive <id>.\n[wp] enables write protection when set to 1.",
      .args     = (const char *[]) { "id", "filename", "wp" },
@@ -611,7 +635,7 @@ static const struct {
      .args_max = 3,
      .category = MONITOR_CATEGORY_MEDIALOAD,
      .handler  = cli_monitor_mediaload,
-     .priv     = &(const media_cmd_t) { tape_load, TAPE_NUM, 0, "tape drive" } },
+     .priv     = &(const media_cmd_t) { MEDIA_TAPE, 0, "tape drive" } },
     { .name     = "cartload",
      .helptext = "Load cartridge image <filename> into slot <id>.",
      .args     = (const char *[]) { "id", "filename" },
@@ -619,7 +643,7 @@ static const struct {
      .args_max = 2,
      .category = MONITOR_CATEGORY_MEDIALOAD,
      .handler  = cli_monitor_mediaload_nowp,
-     .priv     = &(const media_cmd_t) { cart_load, sizeof(cart_fns) / sizeof(cart_fns[0]), 0, "cartridge slot" } },
+     .priv     = &(const media_cmd_t) { MEDIA_CARTRIDGE, 0, "cartridge slot" } },
 
     { .name     = "fddeject",
      .helptext = "Eject disk from floppy drive <id>.",
@@ -628,15 +652,15 @@ static const struct {
      .args_max = 1,
      .category = MONITOR_CATEGORY_MEDIAEJECT,
      .handler  = cli_monitor_mediaeject,
-     .priv     = &(const media_cmd_t) { floppy_eject, FDD_NUM, 0, "floppy drive" } },
+     .priv     = &(const media_cmd_t) { MEDIA_FLOPPY, 0, "floppy drive" } },
     { .name     = "cdeject",
      .helptext = "Eject disc from CD-ROM drive <id>.",
      .args     = (const char *[]) { "id" },
      .args_min = 1,
      .args_max = 1,
      .category = MONITOR_CATEGORY_MEDIAEJECT,
-     .handler  = cli_monitor_mediaeject_mountblank_nowp,
-     .priv     = &(const media_cmd_t) { cdrom_mount, CDROM_NUM, 1, "CD-ROM drive" } },
+     .handler  = cli_monitor_mediaeject,
+     .priv     = &(const media_cmd_t) { MEDIA_CDROM, 1, "CD-ROM drive" } },
     { .name     = "rdiskeject",
      .helptext = "Eject disk from removable disk drive <id>.",
      .args     = (const char *[]) { "id" },
@@ -644,7 +668,7 @@ static const struct {
      .args_max = 1,
      .category = MONITOR_CATEGORY_MEDIAEJECT,
      .handler  = cli_monitor_mediaeject,
-     .priv     = &(const media_cmd_t) { rdisk_eject, RDISK_NUM, 0, "removable disk drive" } },
+     .priv     = &(const media_cmd_t) { MEDIA_RDISK, 0, "removable disk drive" } },
     { .name     = "moeject",
      .helptext = "Eject disk from MO drive <id>.",
      .args     = (const char *[]) { "id" },
@@ -652,7 +676,7 @@ static const struct {
      .args_max = 1,
      .category = MONITOR_CATEGORY_MEDIAEJECT,
      .handler  = cli_monitor_mediaeject,
-     .priv     = &(const media_cmd_t) { mo_eject, MO_NUM, 0, "MO drive" } },
+     .priv     = &(const media_cmd_t) { MEDIA_MO, 0, "MO drive" } },
     { .name     = "tapeeject",
      .helptext = "Eject tape from tape drive <id>.",
      .args     = (const char *[]) { "id" },
@@ -660,7 +684,7 @@ static const struct {
      .args_max = 1,
      .category = MONITOR_CATEGORY_MEDIAEJECT,
      .handler  = cli_monitor_mediaeject,
-     .priv     = &(const media_cmd_t) { tape_eject, TAPE_NUM, 0, "tape drive" } },
+     .priv     = &(const media_cmd_t) { MEDIA_TAPE, 0, "tape drive" } },
     { .name     = "carteject",
      .helptext = "Eject cartridge from slot <id>.",
      .args     = (const char *[]) { "id" },
@@ -668,7 +692,7 @@ static const struct {
      .args_max = 1,
      .category = MONITOR_CATEGORY_MEDIAEJECT,
      .handler  = cli_monitor_mediaeject,
-     .priv     = &(const media_cmd_t) { cartridge_eject, sizeof(cart_fns) / sizeof(cart_fns[0]), 0, "cartridge slot" } },
+     .priv     = &(const media_cmd_t) { MEDIA_CARTRIDGE, 0, "cartridge slot" } },
     {
      .name     = "sendkey",
      .helptext = "Send key combination <combo>.",

@@ -23,7 +23,9 @@
  *          it on Windows XP, and possibly also Vista. Use the
  *          -DANSI_CFG for use on these systems.
  */
+#include <ctype.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -117,6 +119,16 @@ find_section(list_t *head, const char *name)
     }
 
     return NULL;
+}
+
+void
+ini_visit_sections(ini_t ini, void (*visit)(const char *name, ini_section_t section))
+{
+    list_t *head = (list_t *) ini;
+    for (list_t *node = head->next; node; node = node->next) {
+        section_t *section = (section_t *) node;
+        visit(section->name, section);
+    }
 }
 
 ini_section_t
@@ -285,6 +297,34 @@ create_entry(section_t *section, const char *name)
     return ne;
 }
 
+/* Replace the contents of a section with those of another one, or with nothing if src is NULL. */
+void
+ini_copy_section(ini_section_t dst, ini_section_t src)
+{
+    section_t *to   = (section_t *) dst;
+    section_t *from = (section_t *) src;
+
+    if ((to == NULL) || (to == from))
+        return;
+
+    while (to->entry_head.next != NULL) {
+        entry_t *ent = (entry_t *) to->entry_head.next;
+
+        to->entry_head.next = ent->list.next;
+        free(ent);
+    }
+
+    if (from == NULL)
+        return;
+
+    for (entry_t *ent = (entry_t *) from->entry_head.next; ent != NULL; ent = (entry_t *) ent->list.next) {
+        entry_t *ne = create_entry(to, ent->name);
+
+        memcpy(ne->data, ent->data, sizeof(ne->data));
+        memcpy(ne->wdata, ent->wdata, sizeof(ne->wdata));
+    }
+}
+
 void
 ini_close(ini_t ini)
 {
@@ -313,6 +353,32 @@ ini_close(ini_t ini)
     }
 
     free(list);
+}
+
+/* Append the multibyte form of wc to dst at d, if it fits with room for the
+   terminator. Returns the new length. The first character that does not fit
+   ends the name: the rest of dst is cleared and size - 1 is returned, so no
+   later character fits either and the name stays a prefix of the original. */
+static int
+append_wchar(char *dst, int d, int size, wchar_t wc)
+{
+    char      mb[MB_LEN_MAX];
+    mbstate_t state;
+    size_t    n;
+
+    memset(&state, 0x00, sizeof(state));
+    n = wcrtomb(mb, wc, &state);
+
+    if (n == (size_t) -1)
+        return d;
+
+    if ((d + n) >= (size_t) size) {
+        memset(&dst[d], 0x00, size - d);
+        return size - 1;
+    }
+
+    memcpy(&dst[d], mb, n);
+    return d + (int) n;
 }
 
 int
@@ -405,13 +471,16 @@ ini_read_ex(const char *fn, int is_rom)
 
     while (1) {
         memset(buff, 0x00, sizeof(buff));
+        /* Stop when nothing more could be read, not on end-of-file: a last
+           line without a newline sets end-of-file but still has to be parsed,
+           and a read error leaves end-of-file clear. */
 #ifdef __HAIKU__
-        ini_fgetws(buff, sizeof_w(buff), fp);
-#else
-        (void) !fgetws(buff, sizeof_w(buff), fp);
-#endif
-        if (feof(fp))
+        if (ini_fgetws(buff, sizeof_w(buff), fp) == NULL)
             break;
+#else
+        if (fgetws(buff, sizeof_w(buff), fp) == NULL)
+            break;
+#endif
 
         /* Make sure there are no stray newlines or hard-returns in there. */
         if (wcslen(buff) > 0)
@@ -438,7 +507,7 @@ ini_read_ex(const char *fn, int is_rom)
             c++;
             d = 0;
             while (buff[c] != L']' && buff[c])
-                (void) !wctomb(&(sname[d++]), buff[c++]);
+                d = append_wchar(sname, d, sizeof(sname), buff[c++]);
             sname[d] = L'\0';
 
             /* Is the section name properly terminated? */
@@ -459,7 +528,7 @@ ini_read_ex(const char *fn, int is_rom)
         /* Get the variable name. */
         d = 0;
         while ((buff[c] != L'=') && (buff[c] != L' ') && buff[c])
-            (void) !wctomb(&(ename[d++]), buff[c++]);
+            d = append_wchar(ename, d, sizeof(ename), buff[c++]);
         ename[d] = L'\0';
 
         /* Skip incomplete lines. */
@@ -624,7 +693,53 @@ trim_w(wchar_t *str)
     return str;
 }
 
-extern char* trim(char* str);
+// https://stackoverflow.com/a/122974
+char *
+trim(char *str)
+{
+    size_t len    = 0;
+    char  *frontp = str;
+    char  *endp   = NULL;
+
+    if (str == NULL) {
+        return NULL;
+    }
+    if (str[0] == '\0') {
+        return str;
+    }
+
+    len  = strlen(str);
+    endp = str + len;
+
+    /* Move the front and back pointers to address the first non-whitespace
+     * characters from each end.
+     */
+    while (isspace((unsigned char) *frontp)) {
+        ++frontp;
+    }
+    if (endp != frontp) {
+        while (isspace((unsigned char) *(--endp)) && endp != frontp) { }
+    }
+
+    if (frontp != str && endp == frontp)
+        *str = '\0';
+    else if (str + len - 1 != endp)
+        *(endp + 1) = '\0';
+
+    /* Shift the string so that it starts at str so that if it's dynamically
+     * allocated, we can still free it on the returned pointer.  Note the reuse
+     * of endp to mean the front of the string buffer now.
+     */
+    endp = str;
+    if (frontp != str) {
+        while (*frontp) {
+            *endp++ = *frontp++;
+        }
+        *endp = '\0';
+    }
+
+    return str;
+}
 
 void
 ini_strip_quotes(ini_t ini)
@@ -1080,8 +1195,10 @@ ini_section_set_string(ini_section_t self, const char *name, const char *val)
 
     if ((strlen(val) + 1) <= sizeof(ent->data))
         memcpy(ent->data, val, strlen(val) + 1);
-    else
-        memcpy(ent->data, val, sizeof(ent->data));
+    else {
+        memcpy(ent->data, val, sizeof(ent->data) - 1);
+        ent->data[sizeof(ent->data) - 1] = '\0';
+    }
 #ifdef _WIN32 /* Make sure the string is converted from UTF-8 rather than a legacy codepage */
     mbstoc16s(ent->wdata, ent->data, sizeof_w(ent->wdata));
 #else
@@ -1102,7 +1219,8 @@ ini_section_set_wstring(ini_section_t self, const char *name, wchar_t *val)
     if (ent == NULL)
         ent = create_entry(section, name);
 
-    memcpy(ent->wdata, val, sizeof_w(ent->wdata));
+    wcsncpy(ent->wdata, val, sizeof_w(ent->wdata) - 1);
+    ent->wdata[sizeof_w(ent->wdata) - 1] = L'\0';
 #ifdef _WIN32 /* Make sure the string is converted to UTF-8 rather than a legacy codepage */
     c16stombs(ent->data, ent->wdata, sizeof(ent->data));
 #else

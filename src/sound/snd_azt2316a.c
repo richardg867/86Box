@@ -166,6 +166,7 @@
 #include <86box/snd_sb.h>
 #include <86box/plat_unused.h>
 #include <86box/log.h>
+#include <86box/filters.h>
 
 #ifdef ENABLE_AZTECH_LOG
 int aztech_do_log = ENABLE_AZTECH_LOG;
@@ -204,6 +205,8 @@ static uint16_t azt2316a_wss_addr[4] = {0x530, 0x604, 0xe80, 0xf40};
 
 static double aztpr16_vols_5bits[32];
 
+static double azt2316a_input_gain_vols_4bits[16];
+
 typedef struct azt2316a_t {
     int type;
 
@@ -233,6 +236,9 @@ typedef struct azt2316a_t {
     mpu_t   *mpu;
 
     sb_t *sb;
+
+    void *src_wss;
+    void *line_mon; /* the mixers playing the line in */
 
     void * log; /* New logging system */
 } azt2316a_t;
@@ -283,6 +289,20 @@ azt1605_filter_opl(void *priv, double *out_l, double *out_r)
     azt2316a_t *azt2316a = (azt2316a_t *) priv;
 
     ad1848_filter_channel((void *) &azt2316a->ad1848, AD1848_AUX2, out_l, out_r);
+}
+
+/* Line In into the output mix, following the mixer CD audio follows: in WSS
+   mode the codec input the line jack is wired to (see line_reg), in SB mode
+   the SB Pro mixer's line volume (2Eh) and master. */
+static void
+azt2316a_line_gain(void *priv, double *l, double *r)
+{
+    const azt2316a_t *azt2316a = (const azt2316a_t *) priv;
+
+    if (azt2316a->cur_mode)
+        ad1848_line_gain((void *) &azt2316a->ad1848, l, r);
+    else
+        sb_line_gain_sbpro(azt2316a->sb, l, r);
 }
 
 static uint8_t
@@ -1434,6 +1454,179 @@ aztpr16_wss_mode(uint8_t mode, void *priv)
 
 }
 
+#define AZT2316A_RECORD_CLAMP(x) (((x) < -32768) ? -32768 : (((x) > 32767) ? 32767 : (x)))
+
+/* filter when freq < capture rate */
+#define AZT2316A_RECORD_ANTIALIAS 1
+
+/* nyquist anti alias */
+#define AZT2316A_RECORD_AA_NYQ 0.9
+
+/* audio filter called on filter rate change */
+static void
+azt2316a_record_aa_design(ad1848_t *ad1848, int out_rate, int in_rate)
+{
+    const double fc    = (AZT2316A_RECORD_AA_NYQ * 0.5) * ((double) out_rate);
+    const double w0    = (2.0 * M_PI * fc) / ((double) in_rate);
+    const double cw    = cos(w0);
+    const double sw    = sin(w0);
+    const double alpha = sw / (2.0 * 0.70710678118654752);
+    const double a0    = 1.0 + alpha;
+
+    ad1848->record_aa_b0_mic = ((1.0 - cw) / 2.0) / a0;
+    ad1848->record_aa_b1_mic = (1.0 - cw) / a0;
+    ad1848->record_aa_b2_mic = ad1848->record_aa_b0_mic;
+    ad1848->record_aa_a1_mic = (-2.0 * cw) / a0;
+    ad1848->record_aa_a2_mic = (1.0 - alpha) / a0;
+}
+
+static double
+azt2316a_record_aa_step(ad1848_t *ad1848, int ch, double x)
+{
+    const double y = (ad1848->record_aa_b0_mic * x) + ad1848->record_aa_z1_mic[ch];
+
+    ad1848->record_aa_z1_mic[ch] = (ad1848->record_aa_b1_mic * x) - (ad1848->record_aa_a1_mic * y)
+                                + ad1848->record_aa_z2_mic[ch];
+    ad1848->record_aa_z2_mic[ch] = (ad1848->record_aa_b2_mic * x) - (ad1848->record_aa_a2_mic * y);
+
+    return y;
+}
+
+static void
+azt2316a_put_buffer(int16_t *host, int16_t *line, int len, void *priv)
+{
+    azt2316a_t *azt2316a = (azt2316a_t *) priv;
+
+    /* divisor is rate capture device opened at*/
+    const int cap_rate = sound_backend_input_get_rate();
+    const int denom    = (cap_rate > 0) ? cap_rate : SOUND_FREQ;
+    int rate = 0;
+    if (azt2316a->ad1848.regs[9] & 0x02)
+        rate = azt2316a->ad1848.freq;
+    else
+        rate = azt2316a->sb->dsp.sb_freq;
+
+    int c;
+    int gain_l;
+    int gain_r;
+    int sel_l_mic, sel_l_linel;
+    int sel_r_mic, sel_r_liner;
+    int interp;
+    int filt;
+
+    /* freq is 0 until the guest programs a rate  */
+    if (rate <= 0)
+        return;
+
+    if ((denom != azt2316a->ad1848.record_denom_mic) || (rate != azt2316a->ad1848.record_rate_mic)) {
+        azt2316a->ad1848.record_denom_mic      = denom;
+        azt2316a->ad1848.record_rate_mic       = rate;
+        azt2316a->ad1848.record_phase_mic      = 0;
+        azt2316a->ad1848.record_prev_l_mic     = 0;
+        azt2316a->ad1848.record_prev_r_mic     = 0;
+        azt2316a->ad1848.record_prev_valid_mic = 0;
+
+        azt2316a->ad1848.record_aa_z1_mic[0] = 0.0;
+        azt2316a->ad1848.record_aa_z1_mic[1] = 0.0;
+        azt2316a->ad1848.record_aa_z2_mic[0] = 0.0;
+        azt2316a->ad1848.record_aa_z2_mic[1] = 0.0;
+        azt2316a->ad1848.record_aa_active_mic = 0;
+
+#if AZT2316A_RECORD_ANTIALIAS
+        /* only when decimating */
+        if (rate < denom) {
+            azt2316a_record_aa_design(&azt2316a->ad1848, rate, denom);
+            azt2316a->ad1848.record_aa_active_mic = 1;
+        }
+#endif
+    }
+
+    interp = (rate != denom);
+    filt   = azt2316a->ad1848.record_aa_active_mic;
+
+    if (azt2316a->sb->dsp.sb_subtype == SB_SUBTYPE_CLONE_AZTPR16_0X09) {
+        gain_l = 2;
+        gain_r = 2;
+
+        sel_l_mic   = ((azt2316a->sb->mixer_sbpro.regs[0xca] & 0x01) ? 1 : 0);
+        sel_l_linel = ((azt2316a->sb->mixer_sbpro.regs[0xca] & 0x10) ? 1 : 0);
+
+        sel_r_mic   = ((azt2316a->sb->mixer_sbpro.regs[0xca] & 0x01) ? 1 : 0);
+        sel_r_liner = ((azt2316a->sb->mixer_sbpro.regs[0xca] & 0x10) ? 1 : 0);
+    } else {
+        gain_l = azt2316a->ad1848.regs[0] & 0x0f;
+        gain_r = azt2316a->ad1848.regs[1] & 0x0f;
+
+        sel_l_mic   = (((azt2316a->ad1848.regs[0] & 0xc0) == 0x80) ? 1 : 0);
+        sel_l_linel = (((azt2316a->ad1848.regs[0] & 0xc0) == 0x00) ? 1 : 0);
+
+        sel_r_mic   = (((azt2316a->ad1848.regs[1] & 0xc0) == 0x80) ? 1 : 0);
+        sel_r_liner = (((azt2316a->ad1848.regs[1] & 0xc0) == 0x00) ? 1 : 0);
+    }
+
+    for (c = 0; c < len * 2; c += 2) {
+        const int32_t cap_l = (int32_t) line[c];
+        const int32_t cap_r = (int32_t) line[c + 1];
+
+        /* mic is the host's input, mixed to mono. truncating division for dc symmetry */
+        const int32_t mic = ((int32_t) host[c] + (int32_t) host[c + 1]) / 2;
+
+        int32_t mix_l = (mic * sel_l_mic) + (cap_l * sel_l_linel);
+        int32_t mix_r = (mic * sel_r_mic) + (cap_r * sel_r_liner);
+        int32_t in_l;
+        int32_t in_r;
+
+        /* run on every input frame*/
+        if (filt) {
+            mix_l = (int32_t) lrint(azt2316a_record_aa_step(&azt2316a->ad1848, 0, (double) mix_l));
+            mix_r = (int32_t) lrint(azt2316a_record_aa_step(&azt2316a->ad1848, 1, (double) mix_r));
+        }
+
+        in_l = AZT2316A_RECORD_CLAMP(mix_l * azt2316a_input_gain_vols_4bits[gain_l]);
+        in_r = AZT2316A_RECORD_CLAMP(mix_r * azt2316a_input_gain_vols_4bits[gain_r]);
+
+        /* start new device change with first frame in interpolartor queue */
+        if (!azt2316a->ad1848.record_prev_valid_mic) {
+            azt2316a->ad1848.record_prev_l_mic     = in_l;
+            azt2316a->ad1848.record_prev_r_mic     = in_r;
+            azt2316a->ad1848.record_prev_valid_mic = 1;
+        }
+
+        /* phase ticks this forward, while-loop for new samples so they arent dropped */
+        azt2316a->ad1848.record_phase_mic += rate;
+        while (azt2316a->ad1848.record_phase_mic >= denom) {
+            int32_t out_l;
+            int32_t out_r;
+
+            azt2316a->ad1848.record_phase_mic -= denom; /* denom tracks input frame vs emitted frame , (rate - phase) / rate */
+
+            if (interp) {
+
+                const int32_t num = rate - azt2316a->ad1848.record_phase_mic;
+
+                out_l = azt2316a->ad1848.record_prev_l_mic
+                        + (int32_t) ((((int64_t) (in_l - azt2316a->ad1848.record_prev_l_mic)) * num) / rate);
+                out_r = azt2316a->ad1848.record_prev_r_mic
+                        + (int32_t) ((((int64_t) (in_r - azt2316a->ad1848.record_prev_r_mic)) * num) / rate);
+            } else {
+                out_l = in_l;
+                out_r = in_r;
+            }
+
+            azt2316a->ad1848.record_buffer[azt2316a->ad1848.record_pos_write_mic]                  = (int16_t) out_l;
+            azt2316a->ad1848.record_buffer[(azt2316a->ad1848.record_pos_write_mic + 1) & 0xffff]   = (int16_t) out_r;
+            azt2316a->sb->dsp.record_buffer[azt2316a->sb->dsp.record_pos_write_mic]                = (int16_t) out_l;
+            azt2316a->sb->dsp.record_buffer[(azt2316a->sb->dsp.record_pos_write_mic + 1) & 0xffff] = (int16_t) out_r;
+
+            azt2316a->ad1848.record_pos_write_mic  = (azt2316a->ad1848.record_pos_write_mic + 2) & 0xffff;
+            azt2316a->sb->dsp.record_pos_write_mic = (azt2316a->sb->dsp.record_pos_write_mic +2) & 0xffff;
+        }
+
+        azt2316a->ad1848.record_prev_l_mic = in_l;
+        azt2316a->ad1848.record_prev_r_mic = in_r;
+    }
+}
+
 static void
 azt2316a_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 {
@@ -1441,8 +1634,10 @@ azt2316a_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 
     /* wss part */
     ad1848_update(&azt2316a->ad1848);
-    for (uint16_t c = 0; c < len * 2; c++)
-        buffer[c] += (azt2316a->ad1848.buffer[c] / 2);
+    for (int c = 0; c < len * 2; c += 2) {
+        buffer[c] += (int32_t) (low_fir_ad1848(0, (double) azt2316a->ad1848.buffer[c]));
+        buffer[c + 1] += (int32_t) (low_fir_ad1848(1, (double) azt2316a->ad1848.buffer[c + 1]));
+    }
 
     azt2316a->ad1848.pos = 0;
 }
@@ -1454,6 +1649,16 @@ azt2316a_get_sbpro_buffer(int32_t *buffer, uint16_t len, void *priv)
 
     /* sbprov2 part */
     sb_get_buffer_sbpro(buffer, len, azt2316a->sb);
+}
+
+static void
+azt2316a_add_music_source(azt2316a_t *azt2316a)
+{
+    sb_t *sb = azt2316a->sb;
+
+    sb->src_music = sound_source_add_stream(I_MUSIC, sb_get_music_buffer_sbpro, sb);
+    if (sb->opl.set_clock != NULL)
+        sb->opl.set_clock(sb->opl.priv, sound_source_get_pos_ptr(sb->src_music));
 }
 
 static void *
@@ -1851,6 +2056,10 @@ azt_init(const device_t *info)
         ad1848_set_cd_audio_channel(&azt2316a->ad1848, AD1848_LINE_IN);
     else
         ad1848_set_cd_audio_channel(&azt2316a->ad1848, AD1848_AUX1);
+    /* The line jack takes the codec input CD audio and the FM (AUX2) leave:
+       AUX1 where CD has the CS4231's line input, else that line input (the
+       AD1848's and CS4248's line pins only reach the ADC). */
+    azt2316a->ad1848.line_reg = (azt2316a->ad1848.cd_vol_reg == AD1848_LINE_IN) ? AD1848_AUX1 : AD1848_LINE_IN;
 
     ad1848_setirq(&azt2316a->ad1848, azt2316a->cur_wss_irq);
     ad1848_setdma(&azt2316a->ad1848, azt2316a->cur_wss_dma);
@@ -1896,18 +2105,26 @@ azt_init(const device_t *info)
     io_sethandler(azt2316a->cur_addr + 4, 0x0002, sb_ct1345_mixer_read, NULL, NULL, sb_ct1345_mixer_write, NULL, NULL, azt2316a->sb);
 
     azt2316a_create_config_word(azt2316a);
-    sound_add_handler(azt2316a_get_buffer, azt2316a);
-    sound_add_handler(azt2316a_get_sbpro_buffer, azt2316a);
+    azt2316a->src_wss        = sound_source_add_stream(I_NORMAL, azt2316a_get_buffer, azt2316a);
+    sound_source_set_label(azt2316a->src_wss, "WSS");
+    azt2316a->ad1848.clock   = sound_source_get_pos_ptr(azt2316a->src_wss);
+    ad1848_set_source(&azt2316a->ad1848, azt2316a->src_wss);
+    azt2316a->sb->src_snd    = sound_source_add_stream(I_NORMAL, azt2316a_get_sbpro_buffer, azt2316a);
+    sound_source_set_label(azt2316a->sb->src_snd, "Sound Blaster");
+    azt2316a->sb->dsp.clock  = sound_source_get_pos_ptr(azt2316a->sb->src_snd);
+    sound_in_add_split_handler(azt2316a_put_buffer, azt2316a);
+    sound_in_start_input();
+    azt2316a->line_mon = sound_line_monitor_add(azt2316a_line_gain, azt2316a);
 
     if ((azt2316a->type == SB_SUBTYPE_CLONE_AZT2316A_0X11) || (azt2316a->type == SB_SUBTYPE_CLONE_AZT2316R_0X12)) {
         if (azt2316a->sb->opl_enabled)
-            music_add_handler(sb_get_music_buffer_sbpro, azt2316a->sb);
+            azt2316a_add_music_source(azt2316a);
     }
     else {
         if (azt2316a->sb->opl_enabled) {
             azt2316a->sb->opl_mixer = azt2316a;
             azt2316a->sb->opl_mix = azt1605_filter_opl;
-            music_add_handler(sb_get_music_buffer_sbpro, azt2316a->sb);
+            azt2316a_add_music_source(azt2316a);
         }
     }
 
@@ -1967,7 +2184,8 @@ azt_init(const device_t *info)
             if (c & 0x10)
                 attenuation -= 24.0;
 
-            attenuation = pow(10, attenuation / 10);
+            /* dB of amplitude: +12 to -34.5 dB in 1.5 dB steps */
+            attenuation = pow(10, attenuation / 20);
 
             aztpr16_vols_5bits[c] = (attenuation * 65536);
         }
@@ -2027,7 +2245,8 @@ azt_init(const device_t *info)
             if (c & 0x10)
                 attenuation -= 24.0;
 
-            attenuation = pow(10, attenuation / 10);
+            /* dB of amplitude: +12 to -34.5 dB in 1.5 dB steps */
+            attenuation = pow(10, attenuation / 20);
 
             aztpr16_vols_5bits[c] = (attenuation * 65536);
         }
@@ -2045,6 +2264,30 @@ azt_init(const device_t *info)
             azt2316a->ad1848.regs[12] |= 0x40;
         /* WDM drivers also expect reading port WSSBase+1 without writing an index value to return 0xFF */
         azt2316a->ad1848.regs[0] = 0xff;
+    }
+
+    double attenuation;
+    for (uint8_t c = 0; c < 16; c++) {
+        attenuation = 0.0;
+        if (c & 0x01)
+            attenuation += 1.5;
+        if (c & 0x02)
+            attenuation += 3.0;
+        if (c & 0x04)
+            attenuation += 6.0;
+        if (c & 0x08)
+            attenuation += 12.0;
+
+        /* dB of amplitude, kept as a fraction: truncated, 0 to 3 dB would all give 1 */
+        attenuation = pow(10, attenuation / 20);
+
+        azt2316a_input_gain_vols_4bits[c] = attenuation;
+    }
+
+    /* AZT2316A/2316R lack a lowpass filter */
+    if ((azt2316a->type == SB_SUBTYPE_CLONE_AZT2316R_0X12) || (azt2316a->type == SB_SUBTYPE_CLONE_AZT2316A_0X11)) {
+        azt2316a->sb->mixer_quirks = QUIRK_NOFILTER;
+        azt2316a->sb->mixer_sbpro.output_filter = azt2316a->sb->mixer_sbpro.input_filter = 0;
     }
 
     return azt2316a;
@@ -2082,6 +2325,8 @@ azt_close(void *priv)
         }
     }
 
+    sound_source_remove(azt2316a->src_wss);
+    sound_line_monitor_remove(azt2316a->line_mon);
     sb_close(azt2316a->sb);
 
     free(azt2316a->mpu);
@@ -2340,7 +2585,7 @@ static const device_config_t azt2316r_config[] = {
 const device_t azt2316r_device = {
     .name          = "Aztech Sound Galaxy Pro 16 II",
     .internal_name = "azt2316r",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = SB_SUBTYPE_CLONE_AZT2316R_0X12,
     .init          = azt_init,
     .close         = azt_close,
@@ -2355,7 +2600,7 @@ const device_t azt2316r_device = {
 const device_t azt2316a_device = {
     .name          = "Aztech Sound Galaxy Pro 16 AB",
     .internal_name = "azt2316a",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = SB_SUBTYPE_CLONE_AZT2316A_0X11,
     .init          = azt_init,
     .close         = azt_close,
@@ -2370,7 +2615,7 @@ const device_t azt2316a_device = {
 const device_t azt1605_device = {
     .name          = "Aztech Sound Galaxy Nova 16 Extra",
     .internal_name = "azt1605",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = SB_SUBTYPE_CLONE_AZT1605_0X0C,
     .init          = azt_init,
     .close         = azt_close,
@@ -2385,7 +2630,7 @@ const device_t azt1605_device = {
 const device_t aztpr16_device = {
     .name          = "Aztech Sound Galaxy Pro 16",
     .internal_name = "aztpr16",
-    .flags         = DEVICE_ISA16,
+    .flags         = DEVICE_ISA16 | DEVICE_AUDIO_IN,
     .local         = SB_SUBTYPE_CLONE_AZTPR16_0X09,
     .init          = azt_init,
     .close         = azt_close,

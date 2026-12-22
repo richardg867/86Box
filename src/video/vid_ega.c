@@ -11,9 +11,11 @@
  *
  * Authors: Sarah Walker, <https://pcem-emulator.co.uk/>
  *          Miran Grca, <mgrca8@gmail.com>
+ *          Jasmine Iwanek, <jriwanek@gmail.com>
  *
  *          Copyright 2008-2019 Sarah Walker.
  *          Copyright 2016-2019 Miran Grca.
+ *          Copyright 2026      Jasmine Iwanek.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -30,9 +32,72 @@
 #include <86box/mem.h>
 #include <86box/rom.h>
 #include <86box/device.h>
+#include <86box/machine.h>
 #include <86box/video.h>
+#include <86box/mouse.h>
 #include <86box/vid_ati_eeprom.h>
 #include <86box/vid_ega.h>
+#include <86box/plat_unused.h>
+
+#define EGA_VDBL(e) ((e)->vres && !disable_doubling)
+
+/* Light pen state, set by the "EGA lightpen" mouse device. */
+bool   ega_lightpen_enabled = false;
+float ega_luma_threshold   = 0.125f;
+
+/* Average luminance of the 5x5 area around (x, y) in the rendered frame. */
+static float
+ega_sample_luma(bitmap_t *buf, int x, int y)
+{
+    float total = 0.0f;
+
+    for (int ky = -2; ky <= 2; ky++) {
+        for (int kx = -2; kx <= 2; kx++) {
+            uint32_t px = buf->line[((uint32_t) (y + ky)) & 2047][((uint32_t) (x + kx)) & 2047];
+            float    r  = ((px >> 16) & 0xff) / 255.0f;
+            float    g  = ((px >> 8) & 0xff) / 255.0f;
+            float    b  = (px & 0xff) / 255.0f;
+
+            total += (r * 0.3f) + (g * 0.4f) + (b * 0.7f);
+        }
+    }
+
+    return total / 25.0f;
+}
+
+/* Pen position in render buffer coordinates, using the same window geometry
+   that ega_doblit() hands to video_blit_memtoscreen_monitor(). */
+static int
+ega_lightpen_pos(ega_t *ega, int *bx, int *by)
+{
+    double abs_x = 0.0;
+    double abs_y = 0.0;
+    int    unscaled_overscan_y;
+    int    y_add;
+    int    x_add;
+    int    y_start;
+    int    x_start;
+
+    if (!ega_lightpen_enabled || !mouse_tablet_in_proximity || (mouse_get_input_monitor() != ega->monitor))
+        return 0;
+
+    mouse_get_abs_coords(&abs_x, &abs_y);
+
+    unscaled_overscan_y = EGA_VDBL(ega) ? ega->monitor->mon_overscan_y >> 1 : ega->monitor->mon_overscan_y;
+    y_add               = enable_overscan ? unscaled_overscan_y : 0;
+    x_add               = enable_overscan ? ega->monitor->mon_overscan_x : 0;
+    y_start             = enable_overscan ? 0 : (unscaled_overscan_y >> 1);
+    x_start             = enable_overscan ? 0 : (ega->monitor->mon_overscan_x >> 1);
+    if (EGA_VDBL(ega)) {
+        y_add <<= 1;
+        y_start <<= 1;
+    }
+
+    *bx = x_start + (int) (abs_x * (ega->monitor->mon_xsize + x_add - 1));
+    *by = y_start + (int) (abs_y * (ega->monitor->mon_ysize + y_add - 1));
+
+    return 1;
+}
 
 void ega_doblit(int wx, int wy, ega_t *ega);
 
@@ -49,7 +114,6 @@ static int             active             = 0;
 uint32_t               pallook16[256];
 uint32_t               pallook64[256];
 static int             ega_type           = EGA_TYPE_IBM;
-static int             old_overscan_color = 0;
 
 /* 3C2 controls default mode on EGA. On VGA, it determines monitor type (mono or colour):
     7=CGA mode (200 lines), 9=EGA mode (350 lines), 8=EGA mode (200 lines). */
@@ -58,6 +122,36 @@ int egaswitches     = 9;
 int update_overscan = 0;
 
 uint8_t ega_in(uint16_t addr, void *priv);
+
+static int
+ega_secondary_switches(int primary_type, int monitor_type)
+{
+    const int selected = monitor_type & 0x0f;
+
+    if (primary_type == VIDEO_FLAG_TYPE_MDA) {
+        /* Monochrome primary, EGA secondary: 40-column, 80-column,
+           enhanced emulation, and enhanced high-resolution respectively. */
+        switch (selected) {
+            case 6:
+            case 7:
+            case 8:
+            case 9:
+                return selected - 6;
+            default:
+                pclog("EGA: monochrome primary requires a color EGA monitor; using enhanced color\n");
+                return 3;
+        }
+    }
+
+    if (primary_type == VIDEO_FLAG_TYPE_CGA) {
+        /* The system's CGA switch setting selects 80-column mode. */
+        if (selected != 0x0b)
+            pclog("EGA: color primary requires a monochrome EGA monitor; using white monochrome\n");
+        return 5;
+    }
+
+    return selected;
+}
 
 void
 ega_out(uint16_t addr, uint8_t val, void *priv)
@@ -69,6 +163,10 @@ ega_out(uint16_t addr, uint8_t val, void *priv)
     int     atype    = ega->actual_type;
     uint8_t gdcmask  = (ega_type == EGA_SUPEREGA) ? 0xff : 0x0f;
     uint8_t crtcmask = (atype == EGA_SUPEREGA) ? 0xff : 0x1f;
+
+    if (atype == EGA_IBM && ega->monitor != video_primary_monitor &&
+        !(ega->miscout & 1) && ((addr & 0xfff0) == 0x3d0))
+        return;
 
     if (((((addr & 0xfff0) == 0x3d0) || ((addr & 0xfff0) == 0x2d0)) || (((addr & 0xfff0) == 0x3b0) || ((addr & 0xfff0) == 0x2b0))) && !(ega->miscout & 1))
         addr ^= 0x60;
@@ -92,6 +190,18 @@ ega_out(uint16_t addr, uint8_t val, void *priv)
             }
             break;
 
+        case 0x2db:
+        case 0x3db: /* Clear light pen latch */
+            ega->status &= ~2;
+            break;
+        case 0x2dc:
+        case 0x3dc: /* Preset light pen latch */
+            if (!(ega->status & 2)) {
+                ega->status |= 2;
+                ega->light_pen = (ega->memaddr >> 2) & 0xffff;
+            }
+            break;
+
         case 0x2c0:
         case 0x3c0:
         case 0x2c1:
@@ -107,12 +217,12 @@ ega_out(uint16_t addr, uint8_t val, void *priv)
                 }
             } else {
                 if ((ega->attraddr == 0x13) && (ega->attrregs[0x13] != val))
-                    ega->fullchange = changeframecount;
+                    ega->fullchange = ega->monitor->mon_changeframecount;
                 uint8_t aidx        = ega->attraddr & 31;
                 o                   = ega->attrregs[aidx];
                 ega->attrregs[aidx] = val;
                 if (ega->attraddr < 16)
-                    ega->fullchange = changeframecount;
+                    ega->fullchange = ega->monitor->mon_changeframecount;
                 int is_attr14 = ega->chipset && (ega->attraddr == 0x14);
                 if ((ega->attraddr == 0x10) || is_attr14 || (ega->attraddr < 0x10)) {
                     for (uint8_t c = 0; c < 16; c++) {
@@ -124,7 +234,7 @@ ega_out(uint16_t addr, uint8_t val, void *priv)
                         } else
                             ega->egapal[c] = ega->attrregs[c] & 0x3f;
                     }
-                    ega->fullchange = changeframecount;
+                    ega->fullchange = ega->monitor->mon_changeframecount;
                 }
                 /* Recalculate timings on change of attribute register 0x11
                    (overscan border color) too. */
@@ -316,7 +426,7 @@ ega_out(uint16_t addr, uint8_t val, void *priv)
                         ega->memaddr_latch   = ((ega->crtc[0xc] << 8) | ega->crtc[0xd]) +
                                           ((ega->crtc[8] & 0x60) >> 5);
                     } else {
-                        ega->fullchange = changeframecount;
+                        ega->fullchange = ega->monitor->mon_changeframecount;
                         ega_recalctimings(ega);
                     }
                 }
@@ -339,6 +449,10 @@ ega_in(uint16_t addr, void *priv)
     int     atype    = ega->actual_type;
     uint8_t gdcmask  = (atype == EGA_SUPEREGA) ? 0xff : 0x0f;
     uint8_t crtcmask = (atype == EGA_SUPEREGA) ? 0xff : 0x1f;
+
+    if (atype == EGA_IBM && ega->monitor != video_primary_monitor &&
+        !(ega->miscout & 1) && ((addr & 0xfff0) == 0x3d0))
+        return 0xff;
 
     if (((((addr & 0xfff0) == 0x3d0) || ((addr & 0xfff0) == 0x2d0)) || (((addr & 0xfff0) == 0x3b0) || ((addr & 0xfff0) == 0x2b0))) && !(ega->miscout & 1))
         addr ^= 0x60;
@@ -501,6 +615,18 @@ ega_in(uint16_t addr, void *priv)
                     break;
             }
             break;
+        case 0x2db:
+        case 0x3db: /* Clear light pen latch */
+            ega->status &= ~2;
+            break;
+        case 0x2dc:
+        case 0x3dc: /* Preset light pen latch */
+            if (!(ega->status & 2)) {
+                ega->status |= 2;
+                ega->light_pen = (ega->memaddr >> 2) & 0xffff;
+            }
+            break;
+
         case 0x2da:
         case 0x3da:
             ega->attrff = 0;
@@ -529,6 +655,9 @@ ega_in(uint16_t addr, void *priv)
                 ega->status ^= 0x30; /* Fools IBM EGA video BIOS self-test. */
                 ret = ega->status;
             }
+            /* Bit 1 = light pen latch set (kept in ega->status), bit 2 = pen
+               switch open (reads 0 while the pen button is pressed). */
+            ret = (ret & ~4) | ((!ega_lightpen_enabled || !tablet_get_buttons_ex()) ? 4 : 0);
             break;
         case 0x7c6:
             ret = 0xfd; /* EGA mode supported. */
@@ -592,6 +721,8 @@ ega_recalctimings(ega_t *ega)
     if (ega->crtc[9] & 0x40)
         ega->split |= 0x200;
     ega->split++;
+
+    ega->doubling_disabled = disable_doubling;
 
     ega->hdisp = ega->crtc[1];
     ega->hdisp++;
@@ -691,23 +822,23 @@ ega_recalctimings(ega_t *ega)
         }
     }
 
-    overscan_y = (ega->rowcount + 1) << 1;
+    ega->monitor->mon_overscan_y = (ega->rowcount + 1) << 1;
 
-    if (overscan_y < 16)
-        overscan_y = 16;
+    if (ega->monitor->mon_overscan_y < 16)
+        ega->monitor->mon_overscan_y = 16;
 
-    overscan_x = (ega->seqregs[1] & 1) ? 16 : 18;
+    ega->monitor->mon_overscan_x = (ega->seqregs[1] & 1) ? 16 : 18;
 
-    if (ega->vres)
-        overscan_y <<= 1;
+    if (EGA_VDBL(ega))
+        ega->monitor->mon_overscan_y <<= 1;
 
     if (ega->seqregs[1] & 8)
-        overscan_x <<= 1;
+        ega->monitor->mon_overscan_x <<= 1;
 
-    ega->y_add = (overscan_y >> 1);
-    ega->x_add = (overscan_x >> 1) - ega->scrollcache;
+    ega->y_add = (ega->monitor->mon_overscan_y >> 1);
+    ega->x_add = (ega->monitor->mon_overscan_x >> 1) - ega->scrollcache;
 
-    if (ega->vres)
+    if (EGA_VDBL(ega))
         ega->y_add >>= 1;
 
     if (ega->seqregs[1] & 8) {
@@ -843,6 +974,19 @@ ega_dot_poll(void *priv)
     }
 }
 
+/* With doubling disabled, only the first scanline of each group repeated by the
+   line doubling bit (and by the row scan counter in graphics modes) is drawn. */
+static int
+ega_skip_repeated_line(ega_t *ega)
+{
+    const int text = !(ega->gdcreg[6] & 1) && !(ega->attrregs[0x10] & 1);
+
+    if (!disable_doubling || (ega->vc == 0) || ega->interlace)
+        return 0;
+
+    return ega->linecountff || (!text && (ega->scanline != 0));
+}
+
 void
 ega_poll(void *priv)
 {
@@ -850,6 +994,7 @@ ega_poll(void *priv)
     int      old_ma;
     int      wx = 640;
     int      wy = 350;
+    int      skip = 0;
 
     if (!ega->linepos) {
         timer_advance_u64(&ega->timer, ega->dispofftime);
@@ -862,38 +1007,61 @@ ega_poll(void *priv)
             ega->memaddr &= ega->vrammask;
             if (ega->firstline == 2000) {
                 ega->firstline = ega->displine;
-                video_wait_for_buffer();
+                video_wait_for_buffer_monitor(ega->monitor);
             }
 
             old_ma = ega->memaddr;
-            ega->displine *= ega->vres + 1;
-            ega->y_add *= ega->vres + 1;
-            for (int y = 0; y <= ega->vres; y++) {
-                /* Render scanline */
-                ega->render(ega);
+            skip   = ega_skip_repeated_line(ega);
+            if (!skip) {
+                ega->displine *= EGA_VDBL(ega) + 1;
+                ega->y_add *= EGA_VDBL(ega) + 1;
+                for (int y = 0; y <= EGA_VDBL(ega); y++) {
+                    /* Render scanline */
+                    ega->render(ega);
 
-                /* Render overscan */
-                ega->x_add = (overscan_x >> 1);
-                ega_render_overscan_left(ega);
-                ega_render_overscan_right(ega);
-                ega->x_add = (overscan_x >> 1) - ega->scrollcache;
+                    /* Light pen: remember the character cell under the pen. */
+                    if (!ega->lp_latch_found && ega_lightpen_enabled) {
+                        int lpx;
+                        int lpy;
 
-                if (y != ega->vres) {
-                    ega->memaddr = old_ma;
-                    ega->displine++;
+                        if (ega_lightpen_pos(ega, &lpx, &lpy) && (lpy == (ega->displine + ega->y_add))
+                            && (lpx >= ega->x_add) && (lpx < (ega->x_add + ega->hdisp))) {
+                            int dots = (ega->seqregs[1] & 1) ? 8 : 9;
+
+                            if (ega->seqregs[1] & 8)
+                                dots <<= 1;
+                            ega->lp_latch_found      = 1;
+                            ega->lp_latch_found_x    = lpx;
+                            ega->lp_latch_found_y    = lpy;
+                            ega->lp_latch_found_memaddr = (uint16_t) (((old_ma >> 2) + ((lpx - ega->x_add) / dots)) & 0xffff);
+                        }
+                    }
+
+                    /* Render overscan */
+                    ega->x_add = (ega->monitor->mon_overscan_x >> 1);
+                    ega_render_overscan_left(ega);
+                    ega_render_overscan_right(ega);
+                    ega->x_add = (ega->monitor->mon_overscan_x >> 1) - ega->scrollcache;
+
+                    if (y != EGA_VDBL(ega)) {
+                        ega->memaddr = old_ma;
+                        ega->displine++;
+                    }
                 }
-            }
-            ega->displine /= ega->vres + 1;
-            ega->y_add /= ega->vres + 1;
+                ega->displine /= EGA_VDBL(ega) + 1;
+                ega->y_add /= EGA_VDBL(ega) + 1;
 
-            if (ega->lastline < ega->displine)
-                ega->lastline = ega->displine;
+                if (ega->lastline < ega->displine)
+                    ega->lastline = ega->displine;
+            }
         }
 
-        video_lightpen_check_trigger_strobe(8, ega->displine, 0, ega->firstline, (1. / (ega->dot_clock / (cpuclock * (double) (1ULL << 32)))) * ((ega->seqregs[1] & 1) ? 8.0 : 9.0), 0);
-        ega->displine++;
-        if (ega->interlace)
+        video_lightpen_check_trigger_strobe(8, ega->displine, 0, ega->firstline, (1. / (ega->dot_clock / (cpuclock * (double) (1ULL << 32)))) * ((ega->seqregs[1] & 1) ? 8.0 : 9.0), ega->monitor);
+        if (!skip) {
             ega->displine++;
+            if (ega->interlace)
+                ega->displine++;
+        }
         if ((ega->status & 8) && ((ega->displine & 15) == (ega->crtc[0x11] & 15)) && ega->vslines)
             ega->status &= ~8;
         ega->vslines++;
@@ -911,7 +1079,7 @@ ega_poll(void *priv)
         }
     } else {
         timer_advance_u64(&ega->timer, ega->dispontime);
-        video_lightpen_hsync();
+        video_lightpen_hsync(ega->monitor);
 
         if (ega->dispon)
             ega->status &= ~1;
@@ -969,6 +1137,8 @@ ega_poll(void *priv)
         }
         if (ega->vc == ega->dispend) {
             ega->dispon = 0;
+            if (ega->doubling_disabled != disable_doubling)
+                ega_recalctimings(ega);
             uint32_t blink_delay = (ega->crtc[11] & 0x60) >> 5;
             if (ega->crtc[10] & 0x20)
                 ega->cursoron = 0;
@@ -992,7 +1162,18 @@ ega_poll(void *priv)
 #endif
 //            x = ega->hdisp;
 
-            video_lightpen_vsync();
+            video_lightpen_vsync(ega->monitor);
+
+            /* Light pen: the frame is rendered, check the light under the pen. */
+            if (ega->lp_latch_found) {
+                if (ega_lightpen_enabled && (mouse_tablet_in_proximity > 0) && !(ega->status & 2)
+                    && (ega_sample_luma(ega->monitor->target_buffer, ega->lp_latch_found_x, ega->lp_latch_found_y) >= ega_luma_threshold)) {
+                    ega->status |= 2;
+                    ega->light_pen = ega->lp_latch_found_memaddr;
+                }
+                ega->lp_latch_found = 0;
+            }
+
             if (ega->interlace && !ega->oddeven)
                 ega->lastline++;
             if (ega->interlace && ega->oddeven)
@@ -1000,7 +1181,7 @@ ega_poll(void *priv)
 
             wx = ega->hdisp;
 
-            if (ega->vres) {
+            if (EGA_VDBL(ega)) {
                 wy = (ega->lastline - ega->firstline) << 1;
                 if ((ega->actual_type == EGA_SUPEREGA) && (ega->crtc[0xf9] & 0x02))
                     wy >>= 1;
@@ -1022,7 +1203,7 @@ ega_poll(void *priv)
 
             ega->oddeven ^= 1;
 
-            changeframecount = ega->interlace ? 3 : 2;
+            ega->monitor->mon_changeframecount = ega->interlace ? 3 : 2;
             ega->vslines     = 0;
 
             if (ega->interlace && ega->oddeven)
@@ -1051,7 +1232,7 @@ ega_poll(void *priv)
             if (ega->seqregs[1] & 8)
                 ega->scrollcache <<= 1;
 
-            ega->x_add = (overscan_x >> 1) - ega->scrollcache;
+            ega->x_add = (ega->monitor->mon_overscan_x >> 1) - ega->scrollcache;
 
             ega->linecountff = 0;
         }
@@ -1063,16 +1244,16 @@ ega_poll(void *priv)
 void
 ega_doblit(int wx, int wy, ega_t *ega)
 {
-    int       unscaled_overscan_y = ega->vres ? overscan_y >> 1 : overscan_y;
+    int       unscaled_overscan_y = EGA_VDBL(ega) ? ega->monitor->mon_overscan_y >> 1 : ega->monitor->mon_overscan_y;
     int       y_add   = enable_overscan ? unscaled_overscan_y : 0;
-    int       x_add   = enable_overscan ? overscan_x : 0;
+    int       x_add   = enable_overscan ? ega->monitor->mon_overscan_x : 0;
     int       y_start = enable_overscan ? 0 : (unscaled_overscan_y >> 1);
-    int       x_start = enable_overscan ? 0 : (overscan_x >> 1);
+    int       x_start = enable_overscan ? 0 : (ega->monitor->mon_overscan_x >> 1);
     int       bottom  = (unscaled_overscan_y >> 1);
     int       xs_temp;
     int       ys_temp;
 
-    if (ega->vres) {
+    if (EGA_VDBL(ega)) {
         y_add <<= 1;
         y_start <<= 1;
         bottom <<= 1;
@@ -1081,24 +1262,24 @@ ega_doblit(int wx, int wy, ega_t *ega)
     if ((wx <= 0) || (wy <= 0))
         return;
 
-    if (ega->vres)
+    if (EGA_VDBL(ega))
         ega->y_add <<= 1;
 
     xs_temp = wx;
     ys_temp = wy + 1;
-    if (ega->vres)
+    if (EGA_VDBL(ega))
         ys_temp++;
     if (xs_temp < 64)
         xs_temp = 640;
     if (ys_temp < 32)
         ys_temp = 200;
 
-    if ((ega->crtc[0x17] & 0x80) && ((xs_temp != xsize) || (ys_temp != ysize) || video_force_resize_get())) {
+    if ((ega->crtc[0x17] & 0x80) && ((xs_temp != ega->monitor->mon_xsize) || (ys_temp != ega->monitor->mon_ysize) || video_force_resize_get_monitor(ega->monitor))) {
         /* Screen res has changed.. fix up, and let them know. */
-        xsize = xs_temp;
-        ysize = ys_temp;
+        ega->monitor->mon_xsize = xs_temp;
+        ega->monitor->mon_ysize = ys_temp;
 
-        if ((xsize > 1984) || (ysize > 2016)) {
+        if ((ega->monitor->mon_xsize > 1984) || (ega->monitor->mon_ysize > 2016)) {
             /* 2048x2048 is the biggest safe render texture, to account for overscan,
                we suppress overscan starting from x 1984 and y 2016. */
             x_add             = 0;
@@ -1107,32 +1288,32 @@ ega_doblit(int wx, int wy, ega_t *ega)
         } else
             suppress_overscan = 0;
 
-        set_screen_size(xsize + x_add, ysize + y_add);
+        set_screen_size_monitor(ega->monitor->mon_xsize + x_add, ega->monitor->mon_ysize + y_add, ega->monitor);
 
-        if (video_force_resize_get())
-            video_force_resize_set(0);
+        if (video_force_resize_get_monitor(ega->monitor))
+            video_force_resize_set_monitor(0, ega->monitor);
     }
 
     if ((wx >= 160) && ((wy + 1) >= 120)) {
         /* Draw (overscan_size - scroll size) lines of overscan on top and bottom. */
         for (int i = 0; i < ega->y_add; i++) {
-            uint32_t *p = &buffer32->line[i & 0x7ff][0];
+            uint32_t *p = &ega->monitor->target_buffer->line[i & 0x7ff][0];
 
-            for (int j = 0; j < (xsize + x_add); j++)
+            for (int j = 0; j < (ega->monitor->mon_xsize + x_add); j++)
                 p[j] = ega->overscan_color;
         }
 
         for (int i = 0; i < bottom; i++) {
-            uint32_t *p = &buffer32->line[(ysize + ega->y_add + i) & 0x7ff][0];
+            uint32_t *p = &ega->monitor->target_buffer->line[(ega->monitor->mon_ysize + ega->y_add + i) & 0x7ff][0];
 
-            for (int j = 0; j < (xsize + x_add); j++)
+            for (int j = 0; j < (ega->monitor->mon_xsize + x_add); j++)
                 p[j] = ega->overscan_color;
         }
     }
 
-    video_blit_memtoscreen(x_start, y_start, xsize + x_add, ysize + y_add);
+    video_blit_memtoscreen_monitor(x_start, y_start, ega->monitor->mon_xsize + x_add, ega->monitor->mon_ysize + y_add, ega->monitor);
 
-    if (ega->vres)
+    if (EGA_VDBL(ega))
         ega->y_add >>= 1;
 }
 
@@ -1218,7 +1399,7 @@ ega_write(uint32_t addr, uint8_t val, void *priv)
     uint8_t vald;
     int     writemask2 = ega->writemask;
 
-    cycles -= video_timing_write_b;
+    cycles -= video_timing_get(&ega->timing)->write_b;
 
     if (ega->chain2_write)
         writemask2 &= 0x5 << (addr & 1);
@@ -1389,6 +1570,26 @@ ega_write(uint32_t addr, uint8_t val, void *priv)
     }
 }
 
+/* For the memory viewer: the byte ega_read() returns in read mode 0, found
+   without loading the latches or taking wait states. */
+static uint8_t *
+ega_debug_ptr(uint32_t addr, UNUSED(int write), void *priv)
+{
+    ega_t *ega       = (ega_t *) priv;
+    int    readplane = ega->readplane;
+
+    if (ega->chain2_read)
+        readplane = (readplane & 2) | (addr & 1);
+
+    addr = ega_remap_cpu_addr(addr, ega) << 2;
+    if (addr >= ega->vram_limit)
+        return NULL;
+    if ((ega_type == EGA_TYPE_COMPAQ) && (ega->gdcreg[4] & 0x04))
+        return NULL;
+
+    return &ega->vram[addr | readplane];
+}
+
 uint8_t
 ega_read(uint32_t addr, void *priv)
 {
@@ -1399,7 +1600,7 @@ ega_read(uint32_t addr, void *priv)
     uint8_t temp4;
     int     readplane = ega->readplane;
 
-    cycles -= video_timing_read_b;
+    cycles -= video_timing_get(&ega->timing)->read_b;
 
     if (ega->chain2_read)
         readplane = (readplane & 2) | (addr & 1);
@@ -1440,6 +1641,12 @@ ega_read(uint32_t addr, void *priv)
 void
 ega_init(ega_t *ega, int monitor_type, int is_mono)
 {
+    ega->monitor = video_monitor_pending;
+
+    /* For the memory viewer; here, as machines with the card built in map
+       the same handlers. */
+    mem_debug_add(ega_read, ega_write, ega_debug_ptr);
+
     ega->vram     = calloc(1, 0x40000);
     ega->vrammask = 0x3ffff;
 
@@ -1546,8 +1753,6 @@ ega_init(ega_t *ega, int monitor_type, int is_mono)
     ega->vram_limit = 256 * 1024;
     ega->vrammask   = ega->vram_limit - 1;
 
-    old_overscan_color = 0;
-
     /* Color Plane Enable defaults to all four planes enabled. */
     ega->attrregs[0x12] = 0x0f;
     ega->plane_mask     = 0x0f;
@@ -1598,12 +1803,15 @@ static void *
 ega_standalone_init(const device_t *info)
 {
     ega_t *ega = calloc(1, sizeof(ega_t));
+    ega->monitor = video_monitor_pending;
     int    monitor_type;
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_ega);
+    video_inform_card(&ega->timing, &timing_ega,
+                      (info->local == EGA_IBM) ? VIDEO_FLAG_TYPE_SEC : VIDEO_FLAG_TYPE_SPECIAL,
+                      ega->monitor);
 
-    overscan_x = 16;
-    overscan_y = 28;
+    ega->monitor->mon_overscan_x = 16;
+    ega->monitor->mon_overscan_y = 28;
     ega->x_add = 8;
     ega->y_add = 14;
 
@@ -1656,7 +1864,17 @@ ega_standalone_init(const device_t *info)
     }
 
     monitor_type = ega->chipset ? 0x09 : device_get_config_int("monitor_type");
-    ega_init(ega, monitor_type, (monitor_type & 0x0F) == 0x0B);
+    int switches = monitor_type & 0x0f;
+    int is_mono = switches == 0x0b;
+    if (info->local == EGA_IBM && ega->monitor != video_primary_monitor) {
+        const int primary_type = video_get_primary_flags(machine, gfxcard[0]);
+        switches = ega_secondary_switches(primary_type, monitor_type);
+        is_mono = primary_type == VIDEO_FLAG_TYPE_CGA;
+        if (is_mono && (monitor_type & 0x0f) != 0x0b)
+            monitor_type = 0x0b | (DISPLAY_WHITE << 4);
+    }
+    ega_init(ega, monitor_type, is_mono);
+    egaswitches = switches;
 
     ega->vram_limit = device_get_config_int("memory") * 1024;
     ega->vrammask   = ega->vram_limit - 1;
@@ -1723,6 +1941,40 @@ et2000_standalone_available(void)
 {
     return rom_present(BIOS_TSENG_PATH);
 }
+
+static void *
+ega_lightpen_init(UNUSED(const device_t *info))
+{
+    tablet_set_buttons(2);
+    mouse_set_poll_ex(NULL, NULL);
+    ega_luma_threshold   = device_get_config_int("luma_thresh") / 100.0f;
+    ega_lightpen_enabled = 1;
+
+    return (void *) 1;
+}
+
+static void
+ega_lightpen_close(UNUSED(void *priv))
+{
+    ega_lightpen_enabled = false;
+}
+
+static const device_config_t ega_lightpen_config[] = {
+  // clang-format off
+    {
+        .name           = "luma_thresh",
+        .description    = "Luminance threshold (%)",
+        .type           = CONFIG_SPINNER,
+        .default_string = NULL,
+        .default_int    = 12,
+        .file_filter    = NULL,
+        .spinner        = { .min = 0, .max = 100, .step = 1 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+  // clang-format on
+};
 
 static void
 ega_close(void *priv)
@@ -1890,6 +2142,20 @@ const device_t ega_device = {
     .speed_changed = ega_speed_changed,
     .force_redraw  = NULL,
     .config        = ega_ibm_config
+};
+
+const device_t mouse_ega_lightpen_device = {
+    .name          = "EGA lightpen",
+    .internal_name = "ega_lightpen",
+    .flags         = DEVICE_ISA,
+    .local         = 0,
+    .init          = ega_lightpen_init,
+    .close         = ega_lightpen_close,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = ega_lightpen_config
 };
 
 const device_t cpqega_device = {
