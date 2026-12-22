@@ -429,12 +429,17 @@ sigma_text80(sigma_t *sigma)
     cursoraddr &= 0x3fff;
 
 #ifdef USE_CLI
-    if (sigma->scanline == 0)
+    if (sigma->scanline == 0) {
+        if (sigma->vc == 0) {
+            for (int c = 0; c < 16; c++)
+                cli_render_setpal_rgbi(sigma->monitor, cga_ansi_palette[c], sigma->palette[c]);
+        }
         cli_render_cga(sigma->monitor, sigma->vc, sigma->crtc[9] & 0x1f,
                        sigma->crtc[1] << 1, 1,
                        sigma->vram, memaddr, 0xffff, 1,
                        1, !(sigma->sigmamode & MODE_NOBLINK),
                        cursoraddr, CLI_RENDER_CURSOR(sigma->crtc));
+    }
 #endif
 
     /* The Sigma 400 seems to use screen widths stated in words
@@ -493,12 +498,17 @@ sigma_text40(sigma_t *sigma)
     cursoraddr &= 0x3fff;
 
 #ifdef USE_CLI
-    if (sigma->scanline == 0)
+    if (sigma->scanline == 0) {
+        if (sigma->vc == 0) {
+            for (int c = 0; c < 16; c++)
+                cli_render_setpal_rgbi(sigma->monitor, cga_ansi_palette[c], sigma->palette[c]);
+        }
         cli_render_cga(sigma->monitor, sigma->vc, sigma->crtc[9] & 0x1f,
                        sigma->crtc[1] << 1, 1,
                        sigma->vram, memaddr, 0x3fff, 1,
                        1, !(sigma->sigmamode & MODE_NOBLINK),
                        cursoraddr, CLI_RENDER_CURSOR(sigma->crtc));
+    }
 #endif
 
     /* The Sigma 400 seems to use screen widths stated in words

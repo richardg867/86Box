@@ -714,6 +714,11 @@ mind_render(mindset_vid_t *vid)
     if ((vid->dispctrl & 0x5700) == 0x5500) {
         const uint8_t *font = vid->vram + 0x2000;
 
+#ifdef USE_CLI
+        for (int c = 0; c < 16; c++)
+            cli_render_setpal(vid->monitor, cga_ansi_palette[c], vid->palette[!!c]);
+#endif
+
         for (int row = 0; row < 25; row++) {
 #ifdef USE_CLI
             /* The attributes are not displayed. */

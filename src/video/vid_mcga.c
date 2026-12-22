@@ -797,12 +797,18 @@ mcga_render_text(mcga_t *dev, int y)
     const uint16_t cursor = ((dev->crtc[0x0e] << 8) | dev->crtc[0x0f]) & 0x3fff;
 
 #ifdef USE_CLI
-    if (glyph_line == 0)
+    if (glyph_line == 0) {
+        if (row == 0) {
+            for (int c = 0; c < 16; c++)
+                cli_render_setpal(dev->monitor, cga_ansi_palette[c],
+                                  dev->lcd ? dev->lcd_color[(c & 1) * (MCGA_LCD_LEVELS - 1)] : dev->palette[c]);
+        }
         cli_render_cga(dev->monitor, row, height - 1,
                        cols, 1,
                        dev->vram + 0x8000, start + (row * cols), 0x7fff, 1,
                        dev->cga_mode & 0x08, dev->cga_mode & 0x20,
                        cursor, !(dev->crtc[0x0a] & 0x20));
+    }
 #endif
 
     for (int column = 0; column < cols; column++) {

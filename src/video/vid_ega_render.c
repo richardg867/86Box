@@ -148,12 +148,17 @@ ega_render_text(ega_t *ega)
         }
 
 #ifdef USE_CLI
-        if (ega->scanline == 0)
+        if (ega->scanline == 0) {
+            if (ega->vc == 0) {
+                for (int c = 0; c < 16; c++)
+                    cli_render_setpal(ega->monitor, cga_ansi_palette[c], ega->pallook[ega->egapal[c & ega->plane_mask]]);
+            }
             cli_render_cga(ega->monitor, (ega->vc >> !!ega->linedbl) / (ega->rowcount + 1), ega->rowcount,
                     ega->hdisp, charwidth,
                     ega->vram, ega->memaddr, ega->vrammask, 4,
                     ega->crtc[0x17] & 0x80, ega->attrregs[0x10] & 0x08,
                     ega->cursoraddr, !(ega->crtc[0x0a] & 0x20) && ((ega->crtc[0x0b] & 0x1f) >= (ega->crtc[0x0a] & 0x1f)));
+        }
 #endif
 
         for (int x = 0; x < (ega->hdisp + ega->scrollcache); x += charwidth) {

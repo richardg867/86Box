@@ -765,7 +765,7 @@ text_line(incolor_t *dev, uint16_t cursoraddr)
     uint32_t col;
 
 #ifdef USE_CLI
-    if ((dev->displine % 8) == 0) {
+    if (dev->scanline == 0) {
         uint8_t c = dev->crtc[INCOLOR_CRTC_XMODE] & 5;
         if ((c == 0) || (c == 4)) {
             if (dev->crtc[INCOLOR_CRTC_EXCEPT] & INCOLOR_EXCEPT_ALTATTR)
@@ -773,12 +773,18 @@ text_line(incolor_t *dev, uint16_t cursoraddr)
                                dev->vram, dev->memaddr, 0xfff,
                                dev->ctrl & 8, dev->ctrl & INCOLOR_CTRL_BLINK,
                                cursoraddr, !(dev->crtc[0x0a] & 0x20) && ((dev->crtc[0x0b] & 0x1f) >= (dev->crtc[0x0a] & 0x1f)));
-            else
+            else {
+                if (dev->vc == 0) {
+                    for (int i = 0; i < 16; i++)
+                        cli_render_setpal(dev->monitor, cga_ansi_palette[i],
+                                          dev->rgb[(dev->crtc[INCOLOR_CRTC_EXCEPT] & INCOLOR_EXCEPT_PALETTE) ? dev->palette[i] : defpal[i]]);
+                }
                 cli_render_cga(dev->monitor, dev->memaddr / dev->crtc[1], dev->crtc[9] & 0x1f,
                                dev->crtc[1], 1,
                                dev->vram, dev->memaddr, 0xfff, 1,
                                dev->ctrl & 8, dev->ctrl & INCOLOR_CTRL_BLINK,
                                cursoraddr, !(dev->crtc[0x0a] & 0x20) && ((dev->crtc[0x0b] & 0x1f) >= (dev->crtc[0x0a] & 0x1f)));
+            }
         } else
             cli_render_gfx(dev->monitor, "Hercules InColor RAMfont");
     }

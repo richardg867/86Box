@@ -362,12 +362,17 @@ vid_render(pcjr_t *pcjr, int line, int ho_s, int ho_d)
 #ifdef USE_CLI
     if (pcjr->array[0] & 2)
         cli_render_gfx(pcjr->monitor, "PCjr %dx%d");
-    else if (pcjr->scanline == 0)
+    else if (pcjr->scanline == 0) {
+        if (pcjr->vc == 0) {
+            for (int c = 0; c < 16; c++)
+                cli_render_setpal_rgbi(pcjr->monitor, cga_ansi_palette[c], pcjr->array[(c & pcjr->array[1] & 0x0f) + 16]);
+        }
         cli_render_cga(pcjr->monitor, pcjr->vc, pcjr->crtc[9] & 0x1f,
                        pcjr->crtc[1], 1,
                        pcjr->vram + offset, pcjr->memaddr, mask, 1,
                        1, pcjr->array[3] & 4,
                        cursoraddr, CLI_RENDER_CURSOR(pcjr->crtc));
+    }
 #endif
 
     switch ((pcjr->array[0] & 0x13) | ((pcjr->array[3] & 0x08) << 5)) {

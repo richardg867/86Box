@@ -541,6 +541,20 @@ v6355_line_graphics640(v6355_t *v6355, uint8_t *pixel)
     }
 }
 
+#ifdef USE_CLI
+static void
+v6355_cli_setpal(v6355_t *v6355)
+{
+    /* The palette registers only take effect on this display type. */
+    for (int c = 0; c < 16; c++) {
+        if (v6355->display_type == V6355_TRUECOLOR)
+            cli_render_setpal(v6355->monitor, cga_ansi_palette[c], v6355->v6355pal[c]);
+        else
+            cli_render_setpal_rgbi(v6355->monitor, cga_ansi_palette[c], c);
+    }
+}
+#endif
+
 static void
 v6355_render(v6355_t *v6355, int line)
 {
@@ -564,6 +578,8 @@ v6355_render(v6355_t *v6355, int line)
     if (v6355->cgamode & 1) {
         /* High-res text */
 #ifdef USE_CLI
+        if ((v6355->sc == 0) && (v6355->vc == 0))
+            v6355_cli_setpal(v6355);
         if (v6355->sc == 0)
             cli_render_cga(v6355->monitor, v6355->vc, 7,
                            width / 8, 1,
@@ -589,6 +605,8 @@ v6355_render(v6355_t *v6355, int line)
     } else if (!(v6355->cgamode & 2)) {
         /* Low-res text */
 #ifdef USE_CLI
+        if ((v6355->sc == 0) && (v6355->vc == 0))
+            v6355_cli_setpal(v6355);
         if (v6355->sc == 0)
             cli_render_cga(v6355->monitor, v6355->vc, 7,
                            width / 16, 1,

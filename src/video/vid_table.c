@@ -475,6 +475,9 @@ video_reset_close(void)
     override_priv     = NULL;
     override_callback = NULL;
     was_reset = 0;
+#ifdef USE_CLI
+    cli_render_resetpal(); /* not all cards set the palette */
+#endif
 }
 
 void

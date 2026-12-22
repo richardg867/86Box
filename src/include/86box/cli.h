@@ -122,6 +122,8 @@ extern void cli_render_monitorexit(void);
 extern int  cli_render_setcolor_none(char *p, uint8_t index, uint8_t is_background);
 extern void cli_render_setcolorlevel(void);
 extern void cli_render_setpal(struct monitor_t *monitor, uint8_t index, uint32_t color);
+extern void cli_render_setpal_rgbi(struct monitor_t *monitor, uint8_t index, uint8_t rgbi);
+extern void cli_render_resetpal(void);
 extern void cli_render_updatescreen(void);
 
 extern void cli_render_process_screenshot(char *path, uint32_t *buf, int start_x, int start_y, int w, int h, int row_len);

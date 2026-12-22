@@ -515,12 +515,17 @@ vid_render_cli(pcjx_video_t *video)
         cli_render_blank(video->monitor);
     else if (graphics || dbcs) /* there is no way to output Japanese text */
         cli_render_gfx(video->monitor, "PCjx %dx%d");
-    else if (video->scanline == 0)
+    else if (video->scanline == 0) {
+        if (video->vc == 0) {
+            for (int c = 0; c < 16; c++)
+                cli_render_setpal_rgbi(video->monitor, cga_ansi_palette[c], video->array[16 + (c & video->array[1] & 15)]);
+        }
         cli_render_cga(video->monitor, video->vc, video->crtc[9] & 0x1f,
                        video->crtc[1], 1,
                        vram, video->memaddr, 0x3fff, 1,
                        1, registers[3] & 2,
                        (video->crtc[15] | (video->crtc[14] << 8)) & 0x3fff, CLI_RENDER_CURSOR(video->crtc));
+    }
 }
 #endif
 

@@ -500,12 +500,17 @@ vid_render(tandy_t *dev, int line, int hos_offs)
 #ifdef USE_CLI
     if ((dev->is_sl2 && SL_EXT(vid)) || (vid->array[3] & 0x18) || ((vid->mode & 0x03) == 0x02))
         cli_render_gfx(vid->monitor, "Tandy 1000 %dx%d");
-    else if (vid->scanline == 0)
+    else if (vid->scanline == 0) {
+        if (vid->vc == 0) {
+            for (int c = 0; c < 16; c++)
+                cli_render_setpal_rgbi(vid->monitor, cga_ansi_palette[c], vid->array[(c & vid->array[1] & 0x0f) + 16]);
+        }
         cli_render_cga(vid->monitor, vid->vc, vid->crtc[9] & 0x1f,
                        vid->crtc[1], 1,
                        vid->vram, vid->memaddr, 0x3fff, 1,
                        1, vid->mode & 0x20,
                        cursoraddr, CLI_RENDER_CURSOR(vid->crtc));
+    }
 #endif
 
     if (dev->is_sl2 && SL_EXT(vid)) { /*640x200x16*/

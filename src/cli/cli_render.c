@@ -681,6 +681,28 @@ cli_render_setpal(monitor_t *monitor, uint8_t index, uint32_t color)
                    index, color, palette_4bit[index], palette_8bit[index]);
 }
 
+void
+cli_render_setpal_rgbi(monitor_t *monitor, uint8_t index, uint8_t rgbi)
+{
+    /* Set a color from the standard CGA palette. */
+    uint32_t color = (rgbi & 8) ? 0x555555 : 0x000000;
+    if (rgbi & 1)
+        color |= 0x0000aa;
+    if (rgbi & 2)
+        color |= ((rgbi & 15) == 6) ? 0x005500 : 0x00aa00; /* account for brown */
+    if (rgbi & 4)
+        color |= 0xaa0000;
+    cli_render_setpal(monitor, index, color);
+}
+
+void
+cli_render_resetpal(void)
+{
+    /* Load standard CGA palette. */
+    for (int i = 0; i < 16; i++)
+        cli_render_setpal_rgbi(NULL, cga_ansi_palette[i], i);
+}
+
 static char *
 cli_render_clearbg(char *p)
 {
@@ -1608,17 +1630,9 @@ no_libsixel:
     }
 
     /* Load standard CGA palette. */
-    for (i = 0; i < 16; i++) {
-        uint32_t color = (i & 8) ? 0x555555 : 0x000000;
-        if (i & 1)
-            color |= 0x0000aa;
-        if (i & 2)
-            color |= (i == 6) ? 0x005500 : 0x00aa00; /* account for brown */
-        if (i & 4)
-            color |= 0xaa0000;
-        palette_24bit[cga_ansi_palette[i]] = ~color; /* force processing */
-        cli_render_setpal(NULL, cga_ansi_palette[i], color);
-    }
+    for (i = 0; i < 16; i++)
+        palette_24bit[i] = 0xffffffff; /* force processing */
+    cli_render_resetpal();
 
     /* Start rendering thread. */
     fifo8_create(&render_data.sideband, 0x1000);
