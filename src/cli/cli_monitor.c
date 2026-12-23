@@ -1082,9 +1082,21 @@ cli_monitor_init(int independent)
 #ifndef _WIN32
     /* Try loading libedit. We don't need libedit on Windows since cmd has
        its own line editing, which is activated when raw input is disabled. */
+#    if defined(RTLD_DEEPBIND) && !defined(__SANITIZE_ADDRESS__)
+    /* GNU readline has the same symbol names, and may already be loaded as a dependency of
+       another library such as FluidSynth. Load libedit in a way that makes it use its own
+       symbols, otherwise it ends up initializing GNU readline instead of itself and crashes. */
+    void *deepbind_handle = dlopen(PATH_LIBEDIT_DLL, RTLD_LAZY | RTLD_LOCAL | RTLD_DEEPBIND);
+    if (!deepbind_handle)
+        deepbind_handle = dlopen(PATH_LIBEDIT_DLL_ALT, RTLD_LAZY | RTLD_LOCAL | RTLD_DEEPBIND);
+#    endif
     libedit_handle = dynld_module(PATH_LIBEDIT_DLL, libedit_imports);
     if (!libedit_handle)
         libedit_handle = dynld_module(PATH_LIBEDIT_DLL_ALT, libedit_imports);
+#    if defined(RTLD_DEEPBIND) && !defined(__SANITIZE_ADDRESS__)
+    if (deepbind_handle)
+        dlclose(deepbind_handle); /* dynld_module holds its own reference */
+#    endif
     if (libedit_handle && readline) {
         if (rl_outstream)
             *rl_outstream = CLI_RENDER_OUTPUT;
