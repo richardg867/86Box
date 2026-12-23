@@ -850,10 +850,11 @@ cli_render_updatepalette(void)
     }
 
     /* The color level may be changed by the input thread at any time. */
-    int new_func = sgr_colors_func != cli_term.setcolor;
+    int (*func)(char *p, uint8_t index, uint8_t is_background) = cli_term.setcolor;
+    int new_func = sgr_colors_func != func;
     if (!changed && !new_func)
         return 0;
-    sgr_colors_func = cli_term.setcolor;
+    sgr_colors_func = func;
 
     /* Generate SGR strings for all colors. */
     for (int i = 0; i < 16; i++) {
@@ -906,6 +907,19 @@ cli_render_clearsgr(char *p)
     sgr.attr   = -1;
     sgr.ul = sgr.intense = sgr.reverse = sgr.blink = sgr.blackout = 0;
     return cli_render_clearbg(p);
+}
+
+static int
+cli_render_isblank(const cli_render_line_t *line, int x)
+{
+    /* Check if this character has nothing other than a black background. */
+    uint8_t chr  = line->framebuffer[x] & 0xff;
+    uint8_t attr = line->framebuffer[x] >> 8;
+    int     none = !chr || (chr == 0x20) || (chr == 0xff);
+    if (render_mode == CLI_RENDER_MDA)
+        return !(attr & 0x77) || (none && ((attr & 0x77) != 0x70) && ((attr & 0x07) != 1));
+    else
+        return none && !cga_ansi_palette[(attr >> 4) & (line->do_blink ? 7 : 15)];
 }
 
 static void
@@ -968,7 +982,13 @@ cli_render_updateline(int y)
         sgr.attr     = -1;
     }
 
+    /* Determine where the blank characters at the end of this line start. */
+    int blank = columns;
+    while ((blank > 0) && cli_render_isblank(line, blank - 1))
+        blank--;
+
     uint8_t sgr_started = 0;
+    int     clear       = full && (columns < cli_term.size_x);
     int     cx          = -1;
 
     for (int x = 0; x < columns; x++) {
@@ -983,8 +1003,6 @@ cli_render_updateline(int y)
             if (!(colors & changed_colors))
                 continue;
         }
-        line->rendered[x] = chr_attr;
-
         /* Output what we have so far if the buffer is almost full. */
         if ((p - buf) > (sizeof(buf) - 256)) {
             fwrite(buf, 1, p - buf, render_output);
@@ -1026,6 +1044,24 @@ cli_render_updateline(int y)
             }
         }
         cx = x + 1;
+
+        /* Clear the rest of the line if it's blank, and that takes up less bandwidth than spaces. */
+        if (x >= blank) {
+            int has_black = (sgr.attr >= 0) && (mda || !sgr.bg) && !sgr.ul && !sgr.reverse && !sgr.blink;
+            int spaces    = 0;
+            for (int i = x; i < columns; i++)
+                spaces += full || (line->framebuffer[i] != line->rendered[i]);
+            if (clear || (spaces > (has_black ? 3 : 16))) {
+                if (!has_black)
+                    p = cli_render_clearsgr(p);
+                APPEND("\033[K");
+                memcpy(&line->rendered[x], &line->framebuffer[x], (columns - x) * sizeof(line->rendered[0]));
+                clear = 0;
+                break;
+            }
+        }
+
+        line->rendered[x] = chr_attr;
 
         /* Set formatting if it's different from the last character's. */
         uint8_t chr  = chr_attr & 0xff;
@@ -1151,7 +1187,7 @@ cli_render_updateline(int y)
     }
 
     /* Clear any leftovers from a wider line. */
-    if (full && (columns < cli_term.size_x)) {
+    if (clear) {
         p = cli_render_clearsgr(p);
         APPEND("\033[K");
     }
