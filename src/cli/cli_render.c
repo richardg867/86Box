@@ -229,6 +229,15 @@ static uint32_t            terminal_colors[16]; /* palette as seen by the termin
 static char                sgr_colors[2][16][24]; /* SGR strings for foreground and background colors */
 static uint8_t             sgr_colors_len[2][16];
 static int (*sgr_colors_func)(char *p, uint8_t index, uint8_t is_background);
+
+/* Formatting currently active on the terminal. This is kept between lines, and
+   always reset at the end of each update. */
+static struct {
+    uint8_t active; /* set if there's anything to reset */
+    uint8_t do_blink, fg, bg, ul, intense, reverse, blink, blackout;
+    char    charset;
+    int     attr; /* last attribute, or -1 if colors must be set again */
+} sgr = { .charset = 'B', .attr = -1 };
 static double              sixel_color_factor[3];
 static int                 png_size = 0, sixel_color_regs = -1;
 static cli_render_png_t   *png_first, *png_current;
@@ -889,6 +898,16 @@ cli_render_clearbg(char *p)
     return p;
 }
 
+static char *
+cli_render_clearsgr(char *p)
+{
+    /* Same as clearbg, but keep track of the formatting being reset. */
+    sgr.active = 1;
+    sgr.attr   = -1;
+    sgr.ul = sgr.intense = sgr.reverse = sgr.blink = sgr.blackout = 0;
+    return cli_render_clearbg(p);
+}
+
 static void
 cli_render_updateline(int y)
 {
@@ -904,8 +923,8 @@ cli_render_updateline(int y)
         if (line->drawn) {
             line->drawn = 0;
             p += sprintf(p, "\033[%dH", y + 1);
-            p = cli_render_clearbg(p);
-            p += sprintf(p, "\033[K\033[0m");
+            p = cli_render_clearsgr(p);
+            APPEND("\033[K");
             fwrite(buf, 1, p - buf, render_output);
             cursor_moved = 1;
         }
@@ -943,18 +962,14 @@ cli_render_updateline(int y)
     line->invalidate = 0;
     line->drawn      = 1;
 
-    /* Start with a fresh state. Formatting is always reset between lines. */
-    uint8_t sgr_started      = 0;
-    uint8_t sgr_blackout     = -1;
-    uint8_t prev_sgr_fg      = 0;
-    uint8_t prev_sgr_bg      = 0;
-    uint8_t prev_sgr_ul      = 0;
-    uint8_t prev_sgr_int     = 0;
-    uint8_t prev_sgr_reverse = 0;
-    uint8_t prev_sgr_blink   = 0;
-    int     prev_attr        = -1;
-    char    in_charset       = 'B';
-    int     cx               = -1;
+    /* Set colors again if the attributes have a different meaning on this line. */
+    if (line->do_blink != sgr.do_blink) {
+        sgr.do_blink = line->do_blink;
+        sgr.attr     = -1;
+    }
+
+    uint8_t sgr_started = 0;
+    int     cx          = -1;
 
     for (int x = 0; x < columns; x++) {
         /* Skip characters which are already on the terminal with the right colors. */
@@ -985,8 +1000,8 @@ cli_render_updateline(int y)
                 p    = cli_render_appendnumber(p, x + 1);
             }
             *p++ = 'H';
-            if (mda)
-                p = cli_render_clearbg(p);
+            if (mda && (sgr.attr < 0))
+                p = cli_render_clearsgr(p);
         } else if (cx != x) {
             int distance = x - cx;
             int move_len = (distance == 1) ? 3 : ((distance >= 100) ? 6 : ((distance >= 10) ? 5 : 4));
@@ -997,7 +1012,7 @@ cli_render_updateline(int y)
             for (int i = cx; i < x; i++) {
                 uint8_t chr     = (mda && !(line->framebuffer[i] & 0x7700)) ? 0 : (line->framebuffer[i] & 0xff);
                 int     chr_len = cli_term.can_utf8 ? cp437_len[chr] : 1;
-                if (((p - start + chr_len) > move_len) || ((line->framebuffer[i] >> 8) != prev_attr) || (!cli_term.can_utf8 && (cp437_fallback[chr][0] != in_charset))) {
+                if (((p - start + chr_len) > move_len) || ((line->framebuffer[i] >> 8) != sgr.attr) || (!cli_term.can_utf8 && (cp437_fallback[chr][0] != sgr.charset))) {
                     /* Move instead. */
                     p = start;
                     APPEND("\033[");
@@ -1015,96 +1030,96 @@ cli_render_updateline(int y)
         /* Set formatting if it's different from the last character's. */
         uint8_t chr  = chr_attr & 0xff;
         uint8_t attr = chr_attr >> 8;
-        if (!mda && (attr != prev_attr)) {
+        if (!mda && (attr != sgr.attr)) {
             /* If blinking is enabled, use the top bit for that instead of bright background. */
             uint8_t sgr_fg    = cga_ansi_palette[attr & 15];
             uint8_t sgr_bg    = cga_ansi_palette[(attr >> 4) & (line->do_blink ? 7 : 15)];
             uint8_t sgr_blink = line->do_blink && (attr & 0x80);
 
             /* Set foreground color. */
-            if ((prev_attr < 0) || (sgr_fg != prev_sgr_fg)) {
+            if ((sgr.attr < 0) || (sgr_fg != sgr.fg)) {
                 APPEND_SGR();
                 p = cli_render_appendcolor(p, sgr_fg, 0);
-                prev_sgr_fg = sgr_fg;
+                sgr.fg = sgr_fg;
             }
 
             /* Set background color. */
-            if ((prev_attr < 0) || (sgr_bg != prev_sgr_bg)) {
+            if ((sgr.attr < 0) || (sgr_bg != sgr.bg)) {
                 APPEND_SGR();
                 p = cli_render_appendcolor(p, sgr_bg, 1);
-                prev_sgr_bg = sgr_bg;
+                sgr.bg = sgr_bg;
             }
 
             /* Set blink. */
-            if (sgr_blink != prev_sgr_blink) {
+            if (sgr_blink != sgr.blink) {
                 APPEND_SGR();
                 if (!sgr_blink)
                     APPEND("25");
                 else
                     *p++ = (cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? '6' : '5';
-                prev_sgr_blink = sgr_blink;
+                sgr.blink = sgr_blink;
             }
         } else if (mda) {
             uint8_t attr77 = attr & 0x77;
             if (!attr77) {
                 /* Create a blank space by discarding all attributes then printing a space. */
-                if (!sgr_blackout) {
+                if (!sgr.blackout && (sgr.ul || sgr.intense || sgr.reverse || sgr.blink)) {
                     APPEND_SGR();
                     APPEND("0;");
-                    p = cli_render_appendcolor(p, 0, 1);
-                    prev_sgr_ul = prev_sgr_int = prev_sgr_blink = prev_sgr_reverse = 0;
+                    p      = cli_render_appendcolor(p, 0, 1);
+                    sgr.ul = sgr.intense = sgr.reverse = sgr.blink = 0;
                 }
-                sgr_blackout = 1;
+                sgr.blackout = 1;
                 chr          = 0;
             } else {
-                sgr_blackout = 0;
+                sgr.blackout = 0;
 
                 /* Set reverse. */
                 uint8_t sgr_reverse = (attr77 == 0x70);
-                if (sgr_reverse != prev_sgr_reverse) {
+                if (sgr_reverse != sgr.reverse) {
                     APPEND_SGR();
                     if (sgr_reverse)
                         APPEND("7");
                     else
                         APPEND("27");
-                    prev_sgr_reverse = sgr_reverse;
+                    sgr.reverse = sgr_reverse;
                 }
 
                 /* Set underline. Cannot co-exist with reverse. */
                 uint8_t sgr_ul = ((attr & 0x07) == 1) && !sgr_reverse;
-                if (sgr_ul != prev_sgr_ul) {
+                if (sgr_ul != sgr.ul) {
                     APPEND_SGR();
                     if (sgr_ul)
                         APPEND("4");
                     else
                         APPEND("24");
-                    prev_sgr_ul = sgr_ul;
+                    sgr.ul = sgr_ul;
                 }
 
                 /* Set blink, if enabled. */
                 uint8_t sgr_blink = (attr & 0x80) && line->do_blink;
-                if (sgr_blink != prev_sgr_blink) {
+                if (sgr_blink != sgr.blink) {
                     APPEND_SGR();
                     if (!sgr_blink)
                         APPEND("25");
                     else
                         *p++ = (cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? '6' : '5';
-                    prev_sgr_blink = sgr_blink;
+                    sgr.blink = sgr_blink;
                 }
 
                 /* Set intense. Cannot co-exist with both reverse and blink simultaneously. */
                 uint8_t sgr_int = (attr & 0x08) && !(sgr_reverse && sgr_blink);
-                if (sgr_int != prev_sgr_int) {
+                if (sgr_int != sgr.intense) {
                     APPEND_SGR();
                     if (sgr_int)
                         APPEND("1");
                     else
                         APPEND("22");
-                    prev_sgr_int = sgr_int;
+                    sgr.intense = sgr_int;
                 }
             }
         }
-        prev_attr = attr;
+        sgr.attr = attr;
 
         /* Finish any SGRs we may have started. */
         if (sgr_started) {
@@ -1118,10 +1133,10 @@ cli_render_updateline(int y)
             p += cp437_len[chr];
         } else {
             /* Switch charsets if required. */
-            if (in_charset != cp437_fallback[chr][0]) {
-                in_charset = cp437_fallback[chr][0];
+            if (sgr.charset != cp437_fallback[chr][0]) {
+                sgr.charset = cp437_fallback[chr][0];
                 APPEND("\033(");
-                *p++ = in_charset;
+                *p++ = sgr.charset;
             }
             *p++ = cp437_fallback[chr][1];
         }
@@ -1135,22 +1150,33 @@ cli_render_updateline(int y)
             line->palette[i] = 0xffffffff;
     }
 
-    /* Go back to the ASCII charset if we switched out of it. */
-    if (in_charset != 'B')
-        APPEND("\033(B");
-
     /* Clear any leftovers from a wider line. */
     if (full && (columns < cli_term.size_x)) {
-        p = cli_render_clearbg(p);
+        p = cli_render_clearsgr(p);
         APPEND("\033[K");
     }
 
-    /* Reset formatting and output rendered line. */
-    APPEND("\033[0m");
+    /* Output rendered line. */
+    sgr.active = 1;
     fwrite(buf, 1, p - buf, render_output);
 
     /* The cursor must be moved back to its place. */
     cursor_moved = 1;
+}
+
+static void
+cli_render_updatetext(void)
+{
+    for (int i = 0; i < CLI_RENDER_MAX_LINES; i++)
+        cli_render_updateline(i);
+
+    /* Reset formatting, and go back to the ASCII charset if we switched out of it. */
+    if (sgr.active) {
+        fputs((sgr.charset != 'B') ? "\033(B\033[0m" : "\033[0m", render_output);
+        sgr.active = sgr.fg = sgr.bg = sgr.ul = sgr.intense = sgr.reverse = sgr.blink = sgr.blackout = 0;
+        sgr.charset = 'B';
+        sgr.attr    = -1;
+    }
 }
 
 static void
@@ -1774,8 +1800,7 @@ cli_render_process(void *priv)
             if ((render_mode == CLI_RENDER_CGA) && (terminal_colors[0] != clear_color) && ((plat_get_ticks() - clear_time) >= CLI_RENDER_PALETTE_MS))
                 cli_render_clearscreen();
 
-            for (int i = 0; i < CLI_RENDER_MAX_LINES; i++)
-                cli_render_updateline(i);
+            cli_render_updatetext();
         }
         cli_render_updatecursor();
 
