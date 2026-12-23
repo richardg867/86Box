@@ -446,16 +446,43 @@ blit_thread(void *param)
        frame; default QoS makes those waits E-core-latency-bound. */
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
+
+#ifdef USE_CLI
+    int cli_missed = 0;
+    int cli_x      = 0;
+    int cli_y      = 0;
+    int cli_w      = 0;
+    int cli_h      = 0;
+#endif
     for (;;) {
+#ifdef USE_CLI
+        /* Images for the terminal are only copied on request. If the display has changed since
+           the last one, look for a request, as there may be no further blits to serve it with. */
+        if (thread_wait_event(data->wake_blit_thread, cli_missed ? 50 : -1)) {
+            int cli_state = (data->monitor == cli_render_monitor) ? ATOMIC_LOAD(cli_blit) : CLI_BLIT_OFF;
+            if (cli_state == CLI_BLIT_REQUEST)
+                cli_render_gfx_blit(data->monitor->target_buffer, cli_x, cli_y, cli_w, cli_h);
+            if ((cli_state == CLI_BLIT_REQUEST) || (cli_state == CLI_BLIT_OFF))
+                cli_missed = 0;
+            continue;
+        }
+#else
         thread_wait_event(data->wake_blit_thread, -1);
+#endif
         thread_reset_event(data->wake_blit_thread);
         if (!data->thread_run)
             break;
         MTR_BEGIN("video", "blit_thread");
 
 #ifdef USE_CLI
-        if (ATOMIC_LOAD(cli_blit) && (data->monitor == cli_render_monitor))
-            cli_render_gfx_blit(data->monitor->target_buffer, data->x, data->y, data->w, data->h);
+        int cli_state = (data->monitor == cli_render_monitor) ? ATOMIC_LOAD(cli_blit) : CLI_BLIT_OFF;
+        cli_x         = data->x;
+        cli_y         = data->y;
+        cli_w         = data->w;
+        cli_h         = data->h;
+        if (cli_state == CLI_BLIT_REQUEST)
+            cli_render_gfx_blit(data->monitor->target_buffer, cli_x, cli_y, cli_w, cli_h);
+        cli_missed = (cli_state == CLI_BLIT_IDLE) || (cli_state == CLI_BLIT_READY);
 #endif
 
         video_blit_fn blit = blit_func;

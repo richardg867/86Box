@@ -246,6 +246,28 @@ cli_term_updatesize(int runtime)
     }
 }
 
+#ifdef SIGWINCH
+static volatile sig_atomic_t term_resized = 0;
+
+static void
+cli_term_sigwinch(int sig)
+{
+    /* Very little can be done in a signal handler, so let the rendering thread deal with it. */
+    term_resized = 1;
+}
+#endif
+
+void
+cli_term_checkresize(void)
+{
+#ifdef SIGWINCH
+    if (term_resized) {
+        term_resized = 0;
+        cli_term_updatesize(1);
+    }
+#endif
+}
+
 void
 cli_init(void)
 {
@@ -321,7 +343,7 @@ cmd_nt10:
 
 #ifdef SIGWINCH
     /* Redraw screen on terminal resize. */
-    signal(SIGWINCH, cli_term_updatesize);
+    signal(SIGWINCH, cli_term_sigwinch);
 #endif
 
     if (cli_term.can_input) {

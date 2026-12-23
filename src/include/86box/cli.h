@@ -79,6 +79,12 @@ extern cli_term_t cli_term;
 extern const uint8_t cga_ansi_palette[];
 
 /* video.c */
+enum {
+    CLI_BLIT_OFF = 0, /* not rendering images */
+    CLI_BLIT_IDLE,    /* rendering images, but not in need of one yet */
+    CLI_BLIT_REQUEST, /* waiting for an image from the blit thread */
+    CLI_BLIT_READY    /* image available to the rendering thread */
+};
 extern ATOMIC_INT cli_blit;
 
 struct monitor_t;
@@ -88,6 +94,7 @@ extern struct monitor_t *volatile cli_render_monitor; /* display being shown on 
 extern void cli_term_setcolor(uint8_t level, char *source);
 extern void cli_term_setsize(int size_x, int size_y, char *source);
 extern void cli_term_updatesize(int runtime);
+extern void cli_term_checkresize(void);
 
 extern void cli_init(void);
 extern void cli_close(void);

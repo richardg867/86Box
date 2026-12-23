@@ -74,12 +74,21 @@ enum {
     CLI_RENDER_MDA   = 0x11,
 };
 
-#define CLI_RENDER_PALETTE_MS 100 /* minimum time between palette updates */
+#define CLI_RENDER_FRAME_MS   16   /* minimum time between text updates */
+#define CLI_RENDER_POLL_MS    100  /* maximum time to look for postponed updates and terminal resizes */
+#define CLI_RENDER_PALETTE_MS 100  /* minimum time between palette updates */
+#define CLI_RENDER_GFX_MS     1000 /* minimum time between images */
 
 typedef struct {
     uint16_t framebuffer[CLI_RENDER_FB_SIZE]; /* characters and attributes last sent by the video card */
+    int      columns;                         /* 0 if this line is not in use */
+    uint8_t  do_blink, update;
+} cli_render_shared_line_t;
+
+typedef struct {
+    uint16_t framebuffer[CLI_RENDER_FB_SIZE]; /* characters and attributes to be rendered */
     uint16_t rendered[CLI_RENDER_FB_SIZE];    /* characters and attributes currently on the terminal */
-    uint8_t  invalidate, do_blink;
+    uint8_t  invalidate, do_blink, drawn;
     int      columns;
     uint32_t palette[16], palette_time; /* colors currently on the terminal */
 } cli_render_line_t;
@@ -173,41 +182,47 @@ static dllimp_t libsixel_imports[] = {
 static void *libsixel_handle = NULL,
             *libsixel_dither = NULL, *libsixel_output = NULL;
 
-static char    infobox[256];
-static uint8_t palette_4bit[16], palette_8bit[16], sixel_color_mask[3];
-static int     cursor_x = -1, cursor_y = -1, cursor_visible = -1, cursor_moved = 1; /* visible: -1 = unknown */
-static uint32_t            clear_color, clear_time;
-static uint32_t            colors_8bit[256], palette_24bit[16];
-static double              sixel_color_factor[3];
-static time_t              gfx_last = 0;
-static int                 png_size = 0, sixel_color_regs = -1;
-static cli_render_png_t   *png_first, *png_current;
-static cli_render_sixel_t *sixel_colors;
-static cli_render_line_t  *lines[CLI_RENDER_MAX_LINES];
+/* State shared with other threads. The emulation thread leaves the latest contents of the
+   screen here and never waits for the terminal, while the rendering thread runs at its own
+   pace and catches up with those contents. All fields below the lock are protected by it. */
 static struct {
-    thread_t *thread;
-    event_t  *wake_render_thread, *render_complete;
-    ATOMIC_INT render_pending;
+    thread_t   *thread;
+    event_t    *wake, *parked;
+    ATOMIC_UINT palette[16];
 
-    uint8_t mode, block, invalidate_all;
+    mutex_t *lock;
+    uint8_t  block, quit, invalidate;
 
-    const uint8_t *fb;
-    uint8_t        prev_mode, y, rowcount, prev_rowcount,
-        do_render, do_blink, con;
-    uint16_t ca;
-    uint32_t fb_base, fb_mask, fb_step;
-    int      xlimit, xinc;
-
-    uint8_t   *blit_fb;
-    png_bytep *blit_lines;
-    int        blit_sx, blit_sy;
+    uint8_t                  mode, rowcount;
+    int                      cursor_x, cursor_y;
+    cli_render_shared_line_t lines[CLI_RENDER_MAX_LINES];
+    char                     infobox[256];
 
     Fifo8   sideband;
     wchar_t title[200];
+} shared = { .cursor_x = -1, .cursor_y = -1 };
 
-    char *infobox;
-    int   infobox_sx, infobox_sy;
-} render_data = { .prev_mode = -1, .y = CLI_RENDER_MAX_LINES + 1, .blit_sx = -1, .blit_sy = -1 };
+/* Image buffers. The blit thread only writes to the back buffer while an image is
+   requested through cli_blit; the rendering thread swaps them once that is done. */
+typedef struct {
+    uint8_t   *fb;
+    png_bytep *lines;
+    int        w, h;
+} cli_render_image_t;
+static cli_render_image_t images[2], *image_front = &images[0], *image_back = &images[1];
+
+/* State private to the rendering thread, or to those blocking it. */
+static FILE               *render_output;
+static uint8_t             render_mode = CLI_RENDER_BLANK;
+static uint8_t             palette_4bit[16], palette_8bit[16], sixel_color_mask[3];
+static int                 cursor_x = -1, cursor_y = -1, cursor_visible = -1, cursor_moved = 1; /* visible: -1 = unknown */
+static uint32_t            clear_color, clear_time;
+static uint32_t            colors_8bit[256], palette_24bit[16];
+static double              sixel_color_factor[3];
+static int                 png_size = 0, sixel_color_regs = -1;
+static cli_render_png_t   *png_first, *png_current;
+static cli_render_sixel_t *sixel_colors;
+static cli_render_line_t   lines[CLI_RENDER_MAX_LINES];
 
 #define ENABLE_CLI_RENDER_LOG 1
 #ifdef ENABLE_CLI_RENDER_LOG
@@ -228,68 +243,72 @@ cli_render_log(const char *fmt, ...)
 #    define cli_render_log(fmt, ...)
 #endif
 
-/* The render thread can also be woken up by title and side-band output, so it
-   must be told when there is a rendering request to be completed. Otherwise,
-   it would signal completion of a request while that is still being filled or
-   rendered, allowing the next one (such as the next text line) to overwrite it. */
 static void
-cli_render_submit(void)
+cli_render_forgetlines(void)
 {
-    ATOMIC_STORE(render_data.render_pending, 1);
-    thread_set_event(render_data.wake_render_thread);
+    /* The lock must be held. */
+    for (int i = 0; i < CLI_RENDER_MAX_LINES; i++) {
+        if (shared.lines[i].columns) {
+            shared.lines[i].columns = 0;
+            shared.lines[i].update  = 1;
+        }
+    }
+}
+
+static int
+cli_render_setmode(uint8_t mode)
+{
+    /* The lock must be held. */
+    if (shared.mode == mode)
+        return 0;
+
+    shared.mode       = mode;
+    shared.infobox[0] = '\0';
+    shared.cursor_x = shared.cursor_y = -1;
+    cli_render_forgetlines();
+    return 1;
 }
 
 void
 cli_render_blank(monitor_t *monitor)
 {
-    if (render_data.block || (monitor != cli_render_monitor))
+    if (monitor != cli_render_monitor)
         return;
-    thread_wait_event(render_data.render_complete, -1);
-    thread_reset_event(render_data.render_complete);
 
-    render_data.mode = CLI_RENDER_BLANK;
+    thread_wait_mutex(shared.lock);
+    int changed = cli_render_setmode(CLI_RENDER_BLANK);
+    thread_release_mutex(shared.lock);
 
-    cli_render_submit();
+    if (changed)
+        thread_set_event(shared.wake);
 }
 
 void
 cli_render_gfx(monitor_t *monitor, const char *str)
 {
-    if (render_data.block || (monitor != cli_render_monitor))
+    if (monitor != cli_render_monitor)
         return;
 
-    /* Perform an image render if this terminal supports graphics. */
-    if (cli_term.gfx_level) {
-        /* Initialize stuff if this mode was just switched into. */
-        if (!ATOMIC_LOAD(cli_blit)) {
-            /* Tell video.c to start blitting to the image rendering buffer. */
-            ATOMIC_STORE(cli_blit, 1);
-
-            /* Render on the first opportunity. */
-            gfx_last = 0;
-        }
-
-        /* Render image if we have valid data. */
-        if (ATOMIC_LOAD(cli_blit) == 2) {
-            /* Don't wait for an image that is still being rendered. */
-            if (thread_wait_event(render_data.render_complete, (render_data.mode == CLI_RENDER_GFX) ? 0 : -1))
-                return;
-            thread_reset_event(render_data.render_complete);
-
-            render_data.mode = CLI_RENDER_GFX;
-
-            cli_render_submit();
-        }
-
+    /* Render infobox if this terminal does not support graphics. */
+    if (!cli_term.gfx_level) {
+        cli_render_gfx_box(monitor, str);
         return;
     }
 
-    /* Render infobox otherwise. */
-    cli_render_gfx_box(monitor, str);
+    /* Request the first image right away, as this display may not change again.
+       The rendering thread will request any further images. */
+    thread_wait_mutex(shared.lock);
+    int changed = cli_render_setmode(CLI_RENDER_GFX);
+    if (changed && (ATOMIC_LOAD(cli_blit) == CLI_BLIT_OFF))
+        ATOMIC_STORE(cli_blit, CLI_BLIT_REQUEST);
+    thread_release_mutex(shared.lock);
+
+    if (changed)
+        thread_set_event(shared.wake);
 }
 
-void
-cli_render_gfx_blit(bitmap_t *bitmap, int x, int y, int w, int h)
+static void
+cli_render_copyimage(cli_render_image_t *image, bitmap_t *bitmap, int x, int y, int w, int h)
 {
     /* Don't overflow the image rendering buffer. */
     if (w >= CLI_RENDER_GFXBUF_W)
@@ -298,17 +317,17 @@ cli_render_gfx_blit(bitmap_t *bitmap, int x, int y, int w, int h)
         h = CLI_RENDER_GFXBUF_H;
 
     /* Allocate image rendering buffer and line pointer array if required. */
-    if (!render_data.blit_fb)
-        render_data.blit_fb = malloc(CLI_RENDER_GFXBUF_W * CLI_RENDER_GFXBUF_H * 3);
-    if (!render_data.blit_lines)
-        render_data.blit_lines = malloc(sizeof(png_bytep) * CLI_RENDER_GFXBUF_H);
+    if (!image->fb)
+        image->fb = malloc(CLI_RENDER_GFXBUF_W * CLI_RENDER_GFXBUF_H * 3);
+    if (!image->lines)
+        image->lines = malloc(sizeof(png_bytep) * CLI_RENDER_GFXBUF_H);
 
     /* Blit lines to the image rendering buffer. */
-    uint8_t  *p = render_data.blit_fb;
+    uint8_t  *p = image->fb;
     uint32_t *q, temp;
     for (int dy = 0; dy < h; dy++) {
         /* Update line pointer array. */
-        render_data.blit_lines[dy] = p;
+        image->lines[dy] = p;
 
         /* Blit line. */
         q = &bitmap->line[y++][x];
@@ -320,31 +339,103 @@ cli_render_gfx_blit(bitmap_t *bitmap, int x, int y, int w, int h)
         }
     }
 
-    /* Set image render parameters. */
-    render_data.blit_sx = w;
-    render_data.blit_sy = h;
+    image->w = w;
+    image->h = h;
+}
 
-    /* Tell the main thread we have valid image data. */
-    ATOMIC_STORE(cli_blit, 2);
+void
+cli_render_gfx_blit(bitmap_t *bitmap, int x, int y, int w, int h)
+{
+    cli_render_copyimage(image_back, bitmap, x, y, w, h);
+
+    /* Hand the image over to the rendering thread. */
+    thread_wait_mutex(shared.lock);
+    ATOMIC_STORE(cli_blit, CLI_BLIT_READY);
+    thread_release_mutex(shared.lock);
+    thread_set_event(shared.wake);
 }
 
 void
 cli_render_gfx_box(monitor_t *monitor, const char *str)
 {
-    if (render_data.block || (monitor != cli_render_monitor))
+    if (monitor != cli_render_monitor)
         return;
-    thread_wait_event(render_data.render_complete, -1);
-    thread_reset_event(render_data.render_complete);
 
-    render_data.mode = CLI_RENDER_BLANK;
+    thread_wait_mutex(shared.lock);
+    int changed = cli_render_setmode(CLI_RENDER_BLANK);
+    if (strncmp(shared.infobox, str, sizeof(shared.infobox) - 1)) {
+        strncpy(shared.infobox, str, sizeof(shared.infobox) - 1);
+        changed = 1;
+    }
+    thread_release_mutex(shared.lock);
 
-    render_data.infobox_sx = cli_term.size_x;
-    render_data.infobox_sy = cli_term.size_y;
-    strncpy(infobox, str, sizeof(infobox));
-    infobox[sizeof(infobox) - 1] = '\0';
-    render_data.infobox          = infobox;
+    if (changed)
+        thread_set_event(shared.wake);
+}
 
-    cli_render_submit();
+static void
+cli_render_text(uint8_t mode, uint8_t y, uint8_t rowcount,
+                int xlimit, int xinc,
+                const uint8_t *fb, uint32_t fb_base, uint32_t fb_mask, uint8_t fb_step,
+                uint8_t do_render, uint8_t do_blink,
+                uint32_t ca, uint8_t con)
+{
+    thread_wait_mutex(shared.lock);
+    int changed = cli_render_setmode(mode);
+
+    /* The text line count changes along with the character height. Forget about the existing
+       lines, so that none beyond the new limits are left behind. This is only done at the
+       top, as the character height may change halfway through the screen. */
+    if ((y == 0) && (rowcount != shared.rowcount)) {
+        shared.rowcount = rowcount;
+        cli_render_forgetlines();
+        changed = 1;
+    }
+
+    if (y < CLI_RENDER_MAX_LINES) {
+        cli_render_shared_line_t *line = &shared.lines[y];
+
+        /* The cursor stays where it is if it's enabled and not on this line. */
+        int new_cx = con ? shared.cursor_x : -1;
+        int new_cy = con ? shared.cursor_y : -1;
+
+        /* Copy characters and attributes while looking for the cursor position. */
+        int columns = 0;
+        int update  = 0;
+        for (int i = 0; (i < xlimit) && (columns < CLI_RENDER_FB_SIZE); i += xinc) {
+            uint16_t chr_attr = do_render ? AS_U16(fb[(fb_base << 1) & fb_mask]) : 0;
+            if (chr_attr != line->framebuffer[columns]) {
+                line->framebuffer[columns] = chr_attr;
+                update                     = 1;
+            }
+
+            if (con && (fb_base == ca)) {
+                new_cx = columns;
+                new_cy = y;
+            }
+
+            columns++;
+            fb_base += fb_step;
+        }
+
+        if (update || (columns != line->columns) || (do_blink != line->do_blink)) {
+            line->columns  = columns;
+            line->do_blink = do_blink;
+            line->update   = 1;
+            changed        = 1;
+        }
+
+        if ((new_cx != shared.cursor_x) || (new_cy != shared.cursor_y)) {
+            shared.cursor_x = new_cx;
+            shared.cursor_y = new_cy;
+            changed         = 1;
+        }
+    }
+
+    thread_release_mutex(shared.lock);
+
+    if (changed)
+        thread_set_event(shared.wake);
 }
 
 void
@@ -354,26 +445,11 @@ cli_render_cga(monitor_t *monitor, uint8_t y, uint8_t rowcount,
                uint8_t do_render, uint8_t do_blink,
                uint32_t ca, uint8_t con)
 {
-    if (render_data.block || (monitor != cli_render_monitor))
+    if (monitor != cli_render_monitor)
         return;
-    thread_wait_event(render_data.render_complete, -1);
-    thread_reset_event(render_data.render_complete);
 
-    render_data.mode      = CLI_RENDER_CGA;
-    render_data.rowcount  = rowcount;
-    render_data.xlimit    = xlimit;
-    render_data.xinc      = xinc;
-    render_data.fb        = fb;
-    render_data.fb_base   = fb_base;
-    render_data.fb_mask   = fb_mask;
-    render_data.fb_step   = fb_step;
-    render_data.do_render = do_render;
-    render_data.do_blink  = do_blink;
-    render_data.ca        = ca;
-    render_data.con       = con;
-    render_data.y         = y;
-
-    cli_render_submit();
+    cli_render_text(CLI_RENDER_CGA, y, rowcount, xlimit, xinc, fb, fb_base, fb_mask, fb_step,
+                    do_render, do_blink, ca, con);
 }
 
 void
@@ -382,60 +458,45 @@ cli_render_mda(monitor_t *monitor, uint8_t y, uint8_t rowcount, int xlimit,
                uint8_t do_render, uint8_t do_blink,
                uint16_t ca, uint8_t con)
 {
-    if (render_data.block || (monitor != cli_render_monitor) || (xlimit <= 0))
+    if ((monitor != cli_render_monitor) || (xlimit <= 0))
         return;
-    thread_wait_event(render_data.render_complete, -1);
-    thread_reset_event(render_data.render_complete);
 
-    render_data.mode      = CLI_RENDER_MDA;
-    render_data.rowcount  = rowcount;
-    render_data.xlimit    = xlimit;
-    render_data.xinc      = 1;
-    render_data.fb        = fb;
-    render_data.fb_base   = fb_base;
-    render_data.fb_mask   = fb_mask;
-    render_data.fb_step   = 1;
-    render_data.do_render = do_render;
-    render_data.do_blink  = do_blink;
-    render_data.ca        = ca;
-    render_data.con       = con;
-    render_data.y         = y;
-
-    cli_render_submit();
+    cli_render_text(CLI_RENDER_MDA, y, rowcount, xlimit, 1, fb, fb_base, fb_mask, 1,
+                    do_render, do_blink, ca, con);
 }
 
 void
 cli_render_write(char *s)
 {
-    fifo8_push_all(&render_data.sideband, (uint8_t *) s, strlen(s));
-    thread_set_event(render_data.wake_render_thread);
+    uint32_t len = strlen(s);
+
+    thread_wait_mutex(shared.lock);
+    if (len <= fifo8_num_free(&shared.sideband))
+        fifo8_push_all(&shared.sideband, (uint8_t *) s, len);
+    thread_release_mutex(shared.lock);
+
+    thread_set_event(shared.wake);
 }
 
 void
 cli_render_write_title(wchar_t *s)
 {
-    /* Copy title. */
-    int len                = wcslen(s);
-    len                    = MIN(len, sizeof_w(render_data.title) - 1);
-    render_data.title[len] = '\0'; /* avoid potential race conditions leading to unbounded strings */
-    wcsncpy(render_data.title, s, len);
+    int len = wcslen(s);
+    len     = MIN(len, sizeof_w(shared.title) - 1);
 
-    thread_set_event(render_data.wake_render_thread);
+    thread_wait_mutex(shared.lock);
+    wcsncpy(shared.title, s, len);
+    shared.title[len] = '\0';
+    thread_release_mutex(shared.lock);
+
+    thread_set_event(shared.wake);
 }
 
-void
-cli_render_monitorenter(void)
+static void
+cli_render_restoreterm(void)
 {
-    if (render_data.block != 2) {
-        thread_wait_event(render_data.render_complete, -1);
-        thread_reset_event(render_data.render_complete);
-
-        /* Block any further rendering. */
-        render_data.block = 1;
-    }
-
     /* Set up terminal. */
-    fprintf(CLI_RENDER_OUTPUT,
+    fprintf(render_output,
             "\033[0m"        /* reset formatting */
             "\033[1H"        /* move cursor to top left corner */
             "\033[2J\033[3J" /* clear screen */
@@ -449,11 +510,21 @@ cli_render_monitorenter(void)
             "\033[?80l"      /* enable sixel scrolling */
             "\033[?1049l",   /* switch to Main Screen Buffer (do it last to prevent consequences of it not being supported) */
             cli_term.decrqss_cursor);
+    fflush(render_output);
+}
 
-    if (render_data.block != 2) {
-        cli_render_submit();
-        thread_wait_event(render_data.render_complete, -1); /* avoid race conditions */
-    }
+void
+cli_render_monitorenter(void)
+{
+    /* Block any further rendering, and wait for the rendering thread to stop using the terminal. */
+    thread_wait_mutex(shared.lock);
+    thread_reset_event(shared.parked);
+    shared.block = 1;
+    thread_release_mutex(shared.lock);
+    thread_set_event(shared.wake);
+    thread_wait_event(shared.parked, -1);
+
+    cli_render_restoreterm();
 }
 
 void
@@ -463,7 +534,7 @@ cli_render_monitorexit(void)
     cli_term.kitty_input = 0;
 
     /* Set up terminal. */
-    fprintf(CLI_RENDER_OUTPUT,
+    fprintf(render_output,
             "\033[?1049h" /* switch to Alternate Screen Buffer (do it first to prevent consequences of it not being supported) */
             "\033[?80h"   /* disable sixel scrolling */
             "\033[?1039h" /* enable xterm altSendsEscape (no-op on default config but we can't override this) */
@@ -478,33 +549,14 @@ cli_render_monitorexit(void)
 #ifdef _WIN32
     SetConsoleOutputCP(cli_term.can_utf8 ? 65001 : 1252);
 #endif
+    fflush(render_output);
 
-    /* Clear and re-render the entire screen on the next rendering run. */
-    render_data.invalidate_all = 1;
-
-    /* If image rendering mode is currently active, then re-render on the first opportunity. */
-    gfx_last = 0;
-
-    /* Resume rendering. */
-    render_data.block = 0;
-}
-
-static cli_render_line_t *
-cli_render_getline(uint8_t y)
-{
-    /* Don't overflow the buffer. */
-    if (y >= CLI_RENDER_MAX_LINES)
-        return NULL;
-
-    /* Allocate new structure if required. */
-    cli_render_line_t *ret = lines[y];
-    if (!ret) {
-        ret = lines[y] = malloc(sizeof(cli_render_line_t));
-        memset(ret, 0, sizeof(cli_render_line_t));
-        ret->invalidate = 1;
-    }
-
-    return ret;
+    /* Resume rendering, starting with the entire screen. */
+    thread_wait_mutex(shared.lock);
+    shared.block      = 0;
+    shared.invalidate = 1;
+    thread_release_mutex(shared.lock);
+    thread_set_event(shared.wake);
 }
 
 int
@@ -603,7 +655,7 @@ cli_render_setcolorlevel(void)
     }
 
     /* Partial line updates must not mix color levels. */
-    render_data.invalidate_all = 1;
+    cli_render_updatescreen();
 
     /* Get libsixel dither object. */
     if (sixel_dither_get) {
@@ -668,17 +720,12 @@ cli_render_setpal(monitor_t *monitor, uint8_t index, uint32_t color)
     if (monitor && (monitor != cli_render_monitor))
         return;
 
-    /* Don't re-calculate if the color hasn't changed. */
+    /* The rendering thread will look for the closest match. */
     color &= 0xffffff;
-    if (palette_24bit[index] == color)
+    if (ATOMIC_LOAD(shared.palette[index]) == color)
         return;
-
-    /* Look for the closest match. */
-    cli_render_findclosest(color, &palette_4bit[index], &palette_8bit[index]);
-    palette_24bit[index] = color;
-
-    cli_render_log("CLI Render: setpal(%d, %06X) = %d/%d\n",
-                   index, color, palette_4bit[index], palette_8bit[index]);
+    ATOMIC_STORE(shared.palette[index], color);
+    thread_set_event(shared.wake);
 }
 
 void
@@ -703,6 +750,21 @@ cli_render_resetpal(void)
         cli_render_setpal_rgbi(NULL, cga_ansi_palette[i], i);
 }
 
+static void
+cli_render_updatepalette(void)
+{
+    for (int i = 0; i < 16; i++) {
+        uint32_t color = ATOMIC_LOAD(shared.palette[i]);
+        if (color == palette_24bit[i])
+            continue;
+
+        /* Look for the closest match. */
+        palette_24bit[i] = color;
+        cli_render_findclosest(color, &palette_4bit[i], &palette_8bit[i]);
+        cli_render_log("CLI Render: Palette %d %06X = %d/%d\n", i, color, palette_4bit[i], palette_8bit[i]);
+    }
+}
+
 static char *
 cli_render_clearbg(char *p)
 {
@@ -710,7 +772,7 @@ cli_render_clearbg(char *p)
     sprintf(p, "\033[0;");
     p += 4; /* get rid of gcc warning */
     int i = 0;
-    if ((render_data.prev_mode < CLI_RENDER_CGA) || !(i = cli_term.setcolor(p, 0, 1)))
+    if ((render_mode < CLI_RENDER_CGA) || !(i = cli_term.setcolor(p, 0, 1)))
         *--p = '\0';
     p += i;
     p += sprintf(p, "m");
@@ -746,16 +808,29 @@ cli_render_updateline(int y)
     char *p = buf;
 
     /* Don't render lines which are empty or beyond the terminal's limit. */
-    cli_render_line_t *line = lines[y];
-    if (!line || !line->columns || (y >= cli_term.size_y))
+    cli_render_line_t *line = &lines[y];
+    if (y >= cli_term.size_y)
         return;
+    if (!line->columns) {
+        /* Clear this line if it's no longer in use. */
+        if (line->drawn) {
+            line->drawn = 0;
+            p += sprintf(p, "\033[%dH", y + 1);
+            p = cli_render_clearbg(p);
+            p += sprintf(p, "\033[K\033[0m");
+            fwrite(buf, 1, p - buf, render_output);
+            cursor_moved = 1;
+        }
+        line->invalidate = 1;
+        return;
+    }
     int columns = MIN(line->columns, cli_term.size_x);
     int full    = line->invalidate;
 
     /* Look for palette changes, which affect existing characters using those colors. These are
        rate limited to not flood the terminal on palette fades. If characters are rendered with
        new colors before then, invalidate those colors so that they are looked at again later. */
-    uint8_t  mda              = render_data.prev_mode == CLI_RENDER_MDA;
+    uint8_t  mda              = render_mode == CLI_RENDER_MDA;
     uint32_t now              = plat_get_ticks();
     int      update_palette   = full || ((now - line->palette_time) >= CLI_RENDER_PALETTE_MS);
     uint16_t changed_colors   = 0;
@@ -774,6 +849,7 @@ cli_render_updateline(int y)
     if (changed_colors)
         line->palette_time = now;
     line->invalidate = 0;
+    line->drawn      = 1;
 
     /* Start with a fresh state. Formatting is always reset between lines. */
     uint8_t sgr_started      = 0;
@@ -804,7 +880,7 @@ cli_render_updateline(int y)
 
         /* Output what we have so far if the buffer is almost full. */
         if ((p - buf) > (sizeof(buf) - 256)) {
-            fwrite(buf, 1, p - buf, CLI_RENDER_OUTPUT);
+            fwrite(buf, 1, p - buf, render_output);
             p = buf;
         }
 
@@ -957,7 +1033,7 @@ cli_render_updateline(int y)
 
     /* Reset formatting and output rendered line. */
     p += sprintf(p, "\033[0m");
-    fwrite(buf, 1, p - buf, CLI_RENDER_OUTPUT);
+    fwrite(buf, 1, p - buf, render_output);
 
     /* The cursor must be moved back to its place. */
     cursor_moved = 1;
@@ -969,9 +1045,9 @@ cli_render_updatecursor(void)
     /* The cursor is hidden if it's disabled or beyond the terminal's limit. */
     int visible = (cursor_x >= 0) && (cursor_y >= 0) && (cursor_x < cli_term.size_x) && (cursor_y < cli_term.size_y);
     if (visible && (cursor_moved || (cursor_visible != 1)))
-        fprintf(CLI_RENDER_OUTPUT, "\033[%d;%dH", cursor_y + 1, cursor_x + 1);
+        fprintf(render_output, "\033[%d;%dH", cursor_y + 1, cursor_x + 1);
     if (visible != cursor_visible)
-        fputs(visible ? "\033[?25h" : "\033[?25l", CLI_RENDER_OUTPUT);
+        fputs(visible ? "\033[?25h" : "\033[?25l", render_output);
     cursor_moved   = 0;
     cursor_visible = visible;
 }
@@ -987,46 +1063,46 @@ cli_render_updateinfobox(const char *text)
     const char *box_end   = cli_term.can_utf8 ? "" : "\033(B";
 
     /* Render top line. */
-    fprintf(CLI_RENDER_OUTPUT, "\033[0m\033[1H\033[30;47m%s%s", box_start, cli_term.can_utf8 ? cp437[0xc9] : "\x6C");
+    fprintf(render_output, "\033[0m\033[1H\033[30;47m%s%s", box_start, cli_term.can_utf8 ? cp437[0xc9] : "\x6C");
     for (int i = 0; i < w; i++)
-        fputs(cli_term.can_utf8 ? cp437[0xcd] : "\x71", CLI_RENDER_OUTPUT);
-    fprintf(CLI_RENDER_OUTPUT, "%s%s", cli_term.can_utf8 ? cp437[0xbb] : "\x6B", box_end);
+        fputs(cli_term.can_utf8 ? cp437[0xcd] : "\x71", render_output);
+    fprintf(render_output, "%s%s", cli_term.can_utf8 ? cp437[0xbb] : "\x6B", box_end);
 
     /* Render middle line. */
     const char *side = cli_term.can_utf8 ? cp437[0xba] : "\x78";
-    fprintf(CLI_RENDER_OUTPUT, "\033[2H%s%s%s%s%s%s%s", box_start, side, box_end, text, box_start, side, box_end);
+    fprintf(render_output, "\033[2H%s%s%s%s%s%s%s", box_start, side, box_end, text, box_start, side, box_end);
 
     /* Render bottom line. */
-    fprintf(CLI_RENDER_OUTPUT, "\033[3H%s%s", box_start, cli_term.can_utf8 ? cp437[0xc8] : "\x6D");
+    fprintf(render_output, "\033[3H%s%s", box_start, cli_term.can_utf8 ? cp437[0xc8] : "\x6D");
     for (int i = 0; i < w; i++)
-        fputs(cli_term.can_utf8 ? cp437[0xcd] : "\x71", CLI_RENDER_OUTPUT);
-    fprintf(CLI_RENDER_OUTPUT, "%s%s\033[0m", cli_term.can_utf8 ? cp437[0xbc] : "\x6A", box_end);
+        fputs(cli_term.can_utf8 ? cp437[0xcd] : "\x71", render_output);
+    fprintf(render_output, "%s%s\033[0m", cli_term.can_utf8 ? cp437[0xbc] : "\x6A", box_end);
 }
 
 static void
-cli_render_clearscreen(int forget)
+cli_render_clearscreen(void)
 {
     char buf[256];
     strcpy(cli_render_clearbg(buf), "\033[2J\033[0m");
-    fputs(buf, CLI_RENDER_OUTPUT);
+    fputs(buf, render_output);
 
     clear_color = cli_render_getcolor(0);
     clear_time  = plat_get_ticks();
 
     for (int i = 0; i < CLI_RENDER_MAX_LINES; i++) {
-        if (lines[i]) {
-            lines[i]->invalidate = 1;
-            if (forget)
-                lines[i]->columns = 0;
-        }
+        lines[i].invalidate = 1;
+        lines[i].drawn      = 0;
     }
 }
 
 void
 cli_render_updatescreen(void)
 {
-    /* Invalidate all lines. */
-    render_data.invalidate_all = 1;
+    /* Clear and re-render the entire screen. */
+    thread_wait_mutex(shared.lock);
+    shared.invalidate = 1;
+    thread_release_mutex(shared.lock);
+    thread_set_event(shared.wake);
 }
 
 void
@@ -1049,14 +1125,14 @@ cli_render_process_base64(uint8_t *buf, int len)
         *p++ = (len <= 2) ? '=' : base64[tri & 0x3f];
         if (p == limit) {
             *p = '\0';
-            fputs(output_buf, CLI_RENDER_OUTPUT);
+            fputs(output_buf, render_output);
             p = output_buf;
         }
         len -= 3;
         buf += 3;
     }
     *p = '\0';
-    fputs(output_buf, CLI_RENDER_OUTPUT);
+    fputs(output_buf, render_output);
 }
 
 static void
@@ -1143,7 +1219,7 @@ cli_render_process_sixel(uint8_t *fb, int sx, int sy)
         sixel_colors[j].rgb = SIXEL_COLOR_AVAILABLE;
 
     /* Start sixel output. */
-    fputs("\033P7;0q", CLI_RENDER_OUTPUT);
+    fputs("\033P7;0q", render_output);
 
     /* Render each sixel row, which corresponds to 6 pixel rows. */
     for (int y = 0; (y < sy) && (y < (CLI_RENDER_GFXBUF_H - 6)); y += 6) {
@@ -1204,11 +1280,11 @@ cli_render_process_sixel(uint8_t *fb, int sx, int sy)
             }
 
             /* Activate color register. */
-            fprintf(CLI_RENDER_OUTPUT, "#%d", j);
+            fprintf(render_output, "#%d", j);
             if (UNLIKELY(!(color_entry->rgb & SIXEL_COLOR_SET))) {
                 /* Set color register if it wasn't already set. */
                 color_entry->rgb |= SIXEL_COLOR_SET;
-                fprintf(CLI_RENDER_OUTPUT, ";2;%d;%d;%d",
+                fprintf(render_output, ";2;%d;%d;%d",
                         color_entry->r_g_b_f[0],
                         color_entry->r_g_b_f[1],
                         color_entry->r_g_b_f[2]);
@@ -1222,9 +1298,9 @@ cli_render_process_sixel(uint8_t *fb, int sx, int sy)
                 if (ch != prev_ch) {
                     if (i < 4) {
                         while (i--)
-                            fputc(63 + prev_ch, CLI_RENDER_OUTPUT);
+                            fputc(63 + prev_ch, render_output);
                     } else {
-                        fprintf(CLI_RENDER_OUTPUT, "!%d%c", i, 63 + prev_ch);
+                        fprintf(render_output, "!%d%c", i, 63 + prev_ch);
                     }
                     i       = 0;
                     prev_ch = ch;
@@ -1233,13 +1309,13 @@ cli_render_process_sixel(uint8_t *fb, int sx, int sy)
             }
             if (i < 4) {
                 while (i--)
-                    fputc(63 + prev_ch, CLI_RENDER_OUTPUT);
+                    fputc(63 + prev_ch, render_output);
             } else {
-                fprintf(CLI_RENDER_OUTPUT, "!%d%c", i, 63 + prev_ch);
+                fprintf(render_output, "!%d%c", i, 63 + prev_ch);
             }
 
             /* Rewind this sixel row. */
-            fputc('$', CLI_RENDER_OUTPUT);
+            fputc('$', render_output);
 
             /* Reset color state for the next sixel row. */
             color_entry->rgb &= ~SIXEL_COLOR_RENDER;
@@ -1247,11 +1323,11 @@ cli_render_process_sixel(uint8_t *fb, int sx, int sy)
         }
 
         /* Move on to the next sixel row. */
-        fputc('-', CLI_RENDER_OUTPUT);
+        fputc('-', render_output);
     }
 
     /* Finish sixel output. */
-    fputs("\033\\", CLI_RENDER_OUTPUT);
+    fputs("\033\\", render_output);
 }
 
 void
@@ -1267,7 +1343,7 @@ cli_render_process_screenshot(char *path, uint32_t *buf, int start_x, int start_
             /* Render PNG. */
             if (cli_term.gfx_level & TERM_GFX_PNG) {
                 /* Output header. */
-                fputs("\033]1337;File=name=", CLI_RENDER_OUTPUT);
+                fputs("\033]1337;File=name=", render_output);
                 char *p = strrchr(path, '/'); /* workaround for nasty scope issues with qt path_get_basename */
 #ifdef _WIN32
                 char *p2 = strrchr(path, '\\');
@@ -1280,7 +1356,7 @@ cli_render_process_screenshot(char *path, uint32_t *buf, int start_x, int start_
                     p = path;
                 cli_render_process_base64((uint8_t *) p, strlen(p));
                 fseek(f, 0, SEEK_END);
-                fprintf(CLI_RENDER_OUTPUT, ";size=%ld:", ftell(f));
+                fprintf(render_output, ";size=%ld:", ftell(f));
                 fseek(f, 0, SEEK_SET);
 
                 /* Output image. */
@@ -1288,32 +1364,32 @@ cli_render_process_screenshot(char *path, uint32_t *buf, int start_x, int start_
                     cli_render_process_base64(buf, read);
 
                 /* Output terminator. */
-                fputc('\a', CLI_RENDER_OUTPUT);
+                fputc('\a', render_output);
             } else if (cli_term.gfx_level & TERM_GFX_PNG_KITTY) {
                 /* Output image in chunks of up to 4096
                    base64-encoded bytes (3072 real bytes). */
                 int i = 1;
                 while ((read = fread(&buf, 1, sizeof(buf), f))) {
                     /* Output header. */
-                    fputs("\033_G", CLI_RENDER_OUTPUT);
+                    fputs("\033_G", render_output);
                     if (i) {
                         i = 0;
-                        fputs("a=T,f=100,q=1,", CLI_RENDER_OUTPUT);
+                        fputs("a=T,f=100,q=1,", render_output);
                     }
-                    fprintf(CLI_RENDER_OUTPUT, "m=%d;", !feof(f));
+                    fprintf(render_output, "m=%d;", !feof(f));
 
                     /* Output chunk data as base64. */
                     cli_render_process_base64(buf, read);
 
                     /* Output terminator. */
-                    fputs("\033\\", CLI_RENDER_OUTPUT);
+                    fputs("\033\\", render_output);
                 }
 
-                fputc('\n', CLI_RENDER_OUTPUT);
+                fputc('\n', render_output);
             }
 
             /* Finish and flush output. */
-            fflush(CLI_RENDER_OUTPUT);
+            fflush(render_output);
 
             fclose(f);
         }
@@ -1323,264 +1399,277 @@ cli_render_process_screenshot(char *path, uint32_t *buf, int start_x, int start_
         for (int dy = 0; dy < h; dy++)
             bitmap.line[dy] = &buf[((start_y + dy) * row_len) + start_x];
 
-        /* Run blit process on the bitmap. */
-        cli_render_gfx_blit(&bitmap, 0, 0, w, h);
-
         /* Render the bitmap as sixels. */
-        cli_render_process_sixel(render_data.blit_fb, w, h);
+        cli_render_image_t image = { 0 };
+        cli_render_copyimage(&image, &bitmap, 0, 0, w, h);
+        cli_render_process_sixel(image.fb, image.w, image.h);
+        fflush(render_output);
+        free(image.lines);
+        free(image.fb);
     }
+}
+
+static void
+cli_render_process_image(void)
+{
+    char buf[256];
+
+    /* Reset formatting and move cursor to top left corner. */
+    sprintf(cli_render_clearbg(buf), "\033[1H");
+    fputs(buf, render_output);
+
+    if (cli_term.gfx_level & (TERM_GFX_PNG | TERM_GFX_PNG_KITTY)) {
+        /* Initialize PNG data. */
+        png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+        png_size            = 0;
+        png_first = png_current = malloc(sizeof(cli_render_png_t));
+        png_first->size         = 0;
+        png_first->next         = NULL;
+
+        /* Set write function. */
+        png_set_write_fn(png_ptr, NULL, cli_render_process_pngwrite, cli_render_process_pngflush);
+
+        /* Output PNG to data buffer. */
+        png_infop info_ptr = png_create_info_struct(png_ptr);
+        png_set_IHDR(png_ptr, info_ptr, image_front->w, image_front->h,
+                     8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+                     PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
+        png_write_info(png_ptr, info_ptr);
+        png_write_image(png_ptr, image_front->lines);
+        png_write_end(png_ptr, NULL);
+
+        /* Output PNG from data buffer according to the terminal's capabilities. */
+        if (cli_term.gfx_level & TERM_GFX_PNG) {
+            /* Output header. */
+            fprintf(render_output, "\033]1337;File=name=aS5wbmc=;size=%d:", png_size); /* i.png */
+
+            /* Output image. */
+            while (png_first) {
+                /* Output chunk data as base64. */
+                cli_render_process_base64(png_first->buffer, png_first->size);
+
+                /* Move on to the next chunk. */
+                png_current = png_first;
+                png_first   = png_first->next;
+                free(png_current);
+            }
+
+            /* Output terminator. */
+            fputc('\a', render_output);
+        } else if (cli_term.gfx_level & TERM_GFX_PNG_KITTY) {
+            /* Output image in chunks of up to 4096
+               base64-encoded bytes (3072 real bytes). */
+            int first = 1;
+            while (png_first) {
+                /* Output header. */
+                fputs("\033_G", render_output);
+                if (first) {
+                    first = 0;
+                    fputs("a=T,f=100,q=1,", render_output);
+                }
+                fprintf(render_output, "m=%d;", !!png_first->next);
+
+                /* Output chunk data as base64. */
+                cli_render_process_base64(png_first->buffer, png_first->size);
+
+                /* Output terminator. */
+                fputs("\033\\", render_output);
+
+                /* Move on to the next chunk. */
+                png_current = png_first;
+                png_first   = png_first->next;
+                free(png_current);
+            }
+        }
+    } else if (cli_term.gfx_level & TERM_GFX_SIXEL) {
+        cli_render_process_sixel(image_front->fb, image_front->w, image_front->h);
+    }
+
+    cursor_moved = 1;
+}
+
+static void
+cli_render_process_title(const wchar_t *title)
+{
+    char  buf[1024];
+    char *p = buf;
+    p += sprintf(p, "\033]0;");
+    for (int i = 0; title[i]; i++) {
+        uint32_t ch = title[i];
+        if (cli_term.can_utf8 && (ch >= 0x80)) {
+            /* Encode UTF-8. */
+            int shift;
+            if (ch < 0x800)
+                shift = 1;
+            else if (ch < 0x10000)
+                shift = 2;
+            else if (ch < 0x200000)
+                shift = 3;
+            else
+                continue;
+            *p++ = ~(0x7f >> shift) | ((ch >> (shift * 6)) & (0x3f >> shift));
+            while (shift > 0) {
+                shift--;
+                *p++ = 0x80 | ((ch >> (shift * 6)) & 0x3f);
+            }
+        } else if ((ch >= 0x20) && (ch <= 0x7e)) {
+            *p++ = ch;
+        }
+    }
+    *p++ = '\a';
+    *p   = '\0';
+    fputs(buf, render_output);
 }
 
 static void
 cli_render_process(void *priv)
 {
-    char buf[CLI_RENDER_ANSIBUF_SIZE];
-    char infobox_text[sizeof(infobox) + 32] = { 0 };
-    int  pending                            = 1;
+    char       infobox[sizeof(shared.infobox)] = { 0 };
+    char       text[sizeof(shared.infobox) + 32];
+    char       infobox_text[sizeof(text)] = { 0 };
+    uint8_t    sideband[256];
+    wchar_t    title[sizeof_w(shared.title)];
+    cli_term_t term       = cli_term;
+    int        have_image = 0;
+    uint32_t   image_time = 0;
 
     while (1) {
-        /* Flush any output from the previous run. */
-        fflush(CLI_RENDER_OUTPUT);
+        /* Output everything from the previous run at once. */
+        fflush(render_output);
 
-        /* Signal completion only if there was a rendering request. */
-        if (pending) {
-            ATOMIC_STORE(render_data.render_pending, 0);
-            thread_set_event(render_data.render_complete);
+        /* Wait for new contents, but not for long, as there may be postponed
+           palette updates, images to be requested or a terminal resize. */
+        int timeout = thread_wait_event(shared.wake, CLI_RENDER_POLL_MS);
+        thread_reset_event(shared.wake);
+        cli_term_checkresize();
+
+        /* Take the latest contents. */
+        thread_wait_mutex(shared.lock);
+        wcscpy(title, shared.title);
+        shared.title[0] = '\0';
+        if (shared.quit || shared.block) {
+            int quit = shared.quit;
+            thread_release_mutex(shared.lock);
+
+            if (title[0])
+                cli_render_process_title(title);
+            fflush(render_output);
+
+            /* The terminal now belongs to whoever is waiting for this. */
+            thread_set_event(shared.parked);
+            if (quit)
+                return;
+            continue;
         }
 
-        thread_wait_event(render_data.wake_render_thread, -1);
-        thread_reset_event(render_data.wake_render_thread);
-        pending = ATOMIC_LOAD(render_data.render_pending);
+        int invalidate    = shared.invalidate;
+        shared.invalidate = 0;
+        int sideband_len  = fifo8_pop_buf(&shared.sideband, sideband, MIN(sizeof(sideband), fifo8_num_used(&shared.sideband)));
+        int sideband_left = fifo8_num_used(&shared.sideband);
+
+        if (shared.mode != render_mode) {
+            render_mode     = shared.mode;
+            infobox_text[0] = '\0';
+            invalidate      = 1;
+        }
+        strcpy(infobox, shared.infobox);
+
+        if ((cursor_x != shared.cursor_x) || (cursor_y != shared.cursor_y)) {
+            cursor_x     = shared.cursor_x;
+            cursor_y     = shared.cursor_y;
+            cursor_moved = 1;
+        }
+
+        for (int i = 0; i < CLI_RENDER_MAX_LINES; i++) {
+            cli_render_shared_line_t *src = &shared.lines[i];
+            if (!src->update)
+                continue;
+            src->update = 0;
+
+            /* Render the entire line if the text column count or blink mode have changed. */
+            cli_render_line_t *line = &lines[i];
+            if ((src->columns != line->columns) || (src->do_blink != line->do_blink))
+                line->invalidate = 1;
+            line->columns  = src->columns;
+            line->do_blink = src->do_blink;
+            memcpy(line->framebuffer, src->framebuffer, src->columns * sizeof(line->framebuffer[0]));
+        }
+
+        int blit      = ATOMIC_LOAD(cli_blit);
+        int new_image = 0;
+        if (render_mode != CLI_RENDER_GFX) {
+            if (blit != CLI_BLIT_OFF)
+                ATOMIC_STORE(cli_blit, CLI_BLIT_OFF);
+            have_image = 0;
+        } else if (blit == CLI_BLIT_READY) {
+            /* Take the new image. */
+            cli_render_image_t *temp = image_front;
+            image_front              = image_back;
+            image_back               = temp;
+            have_image = new_image = 1;
+            ATOMIC_STORE(cli_blit, CLI_BLIT_IDLE);
+        } else if ((blit == CLI_BLIT_OFF) || ((blit == CLI_BLIT_IDLE) && ((plat_get_ticks() - image_time) >= CLI_RENDER_GFX_MS))) {
+            ATOMIC_STORE(cli_blit, CLI_BLIT_REQUEST);
+        }
+        thread_release_mutex(shared.lock);
 
         /* Output any requested title change. */
-        if (render_data.title[0]) {
-            char *p = buf;
-            p += sprintf(p, "\033]0;");
-            for (int i = 0; render_data.title[i]; i++) {
-                if (cli_term.can_utf8 && (render_data.title[i] >= 0x80)) {
-                    /* Encode UTF-8. */
-                    int shift;
-                    if (render_data.title[i] < 0x800)
-                        shift = 1;
-                    else if (render_data.title[i] < 0x10000)
-                        shift = 2;
-                    else if (render_data.title[i] < 0x200000)
-                        shift = 3;
-                    else
-                        continue;
-                    *p++ = ~(0x7f >> shift) | ((render_data.title[i] >> (shift * 6)) & (0x3f >> shift));
-                    while (shift > 0) {
-                        shift--;
-                        *p++ = 0x80 | ((render_data.title[i] >> (shift * 6)) & 0x3f);
-                    }
-                } else if ((render_data.title[i] >= 0x20) && (render_data.title[i] <= 0x7e)) {
-                    *p++ = render_data.title[i];
-                }
-            }
-            *p++ = '\a';
-            *p   = '\0';
-            fputs(buf, CLI_RENDER_OUTPUT);
-            render_data.title[0] = '\0';
+        if (title[0])
+            cli_render_process_title(title);
+
+        /* Output any requested side-band messages, which may print something on the first line. */
+        if (sideband_len) {
+            fwrite(sideband, 1, sideband_len, render_output);
+            lines[0].invalidate = 1;
+            cursor_moved        = 1;
+            if (sideband_left)
+                thread_set_event(shared.wake);
         }
 
-        /* Don't render anything if rendering is blocked. */
-        if (render_data.block)
-            continue;
+        /* Redraw everything if the terminal's size or capabilities have changed. */
+        if ((term.size_x != cli_term.size_x) || (term.size_y != cli_term.size_y) || (term.can_utf8 != cli_term.can_utf8) || (term.color_level != cli_term.color_level) || (term.gfx_level != cli_term.gfx_level))
+            invalidate = 1;
+        term = cli_term;
 
-        /* Output any requested side-band messages. */
-        while (fifo8_num_used(&render_data.sideband))
-            fputc(fifo8_pop(&render_data.sideband), CLI_RENDER_OUTPUT);
+        cli_render_updatepalette();
 
-        /* Trigger invalidation on a mode transition. */
-        int mode_changed = pending && (render_data.mode != render_data.prev_mode);
-        if (mode_changed) {
-            if (render_data.prev_mode == CLI_RENDER_BLANK)
-                render_data.infobox = NULL; /* invalidate infobox when exiting BLANK */
-            else if (render_data.prev_mode == CLI_RENDER_GFX)
-                ATOMIC_STORE(cli_blit, 0); /* stop blitting when exiting GFX */
-            render_data.prev_mode      = render_data.mode;
-            render_data.invalidate_all = 1;
-            infobox_text[0]            = '\0';
-            cursor_x = cursor_y = -1;
-        }
-
-        /* Invalidate and redraw everything if requested. */
-        if (render_data.invalidate_all) {
-            render_data.invalidate_all = 0;
-
-            fputs("\033[3J", CLI_RENDER_OUTPUT);
-            cli_render_clearscreen(mode_changed);
+        if (invalidate) {
+            fputs("\033[3J", render_output);
+            cli_render_clearscreen();
             cursor_visible = -1;
-
-            if (render_data.prev_mode == CLI_RENDER_BLANK) {
-                cli_render_updateinfobox(infobox_text);
-            } else if (render_data.prev_mode >= CLI_RENDER_CGA) {
-                for (int i = 0; i < CLI_RENDER_MAX_LINES; i++)
-                    cli_render_updateline(i);
-            }
-            cli_render_updatecursor();
         }
-
-        /* The rendering data is only valid if there is a request. */
-        if (!pending)
-            continue;
 
         /* Render according to the current mode. */
-        switch (render_data.mode) {
-            case CLI_RENDER_BLANK:
-                /* Render infobox if it has changed. */
-                buf[0] = '\0';
-                if (render_data.infobox)
-                    snprintf(buf, sizeof(infobox_text), render_data.infobox, render_data.infobox_sx, render_data.infobox_sy);
-                if (strcmp(buf, infobox_text)) {
-                    strcpy(infobox_text, buf);
-                    cli_render_clearscreen(1);
-                    cli_render_updateinfobox(infobox_text);
-                }
-                break;
+        if (render_mode == CLI_RENDER_GFX) {
+            if (have_image && (new_image || invalidate)) {
+                cli_render_process_image();
+                image_time = plat_get_ticks();
+            }
+        } else if (render_mode == CLI_RENDER_BLANK) {
+            /* Render infobox if it has changed. */
+            snprintf(text, sizeof(text), infobox, cli_term.size_x, cli_term.size_y);
+            if (strcmp(text, infobox_text)) {
+                strcpy(infobox_text, text);
+                if (!invalidate)
+                    cli_render_clearscreen();
+                invalidate = 1;
+            }
+            if (invalidate)
+                cli_render_updateinfobox(infobox_text);
+        } else {
+            /* Clear the screen if the black color has changed, as that is also used outside the text. */
+            if ((render_mode == CLI_RENDER_CGA) && (cli_render_getcolor(0) != clear_color) && ((plat_get_ticks() - clear_time) >= CLI_RENDER_PALETTE_MS))
+                cli_render_clearscreen();
 
-            case CLI_RENDER_CGA:
-            case CLI_RENDER_MDA:
-                /* The text line count changes along with the character height. Clear the screen
-                   and forget about its contents, so that no lines beyond the new limits are left
-                   behind, and all lines within them are re-rendered as they come in. This is only
-                   done at the top, as the character height may change halfway through the screen. */
-                if ((render_data.y == 0) && (render_data.rowcount != render_data.prev_rowcount)) {
-                    render_data.prev_rowcount = render_data.rowcount;
-                    cli_render_clearscreen(1);
-                }
+            for (int i = 0; i < CLI_RENDER_MAX_LINES; i++)
+                cli_render_updateline(i);
+        }
+        cli_render_updatecursor();
 
-                /* Clear the screen if the black color has changed, as that is also used outside the text. */
-                if ((render_data.y == 0) && (render_data.mode == CLI_RENDER_CGA) && (cli_render_getcolor(0) != clear_color) && ((plat_get_ticks() - clear_time) >= CLI_RENDER_PALETTE_MS))
-                    cli_render_clearscreen(0);
-
-                /* Get line structure. */
-                cli_render_line_t *line = cli_render_getline(render_data.y);
-                if (!line)
-                    break;
-
-                /* Changing the blink mode affects characters which have not changed. */
-                if (render_data.do_blink != line->do_blink) {
-                    line->do_blink   = render_data.do_blink;
-                    line->invalidate = 1;
-                }
-
-                /* Hide cursor if it's disabled. */
-                if (!render_data.con)
-                    cursor_x = cursor_y = -1;
-
-                /* Copy framebuffer while looking for the cursor position. */
-                uint32_t fb_base = render_data.fb_base;
-                int      columns = 0;
-                for (int i = 0; (i < render_data.xlimit) && (columns < CLI_RENDER_FB_SIZE); i += render_data.xinc) {
-                    if (render_data.do_render)
-                        line->framebuffer[columns] = AS_U16(render_data.fb[(fb_base << 1) & render_data.fb_mask]);
-                    else
-                        line->framebuffer[columns] = 0;
-
-                    /* If the cursor is on this location, set it as the new cursor position. */
-                    if ((fb_base == render_data.ca) && render_data.con && ((cursor_x != columns) || (cursor_y != render_data.y))) {
-                        cursor_x     = columns;
-                        cursor_y     = render_data.y;
-                        cursor_moved = 1;
-                    }
-
-                    columns++;
-                    fb_base += render_data.fb_step;
-                }
-
-                /* Render the entire line if the text column count has changed. */
-                if (columns != line->columns) {
-                    line->columns    = columns;
-                    line->invalidate = 1;
-                }
-
-                cli_render_updateline(render_data.y);
-                cli_render_updatecursor();
-                break;
-
-            case CLI_RENDER_GFX:
-                /* Make sure we have a framebuffer, and it's time to render. */
-                if (!render_data.blit_fb || !render_data.blit_lines || !(time(NULL) - gfx_last)) /* render at ~1 fps minus rendering time */
-                    break;
-
-                /* Reset formatting and move cursor to top left corner. */
-                sprintf(cli_render_clearbg(buf), "\033[1H");
-                fputs(buf, CLI_RENDER_OUTPUT);
-
-                if (cli_term.gfx_level & (TERM_GFX_PNG | TERM_GFX_PNG_KITTY)) {
-                    /* Initialize PNG data. */
-                    png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-                    png_size            = 0;
-                    png_first = png_current = malloc(sizeof(cli_render_png_t));
-                    png_first->size         = 0;
-                    png_first->next         = NULL;
-
-                    /* Set write function. */
-                    png_set_write_fn(png_ptr, NULL, cli_render_process_pngwrite, cli_render_process_pngflush);
-
-                    /* Output PNG to data buffer. */
-                    png_infop info_ptr = png_create_info_struct(png_ptr);
-                    png_set_IHDR(png_ptr, info_ptr, render_data.blit_sx, render_data.blit_sy,
-                                 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
-                                 PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
-                    png_write_info(png_ptr, info_ptr);
-                    png_write_image(png_ptr, render_data.blit_lines);
-                    png_write_end(png_ptr, NULL);
-
-                    /* Output PNG from data buffer according to the terminal's capabilities. */
-                    if (cli_term.gfx_level & TERM_GFX_PNG) {
-                        /* Output header. */
-                        fprintf(CLI_RENDER_OUTPUT, "\033]1337;File=name=aS5wbmc=;size=%d:", png_size); /* i.png */
-
-                        /* Output image. */
-                        while (png_first) {
-                            /* Output chunk data as base64. */
-                            cli_render_process_base64(png_first->buffer, png_first->size);
-
-                            /* Move on to the next chunk. */
-                            png_current = png_first;
-                            png_first   = png_first->next;
-                            free(png_current);
-                        }
-
-                        /* Output terminator. */
-                        fputc('\a', CLI_RENDER_OUTPUT);
-                    } else if (cli_term.gfx_level & TERM_GFX_PNG_KITTY) {
-                        /* Output image in chunks of up to 4096
-                           base64-encoded bytes (3072 real bytes). */
-                        int first = 1;
-                        while (png_first) {
-                            /* Output header. */
-                            fputs("\033_G", CLI_RENDER_OUTPUT);
-                            if (first) {
-                                first = 0;
-                                fputs("a=T,f=100,q=1,", CLI_RENDER_OUTPUT);
-                            }
-                            fprintf(CLI_RENDER_OUTPUT, "m=%d;", !!png_first->next);
-
-                            /* Output chunk data as base64. */
-                            cli_render_process_base64(png_first->buffer, png_first->size);
-
-                            /* Output terminator. */
-                            fputs("\033\\", CLI_RENDER_OUTPUT);
-
-                            /* Move on to the next chunk. */
-                            png_current = png_first;
-                            png_first   = png_first->next;
-                            free(png_current);
-                        }
-                    }
-                } else if (cli_term.gfx_level & TERM_GFX_SIXEL) {
-                    cli_render_process_sixel(render_data.blit_fb, render_data.blit_sx, render_data.blit_sy);
-                }
-
-                /* Update render time to keep track of framerate. */
-                gfx_last = time(NULL);
-                break;
-
-            default:
-                break;
+        /* Let more changes come in before the next update. */
+        if (!timeout) {
+            fflush(render_output);
+            plat_delay_ms(CLI_RENDER_FRAME_MS);
         }
     }
 }
@@ -1588,13 +1677,27 @@ cli_render_process(void *priv)
 void
 cli_render_init(void)
 {
+    /* Use a separate output buffer, so that each update is written at once. */
+    int fd = dup(fileno(stderr));
+    if (fd >= 0)
+        render_output = fdopen(fd, "w");
+    if (render_output)
+        setvbuf(render_output, NULL, _IOFBF, 65536);
+    else
+        render_output = stderr;
+
+    fifo8_create(&shared.sideband, 0x1000);
+    shared.lock   = thread_create_mutex();
+    shared.wake   = thread_create_event();
+    shared.parked = thread_create_event();
+
     /* Try loading libsixel. */
     libsixel_handle = dynld_module(PATH_LIBSIXEL_DLL, libsixel_imports);
     if (!libsixel_handle)
         libsixel_handle = dynld_module(PATH_LIBSIXEL_DLL_ALT, libsixel_imports);
     if (libsixel_handle && sixel_output_new && sixel_encode) {
         /* Create output object. */
-        sixel_output_new(&libsixel_output, cli_render_process_sixelwrite, CLI_RENDER_OUTPUT, NULL);
+        sixel_output_new(&libsixel_output, cli_render_process_sixelwrite, render_output, NULL);
         if (!libsixel_output)
             goto no_libsixel;
 
@@ -1635,29 +1738,28 @@ no_libsixel:
     cli_render_resetpal();
 
     /* Start rendering thread. */
-    fifo8_create(&render_data.sideband, 0x1000);
-    render_data.wake_render_thread = thread_create_event();
-    render_data.render_complete    = thread_create_event();
-    render_data.thread             = thread_create(cli_render_process, NULL);
+    shared.thread = thread_create(cli_render_process, NULL);
 }
 
 void
 cli_render_close(void)
 {
-    /* Wait for the rendering thread to finish. */
-    thread_wait_event(render_data.render_complete, -1);
-    thread_set_event(render_data.render_complete); /* to avoid deadlocks just in case */
+    /* Stop the rendering thread. */
+    thread_wait_mutex(shared.lock);
+    shared.quit = 1;
+    thread_release_mutex(shared.lock);
+    thread_set_event(shared.wake);
+    thread_wait(shared.thread);
 
     /* Restore terminal state. */
-    render_data.block = 2;
-    cli_render_monitorenter();
+    cli_render_restoreterm();
 
-    /* Clean up. There shouldn't be any race conditions with
-       the blit thread, as this is called after video_close. */
-    if (render_data.blit_lines)
-        free(render_data.blit_lines);
-    if (render_data.blit_fb)
-        free(render_data.blit_fb);
+    /* Clean up. The blit thread is already gone, as this is called after video_close. The lock and
+       events are left alone, as the input thread may still be using them until the process exits. */
+    for (int i = 0; i < 2; i++) {
+        free(images[i].lines);
+        free(images[i].fb);
+    }
     if (sixel_colors)
         free(sixel_colors);
     if (libsixel_handle) {
@@ -1667,5 +1769,6 @@ cli_render_close(void)
     }
 
     /* Reset terminal and switch back to xterm's Main Screen Buffer. */
-    fputs("\033[0m\033[999H\033[?25h\033[?1049l", CLI_RENDER_OUTPUT);
+    fputs("\033[0m\033[999H\033[?25h\033[?1049l", render_output);
+    fflush(render_output);
 }
