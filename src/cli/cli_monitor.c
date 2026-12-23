@@ -1850,10 +1850,12 @@ void
 cli_monitor_close(void)
 {
 #ifndef _WIN32
-    /* Stop and close libedit. */
-    if (rl_callback_handler_remove)
-        rl_callback_handler_remove();
-    if (libedit_handle)
+    /* Stop and close libedit, only once as both the CLI and SDL UI call this. */
+    if (libedit_handle) {
+        if (rl_callback_handler_remove)
+            rl_callback_handler_remove();
         dynld_close(libedit_handle);
+        libedit_handle = NULL;
+    }
 #endif
 }
