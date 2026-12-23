@@ -731,7 +731,7 @@ cli_input_param(int c)
 void
 cli_input_process(void *priv)
 {
-    int c = 0, state = VT_GROUND, prev_state = VT_GROUND;
+    int c = 0, state = VT_GROUND, prev_state = VT_GROUND, esc_state = VT_GROUND;
     int mouse_x_prev = 0;
     int mouse_y_prev = 0;
 #ifdef _WIN32
@@ -837,7 +837,8 @@ cli_input_process(void *priv)
                     cli_input_send(0x0001, 0);
                     state = VT_GROUND;
                 } else {
-                    state = VT_ESCAPE;
+                    esc_state = state;
+                    state     = VT_ESCAPE;
                 }
                 continue;
 
@@ -926,7 +927,9 @@ monitor:
                     case 0x5c:
                     case 0x60 ... 0x7f:
                         cli_input_clear(c);
-                        cli_input_esc_dispatch(c);
+                        /* A control string's terminator is not a key press. */
+                        if ((c != 0x5c) || (esc_state < VT_DCS_ENTRY) || (esc_state > VT_OSC_STRING))
+                            cli_input_esc_dispatch(c);
                         state = VT_GROUND;
                         break;
 
