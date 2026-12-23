@@ -33,10 +33,11 @@
 #include <86box/cli.h>
 #include <86box/config.h>
 #include <86box/device.h>
+#include <86box/fat_image.h>
 #include <86box/timer.h>
 #include <86box/media.h>
+#include <86box/media_series.h>
 #include <86box/plat.h>
-#include <86box/plat_dir.h>
 #include <86box/plat_dynld.h>
 #include <86box/runctl.h>
 #include <86box/thread.h>
@@ -177,38 +178,46 @@ cli_monitor_parsefile(char *path, uint8_t allow_dir, uint8_t wp)
         return -4;
     }
 
-    FILE *f = fopen(path, "rb");
-    DIR  *dir;
-    if (f) {
-        fclose(f);
-        if (!wp) {
-            f = fopen(path, "ab");
-            if (f) {
-                fclose(f);
-            } else {
-                if (errno == EPERM)
-                    fprintf(CLI_RENDER_OUTPUT, "No permission to write file, enabling write protection.\n");
-                else
-                    fprintf(CLI_RENDER_OUTPUT, "File is read-only, enabling write protection.\n");
-                wp = 1;
-            }
-        }
-        return wp;
-    } else if ((dir = opendir(path))) {
-        closedir(dir);
-        if (allow_dir) {
+    /* Handle the write protection prefix, which the media code also accepts. */
+    if (!strncmp(path, "wp://", 5)) {
+        path += 5;
+        wp = 1;
+    }
+
+    /* Folders are not opened for writing, as they are converted to a temporary image. */
+    if (plat_dir_check(path)) {
+        if (allow_dir)
             return wp;
-        } else {
-            fprintf(CLI_RENDER_OUTPUT, "Not a file: %s\n", path);
-            return -3;
+        fprintf(CLI_RENDER_OUTPUT, "Not a file: %s\n", path);
+        return -3;
+    }
+
+    /* Check if the file can be read. */
+    FILE *f = plat_fopen(path, "rb");
+    if (!f) {
+        if ((errno == EPERM) || (errno == EACCES)) {
+            fprintf(CLI_RENDER_OUTPUT, "No permission to read file: %s\n", path);
+            return -2;
         }
-    } else if (errno == EPERM) {
-        fprintf(CLI_RENDER_OUTPUT, "No permission to read file: %s\n", path);
-        return -2;
-    } else {
-        fprintf(CLI_RENDER_OUTPUT, "File not found %d: %s\n", errno, path);
+        fprintf(CLI_RENDER_OUTPUT, "File not found: %s\n", path);
         return -1;
     }
+    fclose(f);
+
+    /* Check if the file can be written. Playlists and archives are only ever read. */
+    if (!wp && !media_series_is_m3u(path) && !fat_image_is_source(path)) {
+        f = plat_fopen(path, "ab");
+        if (f) {
+            fclose(f);
+        } else {
+            if ((errno == EPERM) || (errno == EACCES))
+                fprintf(CLI_RENDER_OUTPUT, "No permission to write file, enabling write protection.\n");
+            else
+                fprintf(CLI_RENDER_OUTPUT, "File is read-only, enabling write protection.\n");
+            wp = 1;
+        }
+    }
+    return wp;
 }
 
 static int
@@ -223,11 +232,52 @@ cli_monitor_parsemediaid(media_cmd_t *cmd, char *id_s)
 }
 
 static void
-cli_monitor_mediaresult(media_result_t ret)
+cli_monitor_leftout(int left_out)
+{
+    /* List reasons why some files are missing from an image built from a folder or archive. */
+    if (left_out & FAT_IMAGE_LEFT_OUT_SPACE)
+        fprintf(CLI_RENDER_OUTPUT, "Some files were left out, as they don't fit on the image.\n");
+    if (left_out & FAT_IMAGE_LEFT_OUT_ROOT)
+        fprintf(CLI_RENDER_OUTPUT, "Some files were left out, as the top folder has too many files.\n");
+    if (left_out & FAT_IMAGE_LEFT_OUT_READ)
+        fprintf(CLI_RENDER_OUTPUT, "Some files were left out or are incomplete, as they could not be read.\n");
+}
+
+static void
+cli_monitor_folderresult(int fat_result)
+{
+    /* Explain why an image could not be built from a folder or archive. */
+    switch (fat_result) {
+        case FAT_IMAGE_UNSUPPORTED:
+            fprintf(CLI_RENDER_OUTPUT, "The drive does not support folders or archives.\n");
+            break;
+
+        case FAT_IMAGE_FULL:
+            fprintf(CLI_RENDER_OUTPUT, "The folder or archive does not fit on the image.\n");
+            break;
+
+        case FAT_IMAGE_ROOT_FULL:
+            fprintf(CLI_RENDER_OUTPUT, "The top folder has too many files.\n");
+            break;
+
+        case FAT_IMAGE_READ_ERROR:
+            fprintf(CLI_RENDER_OUTPUT, "Could not read the folder or archive.\n");
+            break;
+
+        default:
+            fprintf(CLI_RENDER_OUTPUT, "Could not build an image from the folder or archive.\n");
+            break;
+    }
+}
+
+static void
+cli_monitor_mediaresult(media_result_t ret, media_status_t *status)
 {
     /* Explain why a media command did nothing. */
     switch (ret) {
         case MEDIA_OK:
+            if (status)
+                cli_monitor_leftout(status->left_out);
             break;
 
         case MEDIA_ERR_INVALID:
@@ -239,7 +289,7 @@ cli_monitor_mediaresult(media_result_t ret)
             break;
 
         case MEDIA_ERR_FOLDER:
-            fprintf(CLI_RENDER_OUTPUT, "Could not build an image from the folder or archive.\n");
+            cli_monitor_folderresult(status ? status->fat_result : FAT_IMAGE_OK);
             break;
 
         case MEDIA_ERR_LOAD:
@@ -282,7 +332,9 @@ cli_monitor_mediaload(int argc, char **argv, const void *priv)
             argv[2]);
 
     /* Mount image. */
-    cli_monitor_mediaresult(media_mount(cmd->kind, id, argv[2], wp, NULL));
+    media_status_t status = { 0 };
+    media_result_t ret    = media_mount(cmd->kind, id, argv[2], wp, &status);
+    cli_monitor_mediaresult(ret, &status);
 }
 
 static void
@@ -296,8 +348,9 @@ cli_monitor_mediaload_nowp(int argc, char **argv, const void *priv)
     if (id < 0)
         return;
 
-    /* Validate file path. */
-    if (cli_monitor_parsefile(argv[2], cmd->allow_dir, 1) < 0)
+    /* Validate file path, unless this is a host CD-ROM drive. */
+    if (((cmd->kind != MEDIA_CDROM) || strncmp(argv[2], "ioctl://", 8)) &&
+        (cli_monitor_parsefile(argv[2], cmd->allow_dir, 1) < 0))
         return;
 
     /* Provide feedback. */
@@ -305,7 +358,9 @@ cli_monitor_mediaload_nowp(int argc, char **argv, const void *priv)
             cmd->drive, id, argv[2]);
 
     /* Mount image. */
-    cli_monitor_mediaresult(media_mount(cmd->kind, id, argv[2], 0, NULL));
+    media_status_t status = { 0 };
+    media_result_t ret    = media_mount(cmd->kind, id, argv[2], 0, &status);
+    cli_monitor_mediaresult(ret, &status);
 }
 
 static void
@@ -324,7 +379,7 @@ cli_monitor_mediaeject(int argc, char **argv, const void *priv)
             cmd->drive, id);
 
     /* Eject image. */
-    cli_monitor_mediaresult(media_eject(cmd->kind, id));
+    cli_monitor_mediaresult(media_eject(cmd->kind, id), NULL);
 }
 
 static void
