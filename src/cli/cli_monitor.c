@@ -30,23 +30,35 @@
 #    include <unistd.h>
 #endif
 #include <86box/86box.h>
+#include "cpu.h"
+#include <86box/device.h>
+#include <86box/mem.h>
+#include <86box/timer.h>
+#include <86box/cassette.h>
+#include <86box/cdrom.h>
 #include <86box/cli.h>
 #include <86box/config.h>
-#include <86box/device.h>
 #include <86box/fat_image.h>
-#include <86box/timer.h>
+#include <86box/machine.h>
 #include <86box/media.h>
 #include <86box/media_series.h>
+#include <86box/midi.h>
+#include <86box/network.h>
+#include <86box/pcmcia.h>
 #include <86box/plat.h>
 #include <86box/plat_dynld.h>
 #include <86box/runctl.h>
+#include <86box/sound.h>
 #include <86box/thread.h>
+#include <86box/ui.h>
+#include <86box/usb.h>
 #include <86box/version.h>
 #include <86box/video.h>
 
 #define MONITOR_CMD_EXIT      0x01
 #define MONITOR_CMD_UNBOUNDED 0x02
 #define MONITOR_CMD_NOQUOTE   0x04
+#define MONITOR_CMD_LOWPRIO   0x08 /* other commands take priority when abbreviated */
 
 #ifndef _WIN32
 #    ifdef __APPLE__
@@ -296,6 +308,14 @@ cli_monitor_mediaresult(media_result_t ret, media_status_t *status)
             fprintf(CLI_RENDER_OUTPUT, "Could not load the image.\n");
             break;
 
+        case MEDIA_ERR_UNSUPPORTED:
+            fprintf(CLI_RENDER_OUTPUT, "Not supported by this type of drive.\n");
+            break;
+
+        case MEDIA_ERR_NO_ADJACENT:
+            fprintf(CLI_RENDER_OUTPUT, "There is no such image.\n");
+            break;
+
         case MEDIA_ERR_PLAYLIST:
             fprintf(CLI_RENDER_OUTPUT, "Could not read the playlist, or it lists no images.\n");
             break;
@@ -380,6 +400,325 @@ cli_monitor_mediaeject(int argc, char **argv, const void *priv)
 
     /* Eject image. */
     cli_monitor_mediaresult(media_eject(cmd->kind, id), NULL);
+}
+
+static const struct {
+    const char  *name;
+    media_kind_t kind;
+} media_types[] = {
+    // clang-format off
+    { "cas",   MEDIA_CASSETTE  },
+    { "cart",  MEDIA_CARTRIDGE },
+    { "fdd",   MEDIA_FLOPPY    },
+    { "cd",    MEDIA_CDROM     },
+    { "rdisk", MEDIA_RDISK     },
+    { "mo",    MEDIA_MO        },
+    { "tape",  MEDIA_TAPE      },
+    { "md",    MEDIA_MD        },
+    { 0 }
+    // clang-format on
+};
+
+static void
+cli_monitor_mediastep(int argc, char **argv, const void *priv)
+{
+    /* Find drive type. */
+    int type;
+    for (type = 0; media_types[type].name; type++) {
+        if (!stricmp(argv[1], media_types[type].name))
+            break;
+    }
+    if (!media_types[type].name) {
+        fprintf(CLI_RENDER_OUTPUT, "Invalid drive type, expected one of:");
+        for (type = 0; media_types[type].name; type++)
+            fprintf(CLI_RENDER_OUTPUT, " %s", media_types[type].name);
+        fputc('\n', CLI_RENDER_OUTPUT);
+        return;
+    }
+
+    /* Read and validate ID. */
+    media_cmd_t cmd = { media_types[type].kind, 0, media_types[type].name };
+    int         id  = cli_monitor_parsemediaid(&cmd, argv[2]);
+    if (id < 0)
+        return;
+
+    /* Mount the previous or next image, or reload the last one. */
+    int            dir    = *((const int *) priv);
+    media_status_t status = { 0 };
+    media_result_t ret    = dir ? media_step(cmd.kind, id, dir, &status) : media_reload(cmd.kind, id);
+
+    /* Provide feedback. */
+    if (ret == MEDIA_OK) {
+        char path[MAX_IMAGE_PATH_LEN];
+        fprintf(CLI_RENDER_OUTPUT, "Inserted image into %s %d: %s\n", cmd.drive, id, media_get_path(cmd.kind, id, path, sizeof(path)));
+    }
+    cli_monitor_mediaresult(ret, &status);
+}
+
+static void
+cli_monitor_casload(int argc, char **argv, const void *priv)
+{
+    /* There is only one cassette deck, so add its ID. */
+    char *new_argv[] = { argv[0], "0", argv[1], argv[2] };
+    cli_monitor_mediaload(argc + 1, new_argv, priv);
+}
+
+static void
+cli_monitor_caseject(int argc, char **argv, const void *priv)
+{
+    char *new_argv[] = { argv[0], "0" };
+    cli_monitor_mediaeject(argc + 1, new_argv, priv);
+}
+
+enum {
+    CASSETTE_PLAY = 0,
+    CASSETTE_RECORD,
+    CASSETTE_REWIND,
+    CASSETTE_END
+};
+
+static void
+cli_monitor_cassette_process(void *priv)
+{
+    /* The deck may have gone away in a hard reset. */
+    if (!cassette)
+        return;
+
+    switch (*((int *) priv)) {
+        case CASSETTE_PLAY:
+        case CASSETTE_RECORD:
+            pc_cas_set_mode(cassette, *((int *) priv) == CASSETTE_RECORD);
+            break;
+
+        case CASSETTE_REWIND:
+            pc_cas_rewind(cassette);
+            break;
+
+        case CASSETTE_END:
+            pc_cas_append(cassette);
+            break;
+    }
+}
+
+static void
+cli_monitor_cassette(int argc, char **argv, const void *priv)
+{
+    static const char *actions[]  = { "play", "record", "rewind", "end" };
+    static const char *feedback[] = { "Cassette set to play.", "Cassette set to record.", "Cassette rewound.", "Cassette forwarded to the end." };
+
+    int action;
+    for (action = 0; action < (sizeof(actions) / sizeof(actions[0])); action++) {
+        if (!stricmp(argv[1], actions[action]))
+            break;
+    }
+    if (action >= (sizeof(actions) / sizeof(actions[0]))) {
+        fprintf(CLI_RENDER_OUTPUT, "Invalid action, expected play, record, rewind or end.\n");
+        return;
+    }
+
+    if (!media_is_present(MEDIA_CASSETTE, 0)) {
+        fprintf(CLI_RENDER_OUTPUT, "The drive is not attached.\n");
+        return;
+    } else if (media_is_empty(MEDIA_CASSETTE, 0)) {
+        fprintf(CLI_RENDER_OUTPUT, "There is no cassette in the drive.\n");
+        return;
+    }
+
+    runctl_call_wait(cli_monitor_cassette_process, &action);
+    fprintf(CLI_RENDER_OUTPUT, "%s\n", feedback[action]);
+}
+
+static void
+cli_monitor_cdmute(int argc, char **argv, const void *priv)
+{
+    /* Read and validate ID. */
+    int id = cli_monitor_parsemediaid((media_cmd_t *) priv, argv[1]);
+    if (id < 0)
+        return;
+    if (!media_is_present(MEDIA_CDROM, id)) {
+        fprintf(CLI_RENDER_OUTPUT, "The drive is not attached.\n");
+        return;
+    }
+
+    cdrom[id].sound_on ^= 1;
+    sound_cd_thread_reset();
+    media_changed(MEDIA_CDROM, id); /* save configuration and update UI */
+    fprintf(CLI_RENDER_OUTPUT, "CD audio on drive %d %smuted.\n", id, cdrom[id].sound_on ? "un" : "");
+}
+
+/* These are large, and only used by the thread the monitor is on. */
+static usb_port_info_t usb_ports[USB_PORTS_MAX];
+
+static void
+cli_monitor_usb(int argc, char **argv, const void *priv)
+{
+    /* Read action. */
+    int plug = !stricmp(argv[1], "plug");
+    if (!plug && stricmp(argv[1], "unplug")) {
+        fprintf(CLI_RENDER_OUTPUT, "Invalid action, expected plug or unplug.\n");
+        return;
+    }
+
+    /* Handle devices added through the machine's configuration. */
+    for (int slot = 0; slot < USB_SLOTS; slot++) {
+        if (!usb_slot_device(slot) || stricmp(argv[2], usb_slot_internal_name(slot)))
+            continue;
+        if (argc > 2) {
+            fprintf(CLI_RENDER_OUTPUT, "Images can only be plugged into a port.\n");
+            return;
+        }
+        usb_slot_want(slot, plug);
+        config_save();
+        fprintf(CLI_RENDER_OUTPUT, "%s USB device: %s\n", plug ? "Plugging" : "Unplugging", argv[2]);
+        return;
+    }
+
+    /* Find port. */
+    int port, ports = MIN(usb_ports_get(usb_ports, USB_PORTS_MAX), USB_PORTS_MAX);
+    for (port = 0; port < ports; port++) {
+        if (!stricmp(argv[2], usb_ports[port].label))
+            break;
+    }
+    if (port >= ports) {
+        fprintf(CLI_RENDER_OUTPUT, "No such USB port or device: %s\n", argv[2]);
+        return;
+    }
+
+    /* Unplug flash drive. */
+    char *label = usb_ports[port].label;
+    if (!plug) {
+        if (argc > 2) {
+            fprintf(CLI_RENDER_OUTPUT, "No image is required to unplug.\n");
+        } else if (usb_ports[port].state == USB_PORT_DEVICE) {
+            fprintf(CLI_RENDER_OUTPUT, "Port %s has a device, unplug it by name instead.\n", label);
+        } else {
+            usb_port_flash_want(label, NULL, 0);
+            config_save();
+            fprintf(CLI_RENDER_OUTPUT, "Unplugging flash drive from USB port %s.\n", label);
+        }
+        return;
+    }
+
+    /* Validate port and image. */
+    if (argc < 3) {
+        fprintf(CLI_RENDER_OUTPUT, "An image is required to plug a flash drive.\n");
+        return;
+    } else if (usb_ports[port].state == USB_PORT_DEVICE) {
+        fprintf(CLI_RENDER_OUTPUT, "Port %s is in use by a device.\n", label);
+        return;
+    }
+    int wp = cli_monitor_parsefile(argv[3], 1, (argc >= 4) && cli_monitor_parsebool(argv[4]));
+    if (wp < 0)
+        return;
+    char *path = argv[3];
+    if (!strncmp(path, "wp://", 5))
+        path += 5;
+
+    /* Build an image if this is a folder or archive. */
+    int left_out = 0;
+    if (fat_image_is_source(path)) {
+        int fat_result = usb_flash_prepare_folder(path, &left_out);
+        if (fat_result != FAT_IMAGE_OK) {
+            cli_monitor_folderresult(fat_result);
+            return;
+        }
+    } else {
+        FILE *f = plat_fopen64(path, "rb");
+        if (f) {
+            fseeko64(f, 0, SEEK_END);
+            int valid = ftello64(f) >= 512;
+            fclose(f);
+            if (!valid) {
+                fprintf(CLI_RENDER_OUTPUT, "Not a disk image: %s\n", path);
+                return;
+            }
+        }
+    }
+
+    /* Plug flash drive. */
+    usb_port_flash_want(label, path, wp);
+    config_save();
+    fprintf(CLI_RENDER_OUTPUT, "Plugging %sflash drive into USB port %s: %s\n", wp ? "write-protected " : "", label, path);
+    cli_monitor_leftout(left_out);
+}
+
+static void
+cli_monitor_pccard(int argc, char **argv, const void *priv)
+{
+    /* Read and validate socket. */
+    int socket = (argv[2][0] | 0x20) - 'a';
+    if (!pcmcia_slots_active()) {
+        fprintf(CLI_RENDER_OUTPUT, "The emulated machine has no PC Card sockets.\n");
+        return;
+    } else if (argv[2][1] || (socket < 0) || (socket >= PCMCIA_SOCKETS)) {
+        fprintf(CLI_RENDER_OUTPUT, "Invalid PC Card socket, expected a-%c.\n", 'a' + PCMCIA_SOCKETS - 1);
+        return;
+    }
+
+    if (!stricmp(argv[1], "eject")) {
+        pcmcia_request_card(socket, 0);
+        fprintf(CLI_RENDER_OUTPUT, "Ejecting card from PC Card socket %c.\n", 'a' + socket);
+    } else if (!stricmp(argv[1], "insert")) {
+        /* List available cards if this one is not valid. */
+        int type = (argc >= 3) ? pcmcia_card_get_from_internal_name(argv[3]) : 0;
+        if (type <= 0) {
+            fprintf(CLI_RENDER_OUTPUT, "Invalid PC Card, expected one of:\n");
+            for (type = 1; type < pcmcia_card_count(); type++)
+                fprintf(CLI_RENDER_OUTPUT, "  %s - %s\n", pcmcia_card_get_internal_name(type), pcmcia_card_get_name(type));
+            return;
+        }
+        pcmcia_request_card(socket, type);
+        fprintf(CLI_RENDER_OUTPUT, "Inserting card into PC Card socket %c: %s\n", 'a' + socket, pcmcia_card_get_name(type));
+    } else if (!stricmp(argv[1], "cf")) {
+        /* Validate file path. */
+        if (argc < 3) {
+            fprintf(CLI_RENDER_OUTPUT, "An image is required to insert a CompactFlash card.\n");
+            return;
+        }
+        int wp = cli_monitor_parsefile(argv[3], 0, (argc >= 4) && cli_monitor_parsebool(argv[4]));
+        if (wp < 0)
+            return;
+        char *path = argv[3];
+        if (!strncmp(path, "wp://", 5))
+            path += 5;
+
+        if (!pcmcia_cf_insert_image(socket, path, wp)) {
+            fprintf(CLI_RENDER_OUTPUT, "Could not load the image.\n");
+            return;
+        }
+        fprintf(CLI_RENDER_OUTPUT, "Inserting %sCompactFlash card into PC Card socket %c: %s\n", wp ? "write-protected " : "", 'a' + socket, path);
+    } else {
+        fprintf(CLI_RENDER_OUTPUT, "Invalid action, expected insert, cf or eject.\n");
+        return;
+    }
+    config_save();
+}
+
+static int
+cli_monitor_netpresent(int id)
+{
+    /* PC Card sockets come after the regular cards. */
+    if (id < NET_CARD_MAX)
+        return network_dev_available(id);
+    else
+        return pcmcia_enabled && pcmcia_card_is_network(pcmcia_card_type[id - NET_CARD_MAX]);
+}
+
+static void
+cli_monitor_net(int argc, char **argv, const void *priv)
+{
+    /* Read and validate ID. */
+    int id;
+    if ((sscanf(argv[1], "%d", &id) != 1) || (id < 0) || (id >= NET_CONF_MAX) || !cli_monitor_netpresent(id)) {
+        fprintf(CLI_RENDER_OUTPUT, "No such network card, use the status command to list them.\n");
+        return;
+    }
+
+    int connect = cli_monitor_parsebool(argv[2]);
+    network_connect(id, connect);
+    ui_sb_update_icon_state(SB_NETWORK | id, !connect);
+    config_save();
+    fprintf(CLI_RENDER_OUTPUT, "Network card %d %sconnected.\n", id, connect ? "" : "dis");
 }
 
 static void
@@ -600,6 +939,189 @@ cli_monitor_screenshot(int argc, char **argv, const void *priv)
 }
 
 static void
+cli_monitor_power_process(void *priv)
+{
+    machine_power_button_press();
+}
+
+static void
+cli_monitor_power(int argc, char **argv, const void *priv)
+{
+    if (machine_power_button_type() < 0) {
+        fprintf(CLI_RENDER_OUTPUT, "The emulated machine has no power button.\n");
+        return;
+    }
+
+    runctl_call_wait(cli_monitor_power_process, NULL);
+    fprintf(CLI_RENDER_OUTPUT, "Power button pressed.\n");
+}
+
+static void
+cli_monitor_setup(int argc, char **argv, const void *priv)
+{
+    if (!machine_pc98_has_setup_menu(machine)) {
+        fprintf(CLI_RENDER_OUTPUT, "Only supported on PC-98 machines with a setup menu.\n");
+        return;
+    }
+
+    fprintf(CLI_RENDER_OUTPUT, "Hard resetting emulated machine into its setup menu.\n");
+    machine_pc98_hard_reset_setup();
+}
+
+static void
+cli_monitor_nmi_process(void *priv)
+{
+    nmi_raise();
+}
+
+static void
+cli_monitor_nmi(int argc, char **argv, const void *priv)
+{
+    runctl_call_wait(cli_monitor_nmi_process, NULL);
+    fprintf(CLI_RENDER_OUTPUT, "Non-maskable interrupt raised.\n");
+}
+
+static void
+cli_monitor_turbo(int argc, char **argv, const void *priv)
+{
+    if (!cpu_turbo_button_available()) {
+        fprintf(CLI_RENDER_OUTPUT, "The emulated machine has no turbo button.\n");
+        return;
+    }
+
+    cpu_turbo_button_set(!cpu_turbo_button_get());
+    fprintf(CLI_RENDER_OUTPUT, "Turbo %sabled.\n", cpu_turbo_button_get() ? "en" : "dis");
+}
+
+static void
+cli_monitor_interpreter(int argc, char **argv, const void *priv)
+{
+    if (!cpu_use_dynarec) {
+        fprintf(CLI_RENDER_OUTPUT, "The dynamic recompiler is not enabled on this machine.\n");
+        return;
+    }
+
+    cpu_force_interpreter ^= 1;
+    ui_update_force_interpreter();
+    fprintf(CLI_RENDER_OUTPUT, "Interpreter %sforced.\n", cpu_force_interpreter ? "" : "no longer ");
+}
+
+static void
+cli_monitor_mute(int argc, char **argv, const void *priv)
+{
+    sound_muted ^= 1;
+    config_save();
+    fprintf(CLI_RENDER_OUTPUT, "Sound %smuted.\n", sound_muted ? "" : "un");
+}
+
+static void
+cli_monitor_volume(int argc, char **argv, const void *priv)
+{
+    if (argc >= 1) {
+        int gain;
+        if ((sscanf(argv[1], "%d", &gain) != 1) || (gain < -18) || (gain > 18)) {
+            fprintf(CLI_RENDER_OUTPUT, "Invalid gain, expected -18 to 18.\n");
+            return;
+        }
+        sound_gain = gain;
+        config_save();
+    }
+    fprintf(CLI_RENDER_OUTPUT, "Sound gain is %+d dB%s.\n", sound_gain, sound_muted ? " (muted)" : "");
+}
+
+static void
+cli_monitor_midi(int argc, char **argv, const void *priv)
+{
+    static const struct {
+        const char *name, *feedback;
+        int         cmd;
+    } midi_cmds[] = {
+        // clang-format off
+        { "gm",   "Sent General MIDI reset.", MIDI_CMD_GM_ON         },
+        { "gs",   "Sent GS reset.",           MIDI_CMD_GS_RESET      },
+        { "xg",   "Sent XG reset.",           MIDI_CMD_XG_ON         },
+        { "mt32", "Sent MT-32 reset.",        MIDI_CMD_MT32_RESET    },
+        { "off",  "Turned all notes off.",    MIDI_CMD_ALL_NOTES_OFF },
+        { 0 }
+        // clang-format on
+    };
+
+    for (int i = 0; midi_cmds[i].name; i++) {
+        if (stricmp(argv[1], midi_cmds[i].name))
+            continue;
+        if (midi_output_device_current <= 0) {
+            fprintf(CLI_RENDER_OUTPUT, "There is no MIDI output device.\n");
+            return;
+        }
+        runctl_sync_pause();
+        midi_out_send_command(midi_cmds[i].cmd);
+        runctl_sync_resume();
+        fprintf(CLI_RENDER_OUTPUT, "%s\n", midi_cmds[i].feedback);
+        return;
+    }
+    fprintf(CLI_RENDER_OUTPUT, "Invalid action, expected gm, gs, xg, mt32 or off.\n");
+}
+
+static void
+cli_monitor_status(int argc, char **argv, const void *priv)
+{
+    /* Print machine status. */
+    fprintf(CLI_RENDER_OUTPUT, "Machine: %s\n", machine_getname(machine));
+    fprintf(CLI_RENDER_OUTPUT, "State: %s, %d%% speed%s\n", runctl_paused() ? "paused" : "running", runctl_speed(),
+            (runctl_mode() == RUN_MODE_FAST) ? ", fast forward" : "");
+    if (cpu_turbo_button_available())
+        fprintf(CLI_RENDER_OUTPUT, "Turbo: %s\n", cpu_turbo_button_get() ? "on" : "off");
+    fprintf(CLI_RENDER_OUTPUT, "Sound: %+d dB%s\n", sound_gain, sound_muted ? ", muted" : "");
+
+    /* Print drives. */
+    char path[MAX_IMAGE_PATH_LEN];
+    for (int type = 0; media_types[type].name; type++) {
+        media_kind_t kind = media_types[type].kind;
+        for (int id = 0; id < media_drive_count(kind); id++) {
+            if (!media_is_present(kind, id))
+                continue;
+            int empty = media_is_empty(kind, id);
+            fprintf(CLI_RENDER_OUTPUT, "%s %d: %s%s%s\n", media_types[type].name, id,
+                    empty ? "(empty)" : media_get_path(kind, id, path, sizeof(path)),
+                    (!empty && media_is_write_protected(kind, id)) ? " (write-protected)" : "",
+                    ((kind == MEDIA_CDROM) && !cdrom[id].sound_on) ? " (muted)" : "");
+        }
+    }
+
+    /* Print USB devices and ports. */
+    for (int slot = 0; slot < USB_SLOTS; slot++) {
+        if (!usb_slot_device(slot))
+            continue;
+        const char *name = usb_slot_name(slot);
+        fprintf(CLI_RENDER_OUTPUT, "usb %s: %s%s\n", usb_slot_internal_name(slot), name ? name : usb_slot_device(slot)->name,
+                usb_slot_requested(slot) ? "" : " (unplugged)");
+    }
+    int ports = MIN(usb_ports_get(usb_ports, USB_PORTS_MAX), USB_PORTS_MAX);
+    for (int port = 0; port < ports; port++) {
+        usb_port_info_t *info = &usb_ports[port];
+        fprintf(CLI_RENDER_OUTPUT, "usb %s: %s%s\n", info->label,
+                (info->state == USB_PORT_FLASH) ? info->image : ((info->state == USB_PORT_DEVICE) ? info->name : ((info->state == USB_PORT_OFF) ? "(off)" : "(empty)")),
+                ((info->state == USB_PORT_FLASH) && info->wp) ? " (write-protected)" : "");
+    }
+
+    /* Print PC Card sockets. */
+    if (pcmcia_slots_active()) {
+        for (int socket = 0; socket < PCMCIA_SOCKETS; socket++) {
+            const char *name = pcmcia_socket_card_name(socket);
+            fprintf(CLI_RENDER_OUTPUT, "pccard %c: %s\n", 'a' + socket, name ? name : "(empty)");
+        }
+    }
+
+    /* Print network cards. */
+    for (int id = 0; id < NET_CONF_MAX; id++) {
+        if (cli_monitor_netpresent(id))
+            fprintf(CLI_RENDER_OUTPUT, "net %d: %s, %sconnected\n", id,
+                    (id < NET_CARD_MAX) ? network_card_getdevice(net_cards_conf[id].device_num)->name : pcmcia_card_get_name(pcmcia_card_type[id - NET_CARD_MAX]),
+                    network_is_connected(id) ? "" : "dis");
+    }
+}
+
+static void
 cli_monitor_version(int argc, char **argv, const void *priv)
 {
     fputs(
@@ -641,6 +1163,7 @@ enum {
     MONITOR_CATEGORY_MEDIALOAD = 0,
     MONITOR_CATEGORY_MEDIAEJECT,
     MONITOR_CATEGORY_INPUT,
+    MONITOR_CATEGORY_DEVICES,
     MONITOR_CATEGORY_EMULATOR,
     MONITOR_CATEGORY_HIDDEN
 };
@@ -699,6 +1222,51 @@ static const struct {
      .category = MONITOR_CATEGORY_MEDIALOAD,
      .handler  = cli_monitor_mediaload_nowp,
      .priv     = &(const media_cmd_t) { MEDIA_CARTRIDGE, 0, "cartridge slot" } },
+    { .name     = "mdload",
+     .helptext = "Load MD DATA image <filename> into drive <id>.\n[wp] enables write protection when set to 1.",
+     .args     = (const char *[]) { "id", "filename", "wp" },
+     .args_min = 2,
+     .args_max = 3,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_MEDIALOAD,
+     .handler  = cli_monitor_mediaload,
+     .priv     = &(const media_cmd_t) { MEDIA_MD, 0, "MD DATA drive" } },
+    { .name     = "casload",
+     .helptext = "Load cassette image <filename>.\n[wp] enables write protection when set to 1.",
+     .args     = (const char *[]) { "filename", "wp" },
+     .args_min = 1,
+     .args_max = 2,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_MEDIALOAD,
+     .handler  = cli_monitor_casload,
+     .priv     = &(const media_cmd_t) { MEDIA_CASSETTE, 0, "cassette deck" } },
+    { .name     = "next",
+     .helptext = "Load the next image of a set into drive <id>.\n<type> is cas, cart, fdd, cd, rdisk, mo, tape or md.",
+     .args     = (const char *[]) { "type", "id" },
+     .args_min = 2,
+     .args_max = 2,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_MEDIALOAD,
+     .handler  = cli_monitor_mediastep,
+     .priv     = &(const int) { 1 } },
+    { .name     = "previous",
+     .helptext = "Load the previous image of a set into drive <id>.\n<type> is cas, cart, fdd, cd, rdisk, mo, tape or md.",
+     .args     = (const char *[]) { "type", "id" },
+     .args_min = 2,
+     .args_max = 2,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_MEDIALOAD,
+     .handler  = cli_monitor_mediastep,
+     .priv     = &(const int) { -1 } },
+    { .name     = "reload",
+     .helptext = "Load the last ejected image back into drive <id>.\n<type> is cas, cart, fdd, cd, rdisk, mo, tape or md.",
+     .args     = (const char *[]) { "type", "id" },
+     .args_min = 2,
+     .args_max = 2,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_MEDIALOAD,
+     .handler  = cli_monitor_mediastep,
+     .priv     = &(const int) { 0 } },
 
     { .name     = "fddeject",
      .helptext = "Eject disk from floppy drive <id>.",
@@ -748,6 +1316,21 @@ static const struct {
      .category = MONITOR_CATEGORY_MEDIAEJECT,
      .handler  = cli_monitor_mediaeject,
      .priv     = &(const media_cmd_t) { MEDIA_CARTRIDGE, 0, "cartridge slot" } },
+    { .name     = "mdeject",
+     .helptext = "Eject disc from MD DATA drive <id>.",
+     .args     = (const char *[]) { "id" },
+     .args_min = 1,
+     .args_max = 1,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_MEDIAEJECT,
+     .handler  = cli_monitor_mediaeject,
+     .priv     = &(const media_cmd_t) { MEDIA_MD, 0, "MD DATA drive" } },
+    { .name     = "caseject",
+     .helptext = "Eject cassette.",
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_MEDIAEJECT,
+     .handler  = cli_monitor_caseject,
+     .priv     = &(const media_cmd_t) { MEDIA_CASSETTE, 0, "cassette deck" } },
     {
      .name     = "sendkey",
      .helptext = "Send key combination <combo>.",
@@ -767,10 +1350,102 @@ static const struct {
      .handler  = cli_monitor_type,
      },
 
+    { .name     = "cassette",
+     .helptext = "Control the cassette deck.\n<action> is play, record, rewind or end.",
+     .args     = (const char *[]) { "action" },
+     .args_min = 1,
+     .args_max = 1,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_DEVICES,
+     .handler  = cli_monitor_cassette },
+    { .name     = "usb",
+     .helptext = "Plug or unplug USB devices.\nplug <port> <filename> [wp] plugs a flash drive with an image or folder.\nunplug <port> unplugs a flash drive.\nplug <device> and unplug <device> control devices from the machine's settings.\nUse the status command to list ports and devices.",
+     .args     = (const char *[]) { "action", "port", "filename", "wp" },
+     .args_min = 2,
+     .args_max = 4,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_DEVICES,
+     .handler  = cli_monitor_usb },
+    { .name     = "pccard",
+     .helptext = "Insert or eject PC Cards.\ninsert <socket> <card> inserts a card. Leave <card> out to list all cards.\ncf <socket> <filename> [wp] inserts a CompactFlash card with an image.\neject <socket> ejects a card.",
+     .args     = (const char *[]) { "action", "socket", "card", "wp" },
+     .args_min = 2,
+     .args_max = 4,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_DEVICES,
+     .handler  = cli_monitor_pccard },
+    { .name     = "net",
+     .helptext = "Connect or disconnect network card <id>.\n<state> is on or off.",
+     .args     = (const char *[]) { "id", "state" },
+     .args_min = 2,
+     .args_max = 2,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_DEVICES,
+     .handler  = cli_monitor_net },
+    { .name     = "cdmute",
+     .helptext = "Mute or unmute audio from CD-ROM drive <id>.",
+     .args     = (const char *[]) { "id" },
+     .args_min = 1,
+     .args_max = 1,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_DEVICES,
+     .handler  = cli_monitor_cdmute,
+     .priv     = &(const media_cmd_t) { MEDIA_CDROM, 0, "CD-ROM drive" } },
+    { .name     = "mute",
+     .helptext = "Mute or unmute sound.",
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_DEVICES,
+     .handler  = cli_monitor_mute },
+    { .name     = "volume",
+     .helptext = "Show or set the sound gain.\n[gain] is -18 to 18 dB.",
+     .args     = (const char *[]) { "gain" },
+     .args_max = 1,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_DEVICES,
+     .handler  = cli_monitor_volume },
+    { .name     = "midi",
+     .helptext = "Control the MIDI output device.\n<action> is gm, gs, xg or mt32 to send a reset, or off to turn all notes off.",
+     .args     = (const char *[]) { "action" },
+     .args_min = 1,
+     .args_max = 1,
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_DEVICES,
+     .handler  = cli_monitor_midi },
+
+    { .name     = "status",
+     .helptext = "Show the status of the emulated machine, drives and devices.",
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_EMULATOR,
+     .handler  = cli_monitor_status },
     { .name     = "hardreset",
      .helptext = "Hard reset the emulated machine.",
      .category = MONITOR_CATEGORY_EMULATOR,
      .handler  = cli_monitor_hardreset },
+    { .name     = "power",
+     .helptext = "Press the power button.",
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_EMULATOR,
+     .handler  = cli_monitor_power },
+    { .name     = "setup",
+     .helptext = "Hard reset a PC-98 machine into its setup menu.",
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_EMULATOR,
+     .handler  = cli_monitor_setup },
+    { .name     = "nmi",
+     .helptext = "Raise a non-maskable interrupt.",
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_EMULATOR,
+     .handler  = cli_monitor_nmi },
+    { .name     = "turbo",
+     .helptext = "Press the turbo button.",
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_EMULATOR,
+     .handler  = cli_monitor_turbo },
+    { .name     = "interpreter",
+     .helptext = "Force or stop forcing the interpreter over the dynamic recompiler.",
+     .flags    = MONITOR_CMD_LOWPRIO,
+     .category = MONITOR_CATEGORY_EMULATOR,
+     .handler  = cli_monitor_interpreter },
     { .name     = "pause",
      .helptext = "Pause or unpause the emulated machine.",
      .category = MONITOR_CATEGORY_EMULATOR,
@@ -892,13 +1567,18 @@ cli_monitor_getcmd(const char *name)
     for (cmd = 0; commands[cmd].name; cmd++) {
         /* Check if the command name matches. */
         if (!strnicmp(name, commands[cmd].name, cmd_len)) {
-            /* Store the first found command. */
-            if (first_cmd < 0)
-                first_cmd = cmd;
+            /* An exact match is never ambiguous. */
+            if (!commands[cmd].name[cmd_len])
+                return cmd;
 
-            /* Stop if more than one matching command was found. */
-            if (cmd_count++ >= 1)
-                break;
+            /* Store the first found command, giving priority to the ones without the low priority flag. */
+            int lowprio = commands[cmd].flags & MONITOR_CMD_LOWPRIO;
+            if ((first_cmd < 0) || (!lowprio && (commands[first_cmd].flags & MONITOR_CMD_LOWPRIO))) {
+                first_cmd = cmd;
+                cmd_count = 1;
+            } else if (lowprio == (commands[first_cmd].flags & MONITOR_CMD_LOWPRIO)) {
+                cmd_count++;
+            }
         }
     }
 
