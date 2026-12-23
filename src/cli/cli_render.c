@@ -29,6 +29,9 @@
 #    include <fcntl.h>
 #    include <windows.h>
 #else
+#    include <errno.h>
+#    include <fcntl.h>
+#    include <poll.h>
 #    include <unistd.h>
 #endif
 #define HAVE_STDARG_H
@@ -78,6 +81,7 @@ enum {
 #define CLI_RENDER_POLL_MS    100  /* maximum time to look for postponed updates and terminal resizes */
 #define CLI_RENDER_PALETTE_MS 100  /* minimum time between palette updates */
 #define CLI_RENDER_GFX_MS     1000 /* minimum time between images */
+#define CLI_RENDER_QUIT_MS    500  /* maximum time to wait for a stalled terminal on exit */
 
 typedef struct {
     uint16_t framebuffer[CLI_RENDER_FB_SIZE]; /* characters and attributes last sent by the video card */
@@ -213,6 +217,11 @@ static cli_render_image_t images[2], *image_front = &images[0], *image_back = &i
 
 /* State private to the rendering thread, or to those blocking it. */
 static FILE               *render_output;
+#ifndef _WIN32
+static int                 render_fd = -1;
+static char               *render_buf;
+static size_t              render_buf_len;
+#endif
 static uint8_t             render_mode = CLI_RENDER_BLANK;
 static uint8_t             palette_4bit[16], palette_8bit[16], sixel_color_mask[3];
 static int                 cursor_x = -1, cursor_y = -1, cursor_visible = -1, cursor_moved = 1; /* visible: -1 = unknown */
@@ -242,6 +251,47 @@ cli_render_log(const char *fmt, ...)
 #else
 #    define cli_render_log(fmt, ...)
 #endif
+
+static void
+cli_render_flush(void)
+{
+    fflush(render_output);
+
+#ifndef _WIN32
+    /* Write the buffered output to the terminal. */
+    static int  wait = 0; /* kept across calls, so that we only wait once on exit */
+    const char *p    = render_buf;
+    size_t      len  = render_buf_len;
+    while (len) {
+        ssize_t written = write(render_fd, p, len);
+        if (written > 0) {
+            p += written;
+            len -= written;
+            wait = 0;
+        } else if ((written < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))) {
+            /* The terminal is not keeping up. Wait for it, unless we're exiting. */
+            thread_wait_mutex(shared.lock);
+            int quit = shared.quit;
+            thread_release_mutex(shared.lock);
+            if (quit && (wait >= CLI_RENDER_QUIT_MS))
+                break;
+
+            struct pollfd pfd = { .fd = render_fd, .events = POLLOUT };
+            if ((poll(&pfd, 1, 50) != 0) && !(pfd.revents & POLLOUT))
+                plat_delay_ms(50);
+            if (quit)
+                wait += 50;
+        } else if ((written == 0) || (errno != EINTR)) {
+            /* The terminal is gone. */
+            break;
+        }
+    }
+
+    /* Start over with an empty buffer. */
+    fseek(render_output, 0, SEEK_SET);
+    render_buf_len = 0;
+#endif
+}
 
 static void
 cli_render_forgetlines(void)
@@ -510,7 +560,7 @@ cli_render_restoreterm(void)
             "\033[?80l"      /* enable sixel scrolling */
             "\033[?1049l",   /* switch to Main Screen Buffer (do it last to prevent consequences of it not being supported) */
             cli_term.decrqss_cursor);
-    fflush(render_output);
+    cli_render_flush();
 }
 
 void
@@ -549,7 +599,7 @@ cli_render_monitorexit(void)
 #ifdef _WIN32
     SetConsoleOutputCP(cli_term.can_utf8 ? 65001 : 1252);
 #endif
-    fflush(render_output);
+    cli_render_flush();
 
     /* Resume rendering, starting with the entire screen. */
     thread_wait_mutex(shared.lock);
@@ -1390,7 +1440,7 @@ cli_render_process_screenshot(char *path, uint32_t *buf, int start_x, int start_
             }
 
             /* Finish and flush output. */
-            fflush(render_output);
+            cli_render_flush();
 
             fclose(f);
         }
@@ -1404,7 +1454,7 @@ cli_render_process_screenshot(char *path, uint32_t *buf, int start_x, int start_
         cli_render_image_t image = { 0 };
         cli_render_copyimage(&image, &bitmap, 0, 0, w, h);
         cli_render_process_sixel(image.fb, image.w, image.h);
-        fflush(render_output);
+        cli_render_flush();
         free(image.lines);
         free(image.fb);
     }
@@ -1535,9 +1585,6 @@ cli_render_process(void *priv)
     uint32_t   image_time = 0;
 
     while (1) {
-        /* Output everything from the previous run at once. */
-        fflush(render_output);
-
         /* Wait for new contents, but not for long, as there may be postponed
            palette updates, images to be requested or a terminal resize. */
         int timeout = thread_wait_event(shared.wake, CLI_RENDER_POLL_MS);
@@ -1546,22 +1593,20 @@ cli_render_process(void *priv)
 
         /* Take the latest contents. */
         thread_wait_mutex(shared.lock);
-        wcscpy(title, shared.title);
-        shared.title[0] = '\0';
         if (shared.quit || shared.block) {
             int quit = shared.quit;
             thread_release_mutex(shared.lock);
 
-            if (title[0])
-                cli_render_process_title(title);
-            fflush(render_output);
-
-            /* The terminal now belongs to whoever is waiting for this. */
+            /* The terminal now belongs to whoever is waiting for this,
+               so nothing else may be output until rendering resumes. */
             thread_set_event(shared.parked);
             if (quit)
                 return;
             continue;
         }
+
+        wcscpy(title, shared.title);
+        shared.title[0] = '\0';
 
         int invalidate    = shared.invalidate;
         shared.invalidate = 0;
@@ -1607,6 +1652,8 @@ cli_render_process(void *priv)
             cli_render_image_t *temp = image_front;
             image_front              = image_back;
             image_back               = temp;
+            if (have_image && ((image_front->w != image_back->w) || (image_front->h != image_back->h)))
+                invalidate = 1; /* don't leave parts of a larger image behind */
             have_image = new_image = 1;
             ATOMIC_STORE(cli_blit, CLI_BLIT_IDLE);
         } else if ((blit == CLI_BLIT_OFF) || ((blit == CLI_BLIT_IDLE) && ((plat_get_ticks() - image_time) >= CLI_RENDER_GFX_MS))) {
@@ -1652,8 +1699,6 @@ cli_render_process(void *priv)
             if (strcmp(text, infobox_text)) {
                 strcpy(infobox_text, text);
                 if (!invalidate)
-            if (have_image && ((image_front->w != image_back->w) || (image_front->h != image_back->h)))
-                invalidate = 1; /* don't leave parts of a larger image behind */
                     cli_render_clearscreen();
                 invalidate = 1;
             }
@@ -1669,11 +1714,10 @@ cli_render_process(void *priv)
         }
         cli_render_updatecursor();
 
-        /* Let more changes come in before the next update. */
-        if (!timeout) {
-            fflush(render_output);
+        /* Output everything at once, then let more changes come in before the next update. */
+        cli_render_flush();
+        if (!timeout)
             plat_delay_ms(CLI_RENDER_FRAME_MS);
-        }
     }
 }
 
@@ -1681,6 +1725,7 @@ void
 cli_render_init(void)
 {
     /* Use a separate output buffer, so that each update is written at once. */
+#ifdef _WIN32
     int fd = dup(fileno(stderr));
     if (fd >= 0)
         render_output = fdopen(fd, "w");
@@ -1688,6 +1733,18 @@ cli_render_init(void)
         setvbuf(render_output, NULL, _IOFBF, 65536);
     else
         render_output = stderr;
+#else
+    /* Open the terminal again for non-blocking output, so that we can still exit if it stalls.
+       Setting that on stderr would also affect any other processes using this terminal. */
+    char *tty = ttyname(fileno(stderr));
+    if (tty)
+        render_fd = open(tty, O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (render_fd < 0)
+        render_fd = fileno(stderr);
+    render_output = open_memstream(&render_buf, &render_buf_len);
+    if (!render_output)
+        fatal("CLI Render: Out of memory\n");
+#endif
 
     fifo8_create(&shared.sideband, 0x1000);
     shared.lock   = thread_create_mutex();
@@ -1773,5 +1830,5 @@ cli_render_close(void)
 
     /* Reset terminal and switch back to xterm's Main Screen Buffer. */
     fputs("\033[0m\033[999H\033[?25h\033[?1049l", render_output);
-    fflush(render_output);
+    cli_render_flush();
 }
