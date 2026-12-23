@@ -1711,9 +1711,10 @@ cli_render_process(void *priv)
     }
 }
 
-static void
-cli_render_initcp437(void)
+void
+cli_render_init(void)
 {
+    /* Generate the code page 437 to UTF-8 lookup table. */
     for (int i = 0; i < 256; i++) {
         uint32_t ch;
         if (i < 0x20)
@@ -1740,12 +1741,6 @@ cli_render_initcp437(void)
         }
         *p = '\0';
     }
-}
-
-void
-cli_render_init(void)
-{
-    cli_render_initcp437();
 
     /* Use a separate output buffer, so that each update is written at once. */
 #ifdef _WIN32
