@@ -1224,7 +1224,7 @@ cli_render_process_sixel(uint8_t *fb, int sx, int sy)
     /* Render each sixel row, which corresponds to 6 pixel rows. */
     for (int y = 0; (y < sy) && (y < (CLI_RENDER_GFXBUF_H - 6)); y += 6) {
         /* Go through columns on this sixel row, building the sixmap for each color. */
-        for (i = 1; i < (1 << 6); i <<= 1) {
+        for (i = 1; (i < (1 << 6)) && (p < &fb[sx * sy * 3]); i <<= 1) {
             for (x = 0; x < sx; x++) {
                 /* Convert color to sixel scale. */
                 uint32_t color;
@@ -1237,11 +1237,11 @@ cli_render_process_sixel(uint8_t *fb, int sx, int sy)
                     /* Apply conversion in grayscale mode. */
                     if (video_graytype) {
                         if (video_graytype == 1)
-                            color = ((54 * (uint32_t) p[2]) + (183 * (uint32_t) p[1]) + (18 * (uint32_t) p[0])) / 255;
+                            color = ((54 * (uint32_t) p[0]) + (183 * (uint32_t) p[1]) + (18 * (uint32_t) p[2])) / 255;
                         else
                             color = ((uint32_t) p[2] + (uint32_t) p[1] + (uint32_t) p[0]) / 3;
                     } else
-                        color = ((76 * (uint32_t) p[2]) + (150 * (uint32_t) p[1]) + (29 * (uint32_t) p[0])) / 255;
+                        color = ((76 * (uint32_t) p[0]) + (150 * (uint32_t) p[1]) + (29 * (uint32_t) p[2])) / 255;
                     color = (uint8_t) ((color & sixel_color_mask[0]) / sixel_color_factor[0]);
                     color = color | (color << 8) | (color << 16);
                     p += 3;
@@ -1323,7 +1323,8 @@ cli_render_process_sixel(uint8_t *fb, int sx, int sy)
         }
 
         /* Move on to the next sixel row. */
-        fputc('-', render_output);
+        if ((y + 6) < sy)
+            fputc('-', render_output);
     }
 
     /* Finish sixel output. */
@@ -1651,6 +1652,8 @@ cli_render_process(void *priv)
             if (strcmp(text, infobox_text)) {
                 strcpy(infobox_text, text);
                 if (!invalidate)
+            if (have_image && ((image_front->w != image_back->w) || (image_front->h != image_back->h)))
+                invalidate = 1; /* don't leave parts of a larger image behind */
                     cli_render_clearscreen();
                 invalidate = 1;
             }
