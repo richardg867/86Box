@@ -101,7 +101,11 @@ typedef struct {
 #endif
 } char_stdio_t;
 
+#ifdef USE_CLI
+static const char *stdio_claimed_by = "CLI"; /* the CLI always uses the console */
+#else
 static const char *stdio_claimed_by = NULL;
+#endif
 
 #ifdef _WIN32
 static void
@@ -256,8 +260,9 @@ char_stdio_close(void *priv)
     if (dev->prev_out_mode_valid && CHAR_FD_VALID(dev->fd_out) && !SetConsoleMode(dev->fd_out, dev->prev_out_mode))
         char_stdio_log(dev->log, "Output restore SetConsoleMode failed (%08X)\n", GetLastError());
 
-    /* Release console. */
-    stdio_claimed_by = NULL;
+    /* Release console if it was claimed by this instance. */
+    if (stdio_claimed_by == dev->port->name)
+        stdio_claimed_by = NULL;
     if (dev->prev_title) { /* reset title */
         SetConsoleTitle(dev->prev_title);
         free(dev->prev_title);
