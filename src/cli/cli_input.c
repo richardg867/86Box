@@ -204,7 +204,7 @@ static const uint8_t mouse_button_values[] = {
     [9] = 16 /* 5th */
 };
 
-static int  in_raw = 0, param_buf_pos = 0, collect_buf_pos = 0, dcs_buf_pos = 0, osc_buf_pos = 0;
+static int  in_raw = 0, open_monitor = 0, param_buf_pos = 0, collect_buf_pos = 0, dcs_buf_pos = 0, osc_buf_pos = 0;
 static char param_buf[32], collect_buf[32], dcs_buf[32], osc_buf[32];
 #ifdef _WIN32
 static DWORD saved_console_mode = 0;
@@ -529,6 +529,31 @@ kitty_event:
             goto kitty_event;
     }
 
+    /* Check for Esc Enter monitor sequence, as kitty doesn't send these keys as single characters.
+       If key releases are reported, wait for that of Enter, so that the monitor doesn't get it. */
+    static uint16_t prev_code = 0;
+    static int      pending   = 0;
+    if (modifier & VT_KEY_UP) {
+        if (pending && (code == 0x001c)) {
+            pending      = 0;
+            open_monitor = 1;
+            return;
+        }
+    } else {
+        if (pending && (code == 0x001c)) /* repeat */
+            return;
+        uint16_t cur_code = (modifier & (VT_SHIFT | VT_ALT | VT_CTRL | VT_SUPER | VT_HYPER | VT_META)) ? 0 : code;
+        pending           = (prev_code == 0x0001) && (cur_code == 0x001c);
+        prev_code         = cur_code;
+        if (pending) {
+            if ((cli_term.kitty_input & 10) != 10) { /* event types + all keys */
+                pending      = 0;
+                open_monitor = 1;
+            }
+            return;
+        }
+    }
+
     /* Press key with any modifiers. */
     cli_input_send(code, modifier);
 
@@ -749,6 +774,12 @@ cli_input_process(void *priv)
             cli_input_osc_end(c);
         prev_state = state;
 
+        /* Enter monitor if requested by a parsed sequence. */
+        if (open_monitor) {
+            open_monitor = 0;
+            goto monitor;
+        }
+
         /* Read character. */
 #ifdef _WIN32
         if (!ReadConsoleInput(h, &ir, 1, (LPDWORD) &c)) {
@@ -887,9 +918,7 @@ cli_input_process(void *priv)
                         break;
 
                     case 0x0a: /* Esc Enter */
-#ifdef _WIN32
 monitor:
-#endif
                         /* Block render thread. */
                         cli_render_monitorenter();
 
