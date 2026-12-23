@@ -12,6 +12,7 @@ if(BUILD_TESTING)
         ../../src/cdrom/cdrom_image.c
         ../../src/utils/crc.c
         ../../src/utils/crc32.c
+        ../../src/utils/cp437.c
         ../../src/utils/fs_name.c
         ../../src/utils/mdsx_dll.c
     )

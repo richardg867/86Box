@@ -19,6 +19,7 @@ add_library(utils OBJECT
     # Core
     cJSON.c
     civil_time.c
+    cp437.c
     crc.c
     crc32.c
     fifo.c
