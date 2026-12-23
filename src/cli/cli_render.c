@@ -215,7 +215,9 @@ static cli_render_image_t images[2], *image_front = &images[0], *image_back = &i
 
 /* State private to the rendering thread, or to those blocking it. */
 static FILE               *render_output;
-#ifndef _WIN32
+#ifdef _WIN32
+static HANDLE              render_thread;
+#else
 static int                 render_fd = -1;
 static char               *render_buf;
 static size_t              render_buf_len;
@@ -1816,6 +1818,11 @@ cli_render_process(void *priv)
     int        have_image = 0;
     uint32_t   image_time = 0;
 
+#ifdef _WIN32
+    /* Get a real handle to this thread for cli_render_close. */
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &render_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+#endif
+
     while (1) {
         /* Wait for new contents, but not for long, as there may be postponed
            palette updates, images to be requested or a terminal resize. */
@@ -1832,8 +1839,13 @@ cli_render_process(void *priv)
             /* The terminal now belongs to whoever is waiting for this,
                so nothing else may be output until rendering resumes. */
             thread_set_event(shared.parked);
-            if (quit)
+            if (quit) {
+                /* Restore terminal state, then switch back to xterm's Main Screen Buffer. */
+                cli_render_restoreterm();
+                fputs("\033[0m\033[999H\033[?25h\033[?1049l", render_output);
+                cli_render_flush();
                 return;
+            }
             continue;
         }
 
@@ -2070,10 +2082,19 @@ cli_render_close(void)
     shared.quit = 1;
     thread_release_mutex(shared.lock);
     thread_set_event(shared.wake);
+#ifdef _WIN32
+    /* Console output blocks while the user is selecting text, and can't be
+       canceled, so end the selection if we're still waiting after a while. */
+    if (render_thread) {
+        while (WaitForSingleObject(render_thread, CLI_RENDER_QUIT_MS) == WAIT_TIMEOUT) {
+            CONSOLE_SELECTION_INFO info = { 0 };
+            if (GetConsoleSelectionInfo(&info) && (info.dwFlags & CONSOLE_SELECTION_IN_PROGRESS))
+                PostMessage(GetConsoleWindow(), WM_KEYDOWN, VK_ESCAPE, 0x00010001);
+        }
+        CloseHandle(render_thread);
+    }
+#endif
     thread_wait(shared.thread);
-
-    /* Restore terminal state. */
-    cli_render_restoreterm();
 
     /* Clean up. The blit thread is already gone, as this is called after video_close. The lock and
        events are left alone, as the input thread may still be using them until the process exits. */
@@ -2088,8 +2109,4 @@ cli_render_close(void)
             sixel_output_destroy(libsixel_output);
         dynld_close(libsixel_handle);
     }
-
-    /* Reset terminal and switch back to xterm's Main Screen Buffer. */
-    fputs("\033[0m\033[999H\033[?25h\033[?1049l", render_output);
-    cli_render_flush();
 }
