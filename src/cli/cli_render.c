@@ -46,12 +46,19 @@
 #include <86box/timer.h>
 #include <86box/video.h>
 
-#define APPEND_SGR()              \
-    if (!sgr_started) {           \
-        sgr_started = 1;          \
-        p += sprintf(p, "\033["); \
-    } else {                      \
-        p += sprintf(p, ";");     \
+/* Append a string literal. */
+#define APPEND(s)                   \
+    do {                            \
+        memcpy(p, s, sizeof(s) - 1); \
+        p += sizeof(s) - 1;         \
+    } while (0)
+
+#define APPEND_SGR()     \
+    if (!sgr_started) {  \
+        sgr_started = 1; \
+        APPEND("\033["); \
+    } else {             \
+        *p++ = ';';      \
     }
 
 #ifdef _WIN32
@@ -128,7 +135,8 @@ static const uint16_t cp437_control[] = {
 };
 
 /* Lookup table for converting code page 437 to UTF-8, filled in on initialization. */
-static char cp437[256][4];
+static char    cp437[256][4];
+static uint8_t cp437_len[256];
 
 /* Fallback ASCII-only code page 437 character set for non-UTF-8 terminals. The first
    character is the DEC charset ID, and the second character is the character itself.
@@ -217,6 +225,10 @@ static uint8_t             palette_4bit[16], palette_8bit[16], sixel_color_mask[
 static int                 cursor_x = -1, cursor_y = -1, cursor_visible = -1, cursor_moved = 1; /* visible: -1 = unknown */
 static uint32_t            clear_color, clear_time;
 static uint32_t            colors_8bit[256], palette_24bit[16];
+static uint32_t            terminal_colors[16]; /* palette as seen by the terminal */
+static char                sgr_colors[2][16][24]; /* SGR strings for foreground and background colors */
+static uint8_t             sgr_colors_len[2][16];
+static int (*sgr_colors_func)(char *p, uint8_t index, uint8_t is_background);
 static double              sixel_color_factor[3];
 static int                 png_size = 0, sixel_color_regs = -1;
 static cli_render_png_t   *png_first, *png_current;
@@ -790,35 +802,6 @@ cli_render_resetpal(void)
         cli_render_setpal_rgbi(NULL, cga_ansi_palette[i], i);
 }
 
-static void
-cli_render_updatepalette(void)
-{
-    for (int i = 0; i < 16; i++) {
-        uint32_t color = ATOMIC_LOAD(shared.palette[i]);
-        if (color == palette_24bit[i])
-            continue;
-
-        /* Look for the closest match. */
-        palette_24bit[i] = color;
-        cli_render_findclosest(color, &palette_4bit[i], &palette_8bit[i]);
-        cli_render_log("CLI Render: Palette %d %06X = %d/%d\n", i, color, palette_4bit[i], palette_8bit[i]);
-    }
-}
-
-static char *
-cli_render_clearbg(char *p)
-{
-    /* Use the black color for this terminal if applicable. */
-    sprintf(p, "\033[0;");
-    p += 4; /* get rid of gcc warning */
-    int i = 0;
-    if ((render_mode < CLI_RENDER_CGA) || !(i = cli_term.setcolor(p, 0, 1)))
-        *--p = '\0';
-    p += i;
-    p += sprintf(p, "m");
-    return p;
-}
-
 static uint32_t
 cli_render_getcolor(uint8_t index)
 {
@@ -839,6 +822,71 @@ cli_render_getcolor(uint8_t index)
         default:
             return 0;
     }
+}
+
+static int
+cli_render_updatepalette(void)
+{
+    int changed = 0;
+    for (int i = 0; i < 16; i++) {
+        uint32_t color = ATOMIC_LOAD(shared.palette[i]);
+        if (color == palette_24bit[i])
+            continue;
+
+        /* Look for the closest match. */
+        palette_24bit[i] = color;
+        changed          = 1;
+        cli_render_findclosest(color, &palette_4bit[i], &palette_8bit[i]);
+        cli_render_log("CLI Render: Palette %d %06X = %d/%d\n", i, color, palette_4bit[i], palette_8bit[i]);
+    }
+
+    /* The color level may be changed by the input thread at any time. */
+    int new_func = sgr_colors_func != cli_term.setcolor;
+    if (!changed && !new_func)
+        return 0;
+    sgr_colors_func = cli_term.setcolor;
+
+    /* Generate SGR strings for all colors. */
+    for (int i = 0; i < 16; i++) {
+        terminal_colors[i]   = cli_render_getcolor(i);
+        sgr_colors_len[0][i] = sgr_colors_func(sgr_colors[0][i], i, 0);
+        sgr_colors_len[1][i] = sgr_colors_func(sgr_colors[1][i], i, 1);
+    }
+
+    /* Everything must be rendered again if the color level has changed. */
+    return new_func;
+}
+
+static char *
+cli_render_appendcolor(char *p, uint8_t index, uint8_t is_background)
+{
+    memcpy(p, sgr_colors[is_background][index], sizeof(sgr_colors[0][0]));
+    return p + sgr_colors_len[is_background][index];
+}
+
+static char *
+cli_render_appendnumber(char *p, unsigned int number)
+{
+    if (number >= 100)
+        *p++ = '0' + ((number / 100) % 10);
+    if (number >= 10)
+        *p++ = '0' + ((number / 10) % 10);
+    *p++ = '0' + (number % 10);
+    return p;
+}
+
+static char *
+cli_render_clearbg(char *p)
+{
+    /* Use the black color for this terminal if applicable. */
+    APPEND("\033[0");
+    if (render_mode >= CLI_RENDER_CGA) {
+        *p++ = ';';
+        p    = cli_render_appendcolor(p, 0, 1);
+    }
+    *p++ = 'm';
+    *p   = '\0';
+    return p;
 }
 
 static void
@@ -864,19 +912,23 @@ cli_render_updateline(int y)
         line->invalidate = 1;
         return;
     }
-    int columns = MIN(line->columns, cli_term.size_x);
-    int full    = line->invalidate;
+    int     columns = MIN(line->columns, cli_term.size_x);
+    int     full    = line->invalidate;
+    uint8_t mda     = render_mode == CLI_RENDER_MDA;
+
+    /* Stop here if there is nothing to do. */
+    if (!full && !memcmp(line->framebuffer, line->rendered, columns * sizeof(line->framebuffer[0])) && (mda || !memcmp(line->palette, terminal_colors, sizeof(line->palette))))
+        return;
 
     /* Look for palette changes, which affect existing characters using those colors. These are
        rate limited to not flood the terminal on palette fades. If characters are rendered with
        new colors before then, invalidate those colors so that they are looked at again later. */
-    uint8_t  mda              = render_mode == CLI_RENDER_MDA;
     uint32_t now              = plat_get_ticks();
     int      update_palette   = full || ((now - line->palette_time) >= CLI_RENDER_PALETTE_MS);
     uint16_t changed_colors   = 0;
     uint16_t postponed_colors = 0;
     for (int i = 0; !mda && (i < 16); i++) {
-        uint32_t color = cli_render_getcolor(i);
+        uint32_t color = terminal_colors[i];
         if (color == line->palette[i])
             continue;
         if (update_palette) {
@@ -926,31 +978,37 @@ cli_render_updateline(int y)
 
         /* Move to this character if required. */
         if (cx < 0) {
-            if (x == 0)
-                p += sprintf(p, "\033[%dH", y + 1);
-            else
-                p += sprintf(p, "\033[%d;%dH", y + 1, x + 1);
+            APPEND("\033[");
+            p = cli_render_appendnumber(p, y + 1);
+            if (x > 0) {
+                *p++ = ';';
+                p    = cli_render_appendnumber(p, x + 1);
+            }
+            *p++ = 'H';
             if (mda)
                 p = cli_render_clearbg(p);
         } else if (cx != x) {
-            char move[16];
-            int  move_len = (x == (cx + 1)) ? sprintf(move, "\033[C") : sprintf(move, "\033[%dC", x - cx);
+            int distance = x - cx;
+            int move_len = (distance == 1) ? 3 : ((distance >= 100) ? 6 : ((distance >= 10) ? 5 : 4));
 
             /* Print the unchanged characters in between again if that takes up no more
                bandwidth than moving over them, and requires no formatting changes. */
-            char gap[32];
-            int  gap_len = 0;
+            char *start = p;
             for (int i = cx; i < x; i++) {
-                uint8_t     chr = (mda && !(line->framebuffer[i] & 0x7700)) ? 0 : (line->framebuffer[i] & 0xff);
-                const char *str = cli_term.can_utf8 ? cp437[chr] : &cp437_fallback[chr][1];
-                gap_len += strlen(str);
-                if ((gap_len > move_len) || ((line->framebuffer[i] >> 8) != prev_attr) || (!cli_term.can_utf8 && (cp437_fallback[chr][0] != in_charset))) {
-                    gap_len = 0;
+                uint8_t chr     = (mda && !(line->framebuffer[i] & 0x7700)) ? 0 : (line->framebuffer[i] & 0xff);
+                int     chr_len = cli_term.can_utf8 ? cp437_len[chr] : 1;
+                if (((p - start + chr_len) > move_len) || ((line->framebuffer[i] >> 8) != prev_attr) || (!cli_term.can_utf8 && (cp437_fallback[chr][0] != in_charset))) {
+                    /* Move instead. */
+                    p = start;
+                    APPEND("\033[");
+                    if (distance > 1)
+                        p = cli_render_appendnumber(p, distance);
+                    *p++ = 'C';
                     break;
                 }
-                strcpy(&gap[gap_len - strlen(str)], str);
+                memcpy(p, cli_term.can_utf8 ? cp437[chr] : &cp437_fallback[chr][1], chr_len);
+                p += chr_len;
             }
-            p += sprintf(p, "%s", gap_len ? gap : move);
         }
         cx = x + 1;
 
@@ -966,21 +1024,24 @@ cli_render_updateline(int y)
             /* Set foreground color. */
             if ((prev_attr < 0) || (sgr_fg != prev_sgr_fg)) {
                 APPEND_SGR();
-                p += cli_term.setcolor(p, sgr_fg, 0);
+                p = cli_render_appendcolor(p, sgr_fg, 0);
                 prev_sgr_fg = sgr_fg;
             }
 
             /* Set background color. */
             if ((prev_attr < 0) || (sgr_bg != prev_sgr_bg)) {
                 APPEND_SGR();
-                p += cli_term.setcolor(p, sgr_bg, 1);
+                p = cli_render_appendcolor(p, sgr_bg, 1);
                 prev_sgr_bg = sgr_bg;
             }
 
             /* Set blink. */
             if (sgr_blink != prev_sgr_blink) {
                 APPEND_SGR();
-                p += sprintf(p, sgr_blink ? ((cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? "6" : "5") : "25");
+                if (!sgr_blink)
+                    APPEND("25");
+                else
+                    *p++ = (cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? '6' : '5';
                 prev_sgr_blink = sgr_blink;
             }
         } else if (mda) {
@@ -989,8 +1050,8 @@ cli_render_updateline(int y)
                 /* Create a blank space by discarding all attributes then printing a space. */
                 if (!sgr_blackout) {
                     APPEND_SGR();
-                    p += sprintf(p, "0;");
-                    p += cli_term.setcolor(p, 0, 1);
+                    APPEND("0;");
+                    p = cli_render_appendcolor(p, 0, 1);
                     prev_sgr_ul = prev_sgr_int = prev_sgr_blink = prev_sgr_reverse = 0;
                 }
                 sgr_blackout = 1;
@@ -1002,7 +1063,10 @@ cli_render_updateline(int y)
                 uint8_t sgr_reverse = (attr77 == 0x70);
                 if (sgr_reverse != prev_sgr_reverse) {
                     APPEND_SGR();
-                    p += sprintf(p, sgr_reverse ? "7" : "27");
+                    if (sgr_reverse)
+                        APPEND("7");
+                    else
+                        APPEND("27");
                     prev_sgr_reverse = sgr_reverse;
                 }
 
@@ -1010,7 +1074,10 @@ cli_render_updateline(int y)
                 uint8_t sgr_ul = ((attr & 0x07) == 1) && !sgr_reverse;
                 if (sgr_ul != prev_sgr_ul) {
                     APPEND_SGR();
-                    p += sprintf(p, sgr_ul ? "4" : "24");
+                    if (sgr_ul)
+                        APPEND("4");
+                    else
+                        APPEND("24");
                     prev_sgr_ul = sgr_ul;
                 }
 
@@ -1018,7 +1085,10 @@ cli_render_updateline(int y)
                 uint8_t sgr_blink = (attr & 0x80) && line->do_blink;
                 if (sgr_blink != prev_sgr_blink) {
                     APPEND_SGR();
-                    p += sprintf(p, sgr_blink ? ((cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? "6" : "5") : "25");
+                    if (!sgr_blink)
+                        APPEND("25");
+                    else
+                        *p++ = (cli_term.ctl_level & TERM_CTL_RAPIDBLINK) ? '6' : '5';
                     prev_sgr_blink = sgr_blink;
                 }
 
@@ -1026,7 +1096,10 @@ cli_render_updateline(int y)
                 uint8_t sgr_int = (attr & 0x08) && !(sgr_reverse && sgr_blink);
                 if (sgr_int != prev_sgr_int) {
                     APPEND_SGR();
-                    p += sprintf(p, sgr_int ? "1" : "22");
+                    if (sgr_int)
+                        APPEND("1");
+                    else
+                        APPEND("22");
                     prev_sgr_int = sgr_int;
                 }
             }
@@ -1041,15 +1114,16 @@ cli_render_updateline(int y)
 
         /* Add character. */
         if (cli_term.can_utf8) {
-            p += sprintf(p, "%s", cp437[chr]);
+            memcpy(p, cp437[chr], sizeof(cp437[0]));
+            p += cp437_len[chr];
         } else {
             /* Switch charsets if required. */
             if (in_charset != cp437_fallback[chr][0]) {
                 in_charset = cp437_fallback[chr][0];
-                p += sprintf(p, "\033(%s", cp437_fallback[chr]);
-            } else {
-                p += sprintf(p, "%s", &cp437_fallback[chr][1]);
+                APPEND("\033(");
+                *p++ = in_charset;
             }
+            *p++ = cp437_fallback[chr][1];
         }
     }
 
@@ -1063,16 +1137,16 @@ cli_render_updateline(int y)
 
     /* Go back to the ASCII charset if we switched out of it. */
     if (in_charset != 'B')
-        p += sprintf(p, "\033(B");
+        APPEND("\033(B");
 
     /* Clear any leftovers from a wider line. */
     if (full && (columns < cli_term.size_x)) {
         p = cli_render_clearbg(p);
-        p += sprintf(p, "\033[K");
+        APPEND("\033[K");
     }
 
     /* Reset formatting and output rendered line. */
-    p += sprintf(p, "\033[0m");
+    APPEND("\033[0m");
     fwrite(buf, 1, p - buf, render_output);
 
     /* The cursor must be moved back to its place. */
@@ -1126,7 +1200,7 @@ cli_render_clearscreen(void)
     strcpy(cli_render_clearbg(buf), "\033[2J\033[0m");
     fputs(buf, render_output);
 
-    clear_color = cli_render_getcolor(0);
+    clear_color = terminal_colors[0];
     clear_time  = plat_get_ticks();
 
     for (int i = 0; i < CLI_RENDER_MAX_LINES; i++) {
@@ -1669,7 +1743,8 @@ cli_render_process(void *priv)
             invalidate = 1;
         term = cli_term;
 
-        cli_render_updatepalette();
+        if (cli_render_updatepalette())
+            invalidate = 1;
 
         if (invalidate) {
             fputs("\033[3J", render_output);
@@ -1696,7 +1771,7 @@ cli_render_process(void *priv)
                 cli_render_updateinfobox(infobox_text);
         } else {
             /* Clear the screen if the black color has changed, as that is also used outside the text. */
-            if ((render_mode == CLI_RENDER_CGA) && (cli_render_getcolor(0) != clear_color) && ((plat_get_ticks() - clear_time) >= CLI_RENDER_PALETTE_MS))
+            if ((render_mode == CLI_RENDER_CGA) && (terminal_colors[0] != clear_color) && ((plat_get_ticks() - clear_time) >= CLI_RENDER_PALETTE_MS))
                 cli_render_clearscreen();
 
             for (int i = 0; i < CLI_RENDER_MAX_LINES; i++)
@@ -1739,7 +1814,8 @@ cli_render_init(void)
         } else {
             *p++ = ch;
         }
-        *p = '\0';
+        *p           = '\0';
+        cp437_len[i] = p - cp437[i];
     }
 
     /* Use a separate output buffer, so that each update is written at once. */
