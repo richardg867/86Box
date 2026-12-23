@@ -51,7 +51,9 @@ enum {
        and possibly other terminals, resulting in irregular blinking. */
     TERM_CTL_RAPIDBLINK = 0x01,
     /* Printing through aux port CSIs. */
-    TERM_CTL_PRINT = 0x02
+    TERM_CTL_PRINT = 0x02,
+    /* Scrolling regions not supported, or not known to be. */
+    TERM_CTL_NOSCROLL = 0x04
 };
 
 enum {

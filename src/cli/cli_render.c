@@ -1165,8 +1165,114 @@ cli_render_updateline(int y)
 }
 
 static void
+cli_render_scrolltext(void)
+{
+    /* Look at the lines which can be scrolled. Those must have the same column count
+       and blink mode, as their contents would have to be rendered again otherwise. */
+    int rows    = 0;
+    int columns = MIN(lines[0].columns, cli_term.size_x);
+    int size    = columns * sizeof(lines[0].framebuffer[0]);
+    int changed = 0;
+    int line_changed[CLI_RENDER_MAX_LINES]; /* number of changed characters */
+    while ((rows < CLI_RENDER_MAX_LINES) && (rows < cli_term.size_y)) {
+        cli_render_line_t *line = &lines[rows];
+        if (!line->columns || line->invalidate || (line->columns != lines[0].columns) || (line->do_blink != lines[0].do_blink))
+            break;
+        line_changed[rows] = 0;
+        if (memcmp(line->framebuffer, line->rendered, size)) {
+            for (int x = 0; x < columns; x++)
+                line_changed[rows] += line->framebuffer[x] != line->rendered[x];
+            changed++;
+        }
+        rows++;
+    }
+
+    /* Scrolling is not worth it if few lines have changed. */
+    if ((changed < 3) || (cli_term.ctl_level & TERM_CTL_NOSCROLL))
+        return;
+
+    /* Find the distance and region which save the most characters from being rendered. A positive
+       distance moves lines up; a negative one moves them down. The savings must make up for the
+       bandwidth taken by scrolling itself. */
+    int best_saved    = 32;
+    int best_distance = 0;
+    int best_top      = 0;
+    int best_bottom   = 0;
+    for (int distance = 1 - rows; distance < rows; distance++) {
+        if (!distance)
+            continue;
+
+        int last  = rows - MAX(distance, 0);
+        int first = MAX(-distance, 0);
+        int start = first;
+        int saved = 0;
+        for (int y = first; y <= last; y++) {
+            if ((y < last) && !memcmp(lines[y].framebuffer, lines[y + distance].rendered, size)) {
+                saved += line_changed[y];
+                continue;
+            }
+
+            /* Lines revealed by scrolling must be rendered in full. */
+            int top    = (distance > 0) ? start : (start + distance);
+            int bottom = (distance > 0) ? (y + distance) : y;
+            if (y > start) {
+                for (int i = (distance > 0) ? y : top; i < ((distance > 0) ? bottom : start); i++)
+                    saved -= columns - line_changed[i];
+                if (saved > best_saved) {
+                    best_saved    = saved;
+                    best_distance = distance;
+                    best_top      = top;
+                    best_bottom   = bottom;
+                }
+            }
+            start = y + 1;
+            saved = 0;
+        }
+    }
+    if (!best_distance)
+        return;
+
+    /* Set region, move cursor to its bottom or top line, scroll, and reset region. */
+    char  buf[256];
+    char *p = buf;
+    APPEND("\033[");
+    p    = cli_render_appendnumber(p, best_top + 1);
+    *p++ = ';';
+    p    = cli_render_appendnumber(p, best_bottom);
+    APPEND("r\033[");
+    p    = cli_render_appendnumber(p, (best_distance > 0) ? best_bottom : (best_top + 1));
+    *p++ = 'H';
+    p    = cli_render_clearsgr(p);
+    for (int i = 0; i < abs(best_distance); i++) {
+        if (best_distance > 0)
+            *p++ = '\n';
+        else
+            APPEND("\033M");
+    }
+    APPEND("\033[r");
+    fwrite(buf, 1, p - buf, render_output);
+    cursor_moved = 1;
+
+    /* Move what is on the terminal accordingly. */
+    int step = (best_distance > 0) ? 1 : -1;
+    for (int y = (best_distance > 0) ? best_top : (best_bottom - 1); (y >= best_top) && (y < best_bottom); y += step) {
+        int source = y + best_distance;
+        if ((source >= best_top) && (source < best_bottom)) {
+            memcpy(lines[y].rendered, lines[source].rendered, size);
+            memcpy(lines[y].palette, lines[source].palette, sizeof(lines[y].palette));
+            lines[y].palette_time = lines[source].palette_time;
+        } else {
+            /* This line was revealed by scrolling. */
+            lines[y].invalidate = 1;
+        }
+    }
+}
+
+static void
 cli_render_updatetext(void)
 {
+    cli_render_scrolltext();
+
     for (int i = 0; i < CLI_RENDER_MAX_LINES; i++)
         cli_render_updateline(i);
 
