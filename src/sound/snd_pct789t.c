@@ -444,6 +444,9 @@ pct789t_read_reg(pct789t_t *dev, uint8_t reg)
             ret = dev->gpio & ~GPIO_RING;
             if (!pct789t_ring_detect(dev))
                 ret |= GPIO_RING;
+            /* Chip ID, checked by the Windows 9x driver. */
+            if (dev->type == PCTEL_CMI8738)
+                ret = (ret & 0x00ff) | 0x2c00;
             break;
 
         case PCT789T_SIZE:
