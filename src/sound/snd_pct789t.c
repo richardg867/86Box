@@ -711,6 +711,9 @@ pct789t_init_common(uint32_t type, uint8_t int_pin, uint8_t *pci_slot)
     pct789t_log("PCT789T: init(%04X)\n", dev->type);
 
     dev->softmodem = softmodem_init(pct789t_gpi, dev);
+    /* Without any signal past 4 kHz, the CMI8738 driver only trains at V.90 if it happens
+       to start sampling at the right point between two symbols. */
+    softmodem_set_wide_rolloff(dev->softmodem, true);
     softmodem_set_rate(dev->softmodem, (uint32_t) dev->rate);
 
     timer_add(&dev->timer, pct789t_poll, dev, 0);

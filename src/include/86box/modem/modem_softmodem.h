@@ -16,6 +16,7 @@
 #ifndef EMU_MODEM_SOFTMODEM_H
 #define EMU_MODEM_SOFTMODEM_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -32,6 +33,9 @@ void               softmodem_reset(modem_softmodem_t *sm);
 
 /* Called when the codec sample rate (reg 0x40) changes. */
 void softmodem_set_rate(modem_softmodem_t *sm, uint32_t rate);
+
+/* Let the received audio roll off past 4 kHz. Call before setting the sample rate. */
+void softmodem_set_wide_rolloff(modem_softmodem_t *sm, bool wide);
 
 /* Called when codec GPO (reg 0x54 / Slot 12) changes (bit 0 = Line1 OH). */
 void softmodem_set_gpo(modem_softmodem_t *sm, uint16_t gpo);

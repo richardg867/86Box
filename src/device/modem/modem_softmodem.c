@@ -84,6 +84,7 @@
 #define SM_BLOCK_8K           160   /* 20 ms at 8000 Hz */
 #define SM_RS_HALF            32    /* 65-tap Blackman windowed-sinc */
 #define SM_RS_TAPS            (2 * SM_RS_HALF + 1)
+#define SM_RS_HALF_WIDE       12    /* same with a wider roll-off */
 #define SM_RS_MAX_PHASES      64
 #define SM_RX_RING_SIZE       2048
 #define SM_RX_HIST_SIZE       640   /* 80 ms at 8000 Hz */
@@ -152,6 +153,7 @@ typedef struct sm_resampler_t {
     int      m;
     int      use_table;
     double   wc;
+    int      half;
     float    ker[SM_RS_MAX_PHASES][SM_RS_TAPS];
     float    hist[SM_RS_TAPS];
     int      hist_pos;
@@ -217,6 +219,7 @@ struct modem_softmodem_t {
     bool              off_hook;
     bool              speaker; /* keeping the other modems silent */
     uint32_t          codec_rate;
+    bool              wide_rolloff;
     modem_line_tone_t line_tone;
     v90m_dtmf_t      *dtmf;
     char              dial_buf[MODEM_NUMBER_BUFFER_SIZE];
@@ -301,7 +304,7 @@ sm_clamp16(float v)
 }
 
 static void
-sm_rs_build_kernel(float *dst, double frac, double wc)
+sm_rs_build_kernel(float *dst, double frac, double wc, int half)
 {
     double sum = 0.0;
 
@@ -309,8 +312,8 @@ sm_rs_build_kernel(float *dst, double frac, double wc)
         double x = (double) (t - SM_RS_HALF) - frac;
         double y = wc * x;
         double s = (fabs(y) < 1e-9) ? wc : (wc * sin(M_PI * y) / (M_PI * y));
-        double u = (x + (double) SM_RS_HALF + 1.0) / (double) (SM_RS_TAPS + 1);
-        double w = 0.42 - 0.5 * cos(2.0 * M_PI * u) + 0.08 * cos(4.0 * M_PI * u);
+        double u = x / (double) (half + 1);
+        double w = (fabs(u) < 1.0) ? (0.42 + 0.5 * cos(M_PI * u) + 0.08 * cos(2.0 * M_PI * u)) : 0.0;
 
         dst[t] = (float) (s * w);
         sum += s * w;
@@ -322,7 +325,7 @@ sm_rs_build_kernel(float *dst, double frac, double wc)
 }
 
 static void
-sm_rs_init(sm_resampler_t *r, int in_rate, int out_rate, double cutoff_hz)
+sm_rs_init(sm_resampler_t *r, int in_rate, int out_rate, double cutoff_hz, int half)
 {
     int g;
 
@@ -332,6 +335,7 @@ sm_rs_init(sm_resampler_t *r, int in_rate, int out_rate, double cutoff_hz)
     if (out_rate <= 0)
         out_rate = SM_LINE_RATE;
 
+    r->half  = half;
     g        = sm_gcd(in_rate, out_rate);
     r->l     = out_rate / g;
     r->m     = in_rate / g;
@@ -343,7 +347,7 @@ sm_rs_init(sm_resampler_t *r, int in_rate, int out_rate, double cutoff_hz)
         r->use_table = 1;
         for (int p = 0; p < r->l; p++) {
             double frac = (double) (((int64_t) p * r->m) % r->l) / (double) r->l;
-            sm_rs_build_kernel(r->ker[p], frac, r->wc);
+            sm_rs_build_kernel(r->ker[p], frac, r->wc, r->half);
         }
     } else {
         r->use_table = 0;
@@ -384,7 +388,7 @@ sm_rs_push(sm_resampler_t *r, float sample, int16_t *out, int out_cap)
             ker = r->ker[phase];
         } else {
             double frac = (double) (num % r->l) / (double) r->l;
-            sm_rs_build_kernel(tmp_ker, frac, r->wc);
+            sm_rs_build_kernel(tmp_ker, frac, r->wc, r->half);
             ker = tmp_ker;
         }
 
@@ -535,12 +539,12 @@ sm_init_resamplers(modem_softmodem_t *sm)
 
         /* Keep the whole band: V.34 goes up to 3674 Hz at 3429 baud. */
         down_cut = (rate > SM_LINE_RATE) ? ((double) SM_LINE_RATE * 0.5) : ((double) rate * 0.5);
-        sm_rs_init(&sm->rs_down, rate, SM_LINE_RATE, down_cut);
+        sm_rs_init(&sm->rs_down, rate, SM_LINE_RATE, down_cut, SM_RS_HALF);
         /* Exact Nyquist-I (wc = 1.0) interpolation when upsampling 8 kHz V.90
            PCM to codec_rate (> 8 kHz) so h(k) = delta[k] (zero inter-symbol
            interference at 8000 sym/s). Anti-alias if codec_rate < 8 kHz. */
         up_cut = (rate > SM_LINE_RATE) ? ((double) SM_LINE_RATE * 0.5) : ((double) rate * 0.45);
-        sm_rs_init(&sm->rs_up, SM_LINE_RATE, rate, up_cut);
+        sm_rs_init(&sm->rs_up, SM_LINE_RATE, rate, up_cut, (sm->wide_rolloff && (rate >= 9600)) ? SM_RS_HALF_WIDE : SM_RS_HALF);
     }
     sm_rx_ring_reset(sm);
 }
@@ -1711,6 +1715,15 @@ sm_tick_1ms(void *priv)
 }
 
 /* ---- Public API ---- */
+
+/* Let the received audio roll off past 4 kHz instead of right at it. The samples at the
+   8 kHz symbol instants stay exact either way. Call this before setting the sample rate. */
+void
+softmodem_set_wide_rolloff(modem_softmodem_t *sm, bool wide)
+{
+    if (sm)
+        sm->wide_rolloff = wide;
+}
 
 void
 softmodem_set_rate(modem_softmodem_t *sm, uint32_t rate)
