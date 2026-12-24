@@ -8,16 +8,6 @@
  *
  *          PCTel PCT789T PCI softmodem emulation.
  *
- *          The controller is little more than a pair of sample FIFOs
- *          between the PCI bus and a Silicon Labs Si3034-compatible DAA,
- *          so the actual modem runs in the guest's driver. The modem
- *          function of the C-Media CMI8738 is the same thing with another
- *          register layout.
- *
- *          There is no public documentation; this was worked out from the
- *          PCTel drivers for Linux (0.9.7) and Windows (8.00). The DAA
- *          registers are those of the Silicon Labs Si3034.
- *
  * Authors: RichardG, <richardg867@gmail.com>
  *
  *          Copyright 2026 RichardG.
@@ -44,31 +34,21 @@
 
 enum {
     /* [16] = onboard flag
-       [15:0] = PCI device ID */
-    PCTEL_PCT789T_7891    = 0x7891,
+       [15:0] = PCI device ID, provided by the machine if onboard */
     PCTEL_PCT789T_ONBOARD = 0x10000,
     PCTEL_CMI8738         = 0x0211
 };
 
-/* Registers, as numbered by the PCT789T. */
-enum {
-    PCT789T_FIFO  = 0, /* sample FIFOs */
-    PCT789T_CTRL  = 1, /* write: control; read: interrupt status */
-    PCT789T_GPIO  = 2, /* hook, speaker and ring */
-    PCT789T_SIZE  = 3, /* write: buffer size; read: missed interrupt count */
-    PCT789T_CLOCK = 5  /* DAA master clock */
-};
-
-/* PCT789T_CTRL write */
+/* Control register (write) */
 #define CTRL_RUN    0x0080
 #define CTRL_IRQ_EN 0x0040
 #define CTRL_REWIND 0x0020
 
-/* PCT789T_CTRL read */
+/* Interrupt status register (read) */
 #define STATUS_IRQ     0x0004
 #define STATUS_OVERRUN 0x0003 /* one bit per direction */
 
-/* PCT789T_GPIO */
+/* GPIO register */
 #define GPIO_RING    0x0001 /* read: ring detect from the DAA, active low */
 #define GPIO_HOOK    0x0001 /* write: off-hook to the DAA, active low */
 #define GPIO_SPEAKER 0x0008 /* write: speaker amplifier enable */
@@ -422,35 +402,65 @@ pct789t_write_ctrl(pct789t_t *dev, uint16_t val)
     pct789t_update_irq(dev);
 }
 
-static uint16_t
-pct789t_read_reg(pct789t_t *dev, uint8_t reg)
+static uint8_t
+pct789t_read(uint16_t addr, void *priv)
 {
-    uint16_t ret = 0x0000;
+    pct789t_t *dev = (pct789t_t *) priv;
+    uint8_t    ret = 0x00;
 
-    switch (reg) {
-        case PCT789T_FIFO:
+    /* The PCT789T has an index register at port 4, while the CMI8738 has its
+       registers mapped directly, one per dword. */
+    addr &= 0x3f;
+    if (dev->type == PCTEL_CMI8738)
+        addr |= 0x80;
+    else if (addr < 0x02)
+        addr |= dev->index << 2;
+    else
+        return (addr == 0x04) ? dev->index : ret;
+
+    switch (addr) {
+        case 0x00: /* receive FIFO */
+        case 0x80:
             ret = dev->rx_fifo[dev->rx_ptr];
+            break;
+
+        case 0x01:
+        case 0x81:
+            ret = dev->rx_fifo[dev->rx_ptr] >> 8;
             if (++dev->rx_ptr >= (dev->buf_size * 2))
                 dev->rx_ptr = 0;
-            return ret; /* don't log */
+            break;
 
-        case PCT789T_CTRL:
+        case 0x04: /* interrupt status */
+        case 0x84:
             ret         = dev->status;
             dev->status = 0;
             pct789t_update_irq(dev);
-            return ret;
+            break;
 
-        case PCT789T_GPIO:
+        case 0x08: /* GPIO */
+        case 0x88:
             ret = dev->gpio & ~GPIO_RING;
             if (!pct789t_ring_detect(dev))
                 ret |= GPIO_RING;
-            /* Chip ID, checked by the Windows 9x driver. */
-            if (dev->type == PCTEL_CMI8738)
-                ret = (ret & 0x00ff) | 0x2c00;
             break;
 
-        case PCT789T_SIZE:
-            ret              = dev->missed_irqs;
+        case 0x09:
+            ret = dev->gpio >> 8;
+            break;
+
+        case 0x89: /* chip ID, checked by the Windows 9x driver */
+            ret = 0x2c;
+            break;
+
+        case 0x0c: /* missed interrupt count */
+        case 0x8c:
+            ret = dev->missed_irqs;
+            break;
+
+        case 0x0d:
+        case 0x8d:
+            ret              = dev->missed_irqs >> 8;
             dev->missed_irqs = 0;
             break;
 
@@ -462,29 +472,55 @@ pct789t_read_reg(pct789t_t *dev, uint8_t reg)
 }
 
 static void
-pct789t_write_reg(pct789t_t *dev, uint8_t reg, uint16_t val)
+pct789t_write(uint16_t addr, uint8_t val, void *priv)
 {
-    if (reg != PCT789T_FIFO)
-        pct789t_log("PCT789T: write_reg(%d, %04X)\n", reg, val);
+    pct789t_t *dev = (pct789t_t *) priv;
 
-    switch (reg) {
-        case PCT789T_FIFO:
-            dev->tx_fifo[dev->tx_ptr] = val;
+    addr &= 0x3f;
+    if (dev->type == PCTEL_CMI8738)
+        addr |= 0x80;
+    else if (addr < 0x02)
+        addr |= dev->index << 2;
+    else {
+        if (addr == 0x04)
+            dev->index = val & 0x07;
+        return;
+    }
+
+    if (addr & 0x3e) /* don't log the FIFO */
+        pct789t_log("PCT789T: write(%02X, %02X)\n", addr, val);
+
+    switch (addr) {
+        case 0x00: /* transmit FIFO */
+        case 0x80:
+            dev->tx_fifo[dev->tx_ptr] = (dev->tx_fifo[dev->tx_ptr] & 0xff00) | val;
+            break;
+
+        case 0x01:
+        case 0x81:
+            dev->tx_fifo[dev->tx_ptr] = (dev->tx_fifo[dev->tx_ptr] & 0x00ff) | (val << 8);
             if (++dev->tx_ptr >= (dev->buf_size * 2))
                 dev->tx_ptr = 0;
             break;
 
-        case PCT789T_CTRL:
+        case 0x04: /* control */
+        case 0x84:
             pct789t_write_ctrl(dev, val);
             break;
 
-        case PCT789T_GPIO:
-            dev->gpio = val;
+        case 0x08: /* GPIO */
+        case 0x88:
+            dev->gpio = (dev->gpio & 0xff00) | val;
             break;
 
-        case PCT789T_SIZE:
-            /* The high byte is 20h, or A0h when shutting down. */
-            dev->buf_size = val & 0xff;
+        case 0x09:
+        case 0x89:
+            dev->gpio = (dev->gpio & 0x00ff) | (val << 8);
+            break;
+
+        case 0x0c: /* buffer size; the high byte is 20h, or A0h when shutting down */
+        case 0x90:
+            dev->buf_size = val;
             if (!dev->buf_size)
                 dev->buf_size = 1;
             if (dev->pos >= (dev->buf_size * 2))
@@ -495,67 +531,26 @@ pct789t_write_reg(pct789t_t *dev, uint8_t reg, uint16_t val)
                 dev->rx_ptr = 0;
             break;
 
-        case PCT789T_CLOCK:
-            /* Drivers always write the same value. */
-            dev->clock = val;
+        case 0x14: /* DAA master clock; drivers always write the same value */
+        case 0x8c:
+            dev->clock = (dev->clock & 0xff00) | val;
+            break;
+
+        case 0x15:
+        case 0x8d:
+            dev->clock = (dev->clock & 0x00ff) | (val << 8);
             break;
 
         default:
             break;
     }
-}
-
-/* Find the PCT789T register for a port, or -1 for the index register. */
-static int
-pct789t_decode(const pct789t_t *dev, uint16_t addr, int write)
-{
-    static const int8_t cmi8738_regs[2][8] = {
-        { PCT789T_FIFO, PCT789T_CTRL, PCT789T_GPIO, PCT789T_SIZE, 7, 7, 7, 7 },
-        { PCT789T_FIFO, PCT789T_CTRL, PCT789T_GPIO, PCT789T_CLOCK, PCT789T_SIZE, 7, 7, 7 }
-    };
-
-    addr &= 0x3e;
-
-    /* The CMI8738 has all registers mapped directly, one per dword. */
-    if (dev->type == PCTEL_CMI8738)
-        return (addr & 0x22) ? 7 : cmi8738_regs[write][addr >> 2];
-
-    switch (addr) {
-        case 0x00:
-            return dev->index;
-        case 0x04:
-            return -1;
-        default:
-            return 7;
-    }
-}
-
-static uint16_t
-pct789t_readw(uint16_t addr, void *priv)
-{
-    pct789t_t *dev = (pct789t_t *) priv;
-    int        reg = pct789t_decode(dev, addr, 0);
-
-    return (reg < 0) ? dev->index : pct789t_read_reg(dev, reg);
-}
-
-static void
-pct789t_writew(uint16_t addr, uint16_t val, void *priv)
-{
-    pct789t_t *dev = (pct789t_t *) priv;
-    int        reg = pct789t_decode(dev, addr, 1);
-
-    if (reg < 0)
-        dev->index = val & 0x07;
-    else
-        pct789t_write_reg(dev, reg, val);
 }
 
 static void
 pct789t_remap(pct789t_t *dev)
 {
     if (dev->io_base)
-        io_removehandler(dev->io_base, 64, NULL, pct789t_readw, NULL, NULL, pct789t_writew, NULL, dev);
+        io_removehandler(dev->io_base, 64, pct789t_read, NULL, NULL, pct789t_write, NULL, NULL, dev);
 
     /* The function has to be enabled and in D0. */
     dev->io_base = 0;
@@ -564,7 +559,7 @@ pct789t_remap(pct789t_t *dev)
     pct789t_log("PCT789T: remap(%04X)\n", dev->io_base);
 
     if (dev->io_base)
-        io_sethandler(dev->io_base, 64, NULL, pct789t_readw, NULL, NULL, pct789t_writew, NULL, dev);
+        io_sethandler(dev->io_base, 64, pct789t_read, NULL, NULL, pct789t_write, NULL, NULL, dev);
 }
 
 /* Reset everything but the PCI configuration. */
@@ -796,13 +791,6 @@ static const device_config_t pct789t_config[] = {
   // clang-format on
 };
 
-static const device_config_t pct789t_onboard_config[] = {
-  // clang-format off
-#include <86box/modem/modem_softmodem_config.h>
-    { .name = "", .description = "", .type = CONFIG_END }
-  // clang-format on
-};
-
 const device_t pct789t_device = {
     .name          = "PCTel PCT789T",
     .internal_name = "pct789t",
@@ -821,12 +809,12 @@ const device_t pct789t_onboard_device = {
     .name          = "PCTel PCT789T (On-Board)",
     .internal_name = "pct789t_onboard",
     .flags         = DEVICE_PCI,
-    .local         = PCTEL_PCT789T_ONBOARD | PCTEL_PCT789T_7891,
+    .local         = PCTEL_PCT789T_ONBOARD,
     .init          = pct789t_init,
     .close         = pct789t_close,
     .reset         = pct789t_reset,
     .available     = NULL,
     .speed_changed = pct789t_speed_changed,
     .force_redraw  = NULL,
-    .config        = pct789t_onboard_config
+    .config        = &pct789t_config[1] /* no device ID */
 };

@@ -4509,7 +4509,7 @@ machine_at_m748mr_init(const machine_t *model)
         device_add(machine_get_snd_device(machine));
 
     if ((sound_card_current[1] == SOUND_INTERNAL) && machine_get_snd_sec_device(machine))
-        device_add_inst(machine_get_snd_sec_device(machine), 2);
+        device_add_inst_params(machine_get_snd_sec_device(machine), 2, (void *) (uintptr_t) 0x7891);
 
     return ret;
 }
