@@ -736,7 +736,8 @@ ac97_codec_reset_ex(ac97_codec_t *dev, uint8_t flags)
         dev->gpi = dev->gpo = 0;
 #ifdef USE_SOFTMODEM
         if (dev->softmodem) {
-            dev->line_gpi = 0;
+            dev->line_gpi  = 0;
+            dev->ring_hold = 0;
             timer_disable(&dev->ring_timer);
             softmodem_reset((modem_softmodem_t *) dev->softmodem);
             softmodem_set_rate((modem_softmodem_t *) dev->softmodem, dev->regs[0x40 >> 1]);
@@ -871,6 +872,7 @@ ac97_codec_line_gpi(void *priv, uint16_t gpi)
 
     dev->line_gpi = gpi;
     if (!(gpi & SI3036_GPI_RI)) {
+        dev->ring_hold = 0;
         timer_disable(&dev->ring_timer);
         dev->regs[0x5e >> 1] &= ~(SI3036_RDT_POS | SI3036_RDT_NEG);
         ac97_codec_setgpi(dev, gpi);
@@ -897,6 +899,16 @@ ac97_codec_setgpo(void *priv, uint16_t gpo)
 }
 
 #ifdef USE_SOFTMODEM
+/* The controller has started taking received data. PCTel drivers never detect a
+   ring again if the first data they get is a ring signal, so keep a ring that is
+   already on out of the data, and let them see the next one from its start. */
+void
+ac97_codec_modem_rx_start(ac97_codec_t *dev)
+{
+    if (dev && dev->softmodem)
+        dev->ring_hold = !!(dev->line_gpi & SI3036_GPI_RI);
+}
+
 /* Exchange one sample with the line. *aout_tx and *aout_rx are the transmit
    and receive paths of the call progress monitor output (AOUT), which a board
    wires to the Phone input of its audio codec (MONO_PHONE on the AMR riser).
@@ -920,7 +932,7 @@ ac97_codec_modem_sample(ac97_codec_t *dev, int16_t tx_sample, int16_t *rx_sample
 
         /* The ring signal drives the received data to full scale, which
            is what PCTel drivers look at instead of the ring indicator. */
-        if (dev->line_gpi & SI3036_GPI_RI)
+        if ((dev->line_gpi & SI3036_GPI_RI) && !dev->ring_hold)
             *rx_sample = (dev->regs[0x5e >> 1] & SI3036_RDT_POS) ? 32767 : -32768;
     } else {
         *rx_sample = *aout_tx = *aout_rx = 0;

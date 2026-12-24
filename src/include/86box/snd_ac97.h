@@ -144,6 +144,7 @@ typedef struct ac97_codec_t {
 #ifdef USE_SOFTMODEM
     void                    *softmodem;
     uint16_t                 line_gpi; /* from the softmodem, RI is steady during a ring */
+    uint8_t                  ring_hold; /* keep the current ring out of the received data */
     pc_timer_t               ring_timer;
 #endif
 } ac97_codec_t;
@@ -156,6 +157,7 @@ extern uint32_t        ac97_codec_getrate(void *priv, uint8_t reg);
 extern void            ac97_codec_setgpi(void *priv, uint16_t gpi);
 extern void            ac97_codec_setgpo(void *priv, uint16_t gpo);
 #ifdef USE_SOFTMODEM
+extern void            ac97_codec_modem_rx_start(ac97_codec_t *dev);
 extern void            ac97_codec_modem_sample(ac97_codec_t *dev, int16_t tx_sample, int16_t *rx_sample,
                                                int16_t *aout_tx, int16_t *aout_rx);
 #endif

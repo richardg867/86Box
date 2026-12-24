@@ -424,6 +424,10 @@ ac97_via_sgd_write(uint16_t addr, uint8_t val, void *priv)
                             dev->in_idle = 0;
                         } else if (((addr & 0xf0) == 0x40) || ((addr & 0xf0) == 0x50)) {
                             dev->sgd[addr >> 4].fifo_pos = dev->sgd[addr >> 4].fifo_end = 0;
+#ifdef USE_SOFTMODEM
+                            if ((addr & 0xf0) == 0x50)
+                                ac97_codec_modem_rx_start(dev->modem_codec);
+#endif
                         }
 
                         /* Start the actual SGD process. */
