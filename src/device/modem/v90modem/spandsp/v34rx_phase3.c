@@ -973,6 +973,9 @@ void v34_rx_phase3_wait_s_symbol(v34_rx_state_t *s, const complexf_t *sym)
 
         if (s->phase3_s_detect_armed
             && !s->phase3_s_present
+            /* The far end's retrain tone can also pass for S here.  It is only
+               reported once, so don't replace that event before it is seen. */
+            && s->received_event != V34_EVENT_PEER_RETRAIN
             && s->duration >= 64
             /* A-law digital silence decodes to +/-8 rather than exact zero.
                Its near-zero equalizer output has a constant differential

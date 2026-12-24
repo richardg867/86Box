@@ -86,6 +86,7 @@
 #define V34_V90_T3_RAW_SIZE                 131072
 /*! Samples in the window the DIL-mode S watch slides (20 ms). */
 #define V34_V90_DIL_S_WINDOW                160
+#define V34_PHASE3_S_WINDOW                 80
 
 /* Ja capture geometry.  A RING of V34_JA_CAPTURE_BITS bits, packed 8 to a
    byte.  The *_len counters keep counting TOTAL bits appended -- they are not
@@ -1630,9 +1631,9 @@ typedef struct
        because the constellation-domain detector needs the eye and on a real
        analogue line the far end's symbol clock is not phase-locked to our
        sample grid. */
-    float p3s_g1[4];
-    float p3s_g2[4];
-    float p3s_energy;
+    int16_t p3s_ring[V34_PHASE3_S_WINDOW];
+    int p3s_ring_pos;
+    int p3s_ring_fill;
     int p3s_samples;
     int p3s_blocks;
     bool p3s_reported;

@@ -10420,9 +10420,8 @@ static void answer_rearm_phase3_s(v34_state_t *s)
     s->rx.phase3_s_fired_symbol = -1;
     memset(s->rx.phase3_s_ring, 0, sizeof(s->rx.phase3_s_ring));
     memset(s->rx.phase3_s_counts, 0, sizeof(s->rx.phase3_s_counts));
-    memset(s->rx.p3s_g1, 0, sizeof(s->rx.p3s_g1));
-    memset(s->rx.p3s_g2, 0, sizeof(s->rx.p3s_g2));
-    s->rx.p3s_energy = 0.0f;
+    s->rx.p3s_ring_pos = 0;
+    s->rx.p3s_ring_fill = 0;
     s->rx.p3s_samples = 0;
     s->rx.p3s_blocks = 0;
 }

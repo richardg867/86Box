@@ -18362,7 +18362,11 @@ static void v34_rx_watch_phase3_s(v34_rx_state_t *s,
                                   const int16_t amp[],
                                   int len)
 {
-    static const int block = 80;        /* 10 ms */
+    /* S is only 128T, 37 ms at 3429 baud, so on a fixed grid of 10 ms blocks
+       it can start where just two of them are full, which is one call in four
+       with a PCtel answer modem.  Slide the block in 2.5 ms steps instead and
+       ask for the 9 consecutive positions which make up the same 30 ms. */
+    enum { WIN = V34_PHASE3_S_WINDOW, HOP = 20, RUN = 9 };
     const baud_rate_parameters_t *p;
     float baud;
     float fc;
@@ -18370,6 +18374,7 @@ static void v34_rx_watch_phase3_s(v34_rx_state_t *s,
     float coeff[4];
     int i;
     int k;
+    int n;
 
     if (!(v34_phase3_s_spectral_enabled()
           ||  v34_rx_caller_awaiting_phase4_s(s)
@@ -18381,9 +18386,8 @@ static void v34_rx_watch_phase3_s(v34_rx_state_t *s,
         ||
         s->baud_rate < 0  ||  s->baud_rate >= 6)
     {
-        memset(s->p3s_g1, 0, sizeof(s->p3s_g1));
-        memset(s->p3s_g2, 0, sizeof(s->p3s_g2));
-        s->p3s_energy = 0.0f;
+        s->p3s_ring_pos = 0;
+        s->p3s_ring_fill = 0;
         s->p3s_samples = 0;
         s->p3s_blocks = 0;
         {
@@ -18427,34 +18431,53 @@ static void v34_rx_watch_phase3_s(v34_rx_state_t *s,
 
     for (i = 0;  i < len;  i++)
     {
-        float x = (float) amp[i];
-
-        for (k = 0;  k < 4;  k++)
+        s->p3s_ring[s->p3s_ring_pos] = amp[i];
+        if (++s->p3s_ring_pos >= WIN)
+            s->p3s_ring_pos = 0;
+        /*endif*/
+        if (s->p3s_ring_fill < WIN)
+            s->p3s_ring_fill++;
+        /*endif*/
+        if (++s->p3s_samples >= HOP)
         {
-            float g0 = x + coeff[k]*s->p3s_g1[k] - s->p3s_g2[k];
-
-            s->p3s_g2[k] = s->p3s_g1[k];
-            s->p3s_g1[k] = g0;
-        }
-        /*endfor*/
-        s->p3s_energy += x*x;
-        if (++s->p3s_samples >= block)
-        {
-            float denom = s->p3s_energy*(float) block*0.5f;
+            float g1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float g2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float energy = 0.0f;
+            float denom;
             float sum = 0.0f;
             float tone_a;
 
-            for (k = 0;  k < 3;  k++)
+            s->p3s_samples = 0;
+            if (s->p3s_ring_fill < WIN)
+                continue;
+            /*endif*/
+            for (n = 0;  n < WIN;  n++)
             {
-                sum += s->p3s_g1[k]*s->p3s_g1[k]
-                     + s->p3s_g2[k]*s->p3s_g2[k]
-                     - coeff[k]*s->p3s_g1[k]*s->p3s_g2[k];
+                float x = (float) s->p3s_ring[(s->p3s_ring_pos + n)%WIN];
+
+                for (k = 0;  k < 4;  k++)
+                {
+                    float g0 = x + coeff[k]*g1[k] - g2[k];
+
+                    g2[k] = g1[k];
+                    g1[k] = g0;
+                }
+                /*endfor*/
+                energy += x*x;
             }
             /*endfor*/
-            tone_a = s->p3s_g1[3]*s->p3s_g1[3]
-                   + s->p3s_g2[3]*s->p3s_g2[3]
-                   - coeff[3]*s->p3s_g1[3]*s->p3s_g2[3];
-            if (s->p3s_energy > 10000.0f*(float) block
+            denom = energy*(float) WIN*0.5f;
+            for (k = 0;  k < 3;  k++)
+            {
+                sum += g1[k]*g1[k]
+                     + g2[k]*g2[k]
+                     - coeff[k]*g1[k]*g2[k];
+            }
+            /*endfor*/
+            tone_a = g1[3]*g1[3]
+                   + g2[3]*g2[3]
+                   - coeff[3]*g1[3]*g2[3];
+            if (energy > 10000.0f*(float) WIN
                 &&
                 denom > 0.0f
                 &&
@@ -18483,15 +18506,11 @@ static void v34_rx_watch_phase3_s(v34_rx_state_t *s,
                              (double) freq[0], (double) freq[1],
                              (double) freq[2],
                              (denom > 0.0f) ? (double) (sum/denom) : -1.0,
-                             (double) s->p3s_energy, s->p3s_blocks);
+                             (double) energy, s->p3s_blocks);
                 }
                 /*endif*/
             }
-            memset(s->p3s_g1, 0, sizeof(s->p3s_g1));
-            memset(s->p3s_g2, 0, sizeof(s->p3s_g2));
-            s->p3s_energy = 0.0f;
-            s->p3s_samples = 0;
-            if (s->p3s_blocks >= 3)
+            if (s->p3s_blocks >= RUN)
             {
                 s->p3s_blocks = 0;
                 s->phase3_s_present = true;
