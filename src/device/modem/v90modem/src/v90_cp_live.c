@@ -91,7 +91,7 @@ static bool v90_cp_live_frame_sane(const vpcm_cp_diag_t *diag,
         && (diag->frame.v90_compatibility ? 1 : 0)
              == expected_compatibility
         && diag->frame.drn >= 1
-        && diag->frame.drn <= 22
+        && diag->frame.drn <= (expected_compatibility ? 22 : 31) /* see vpcm_cp_validate */
         && diag->frame.upstream_rate_mask != 0;
 }
 

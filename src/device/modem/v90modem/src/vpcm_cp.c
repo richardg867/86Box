@@ -118,7 +118,10 @@ bool vpcm_cp_validate(const vpcm_cp_frame_t *cp, char *reason, size_t reason_len
     msg = NULL;
     if (!cp) {
         msg = "null CP frame";
-    } else if (cp->drn > 28) {
+    /* A CPt selects drn + 8 bits per data frame instead of drn + 20 (V.90
+     * Table 14), so its field may go all the way up. The Motorola SM56 4.10
+     * asks for the 38 bits its constellations have room for with drn = 30. */
+    } else if (cp->v90_compatibility && cp->drn > 28) {
         msg = "drn exceeds 28";
     } else if (cp->shaping_redundancy > 3) {
         msg = "shaping_redundancy out of range";

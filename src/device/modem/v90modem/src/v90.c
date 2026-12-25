@@ -2278,14 +2278,14 @@ static bool v90_configure_phase4_mapper(v90_state_t *s,
         || cp->acknowledge
         || cp->shaping_redundancy > 3
         || (cp->shaping_redundancy != 0 && cp->shaping_lookahead > 3)
-        || cp->drn < 1 || cp->drn > 22)
+        || cp->drn < 1 || cp->drn > 31)
         return false;
 
     s->phase4_d = cp->drn + 8;
     s->phase4_sr = cp->shaping_redundancy;
     s->phase4_s = V90_FRAME_LEN - s->phase4_sr;
     s->phase4_k = s->phase4_d - s->phase4_s;
-    if (s->phase4_k < 6 || s->phase4_k > 24)
+    if (s->phase4_k < 6 || s->phase4_k > 36)
         return false;
     for (int i = 0; i < V90_FRAME_LEN; i++) {
         int constellation = cp->dfi[i];
@@ -2442,7 +2442,7 @@ static bool v90_map_shaped_scrambled_frame(
 
 static bool v90_phase4_fill_frame(v90_state_t *s, v90_phase4_input_t input)
 {
-    uint8_t scrambled[32];
+    uint8_t scrambled[64];
 
     if (!s || !s->phase4_mapper_ready || s->phase4_d > (int)sizeof(scrambled))
         return false;

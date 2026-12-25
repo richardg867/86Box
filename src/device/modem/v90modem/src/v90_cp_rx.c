@@ -25,7 +25,7 @@ static bool v90_cp_diag_is_strict(const v90_cp_rx_t *rx,
      * cleardown and its constellation fields are not interpreted. */
     if (diag->frame.drn == 0)
         return diag->frame.v90_compatibility;
-    return diag->frame.drn <= 22
+    return diag->frame.drn <= (diag->frame.v90_compatibility ? 22 : 31) /* see vpcm_cp_validate */
         /* bit 18 (transparent mode) is reserved in V.90 Table 14 and is
          * not interpreted by the digital modem */
         /* bit 30 is a CPs (V.90 9.6.1.2.3): whether this endpoint can act on
