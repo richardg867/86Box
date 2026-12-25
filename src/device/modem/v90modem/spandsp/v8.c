@@ -1289,8 +1289,17 @@ static void handle_calling_modem_connect_tone(v8_state_t *s, int tone)
            Accept those tones as a compatibility fallback for V.8 startup. */
         /* Set the Te interval. The spec. says 500ms is the minimum,
            but gives reasons why 1 second is a better value (V.8/8.1.1). */
+        /* It counts from the end of CI though, and the detector has already used up
+           550 ms by now. The Motorola SM56 4.10 only sends ANSam for 1 second, so
+           take the minimum if the line has been silent since the last burst. */
+        if (s->state != V8_CI_OFF)
+            s->ci_timer = milliseconds_to_samples(2*Te_TIMEOUT);
+        else if (s->ci_tone_hold_samples > 0  ||  s->ci_timer <= 0)
+            s->ci_timer = 0;
+        else if (s->ci_timer > milliseconds_to_samples(Te_TIMEOUT))
+            s->ci_timer = milliseconds_to_samples(Te_TIMEOUT);
+        /*endif*/
         s->state = V8_HEARD_ANSAM;
-        s->ci_timer = milliseconds_to_samples(2*Te_TIMEOUT);
         s->negotiation_timer = milliseconds_to_samples(5000);
         v8_decode_init(s);
     }
