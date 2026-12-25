@@ -314,15 +314,6 @@ static int negotiate_xid_value(int ours, int offered, int def)
 }
 /*- End of function --------------------------------------------------------*/
 
-static int clamp_xid_value(int v, int max)
-{
-    if (v < 1)
-        return 1;
-    /*endif*/
-    return (v > max)  ?  max  :  v;
-}
-/*- End of function --------------------------------------------------------*/
-
 /* V.44 Annex A uses GI=FF user data: no group length, runs to the FCS.
  * Cor.1/2002 7.4.1 supplies Table 10 defaults for absent parameters. */
 static int parse_v44_xid(const uint8_t *p, int n, v42_v44_parameters_t *v, bool *present)
@@ -362,8 +353,11 @@ static int parse_v44_xid(const uint8_t *p, int n, v42_v44_parameters_t *v, bool 
         p += len + 2;
         n -= len + 2;
     }
-    if (!tx_history) v->tx_history = 3 * v->tx_codewords;
-    if (!rx_history) v->rx_history = 3 * v->rx_codewords;
+    /* V.44 Table 10 and 7.4: implicit P3 can exceed two octets.
+       Every local proposal is <= 65535, so bounding only the implicit
+       peer proposal here preserves the exact negotiated minimum. */
+    if (!tx_history) v->tx_history = v->tx_codewords > 65535/3 ? 65535 : 3 * v->tx_codewords;
+    if (!rx_history) v->rx_history = v->rx_codewords > 65535/3 ? 65535 : 3 * v->rx_codewords;
     *present = true;
     return 0;
 }
@@ -403,11 +397,13 @@ static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
     if (len < 3 || frame[2] != FI_GENERAL)
         return -1;
     config = ss->config;
-    /* 9.2.3/9.2.4: an absent N401 or k means the default. */
-    s->tx_n401 = V42_DEFAULT_N_401;
-    s->rx_n401 = V42_DEFAULT_N_401;
-    s->tx_window_size_k = V42_DEFAULT_WINDOW_SIZE_K;
-    s->rx_window_size_k = V42_DEFAULT_WINDOW_SIZE_K;
+    /* V.42 8.10.2, 9.2.3/9.2.4: stage the proposed values until the
+       entire XID is accepted. A malformed later group must leave an
+       established link unchanged. Missing parameters use defaults. */
+    config.v42_tx_n401 = V42_DEFAULT_N_401;
+    config.v42_rx_n401 = V42_DEFAULT_N_401;
+    config.v42_tx_window_size_k = V42_DEFAULT_WINDOW_SIZE_K;
+    config.v42_rx_window_size_k = V42_DEFAULT_WINDOW_SIZE_K;
     /* V.42bis 5.1: absent P0 means no compression. A peer request may
        select only directions supported locally; LAPM itself supplies no
        V.42bis compressor or decompressor. */
@@ -475,32 +471,35 @@ static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
                    frames it could not take. */
                 /* The initiator then uses what the responder answered as is. */
                 case PI_TX_INFO_MAXSIZE:
-                    param_val = pack_value(buf, param_len) >> 3;
-                    s->rx_n401 = clamp_xid_value(response
-                                                 ?  (int) param_val
-                                                 :  negotiate_xid_value(ss->config.v42_rx_n401, (int) param_val, V42_DEFAULT_N_401),
-                                                 V42_MAX_N_401);
-                    break;
                 case PI_RX_INFO_MAXSIZE:
+                    /* V.42 Table 11a Note 3: whole octets encoded in bits.
+                       A command may propose a larger limit. A response
+                       must be usable as received (9.2.3/9.2.4). */
+                    if (!param_len || param_len > 4 || (buf[param_len-1] & 7))
+                        return -1;
                     param_val = pack_value(buf, param_len) >> 3;
-                    s->tx_n401 = clamp_xid_value(response
-                                                 ?  (int) param_val
-                                                 :  negotiate_xid_value(ss->config.v42_tx_n401, (int) param_val, V42_DEFAULT_N_401),
-                                                 V42_MAX_N_401);
+                    if (!param_val || (response && param_val > V42_MAX_N_401))
+                        return -1;
+                    if (param_id == PI_TX_INFO_MAXSIZE)
+                        config.v42_rx_n401 = response ? (int) param_val
+                            : negotiate_xid_value(ss->config.v42_rx_n401, param_val, V42_DEFAULT_N_401);
+                    else
+                        config.v42_tx_n401 = response ? (int) param_val
+                            : negotiate_xid_value(ss->config.v42_tx_n401, param_val, V42_DEFAULT_N_401);
                     break;
                 case PI_TX_WINDOW_SIZE:
-                    param_val = pack_value(buf, param_len);
-                    s->rx_window_size_k = clamp_xid_value(response
-                                                          ?  (int) param_val
-                                                          :  negotiate_xid_value(ss->config.v42_rx_window_size_k, (int) param_val, V42_DEFAULT_WINDOW_SIZE_K),
-                                                          V42_MAX_WINDOW_SIZE_K);
-                    break;
                 case PI_RX_WINDOW_SIZE:
+                    if (!param_len || param_len > 4)
+                        return -1;
                     param_val = pack_value(buf, param_len);
-                    s->tx_window_size_k = clamp_xid_value(response
-                                                          ?  (int) param_val
-                                                          :  negotiate_xid_value(ss->config.v42_tx_window_size_k, (int) param_val, V42_DEFAULT_WINDOW_SIZE_K),
-                                                          V42_MAX_WINDOW_SIZE_K);
+                    if (!param_val || param_val > 127 || (response && param_val > V42_MAX_WINDOW_SIZE_K))
+                        return -1;
+                    if (param_id == PI_TX_WINDOW_SIZE)
+                        config.v42_rx_window_size_k = response ? (int) param_val
+                            : negotiate_xid_value(ss->config.v42_rx_window_size_k, param_val, V42_DEFAULT_WINDOW_SIZE_K);
+                    else
+                        config.v42_tx_window_size_k = response ? (int) param_val
+                            : negotiate_xid_value(ss->config.v42_tx_window_size_k, param_val, V42_DEFAULT_WINDOW_SIZE_K);
                     break;
                 default:
                     break;
@@ -587,6 +586,13 @@ static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
                  "XID: response agrees to unrequested optional procedures; waiting for a valid agreement\n");
         return -1;
     }
+    /* V.44 7.4: a responder can decline directions but cannot add
+       them. Silently masking an extra direction would desynchronise
+       the codecs. Commands still negotiate by intersection. */
+    int peer_directions = ((peer_v44.directions & 1) << 1) | ((peer_v44.directions & 2) >> 1);
+    if (response && v44_present && ss->config.v44_enabled
+        && (peer_directions & ~ss->config.v44.directions))
+        return -1;
     ss->negotiated.v44_valid = v44_present && ss->config.v44_enabled;
     memset(&ss->negotiated.v44, 0, sizeof(ss->negotiated.v44));
     if (ss->negotiated.v44_valid)
@@ -596,8 +602,7 @@ static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
         const v42_v44_parameters_t *local = &ss->config.v44;
         v42_v44_parameters_t *agreed = &ss->negotiated.v44;
         agreed->capability = 0;
-        agreed->directions = local->directions
-            & (((peer_v44.directions & 1) << 1) | ((peer_v44.directions & 2) >> 1));
+        agreed->directions = local->directions & peer_directions;
         agreed->tx_codewords = smaller_v44(local->tx_codewords, peer_v44.rx_codewords);
         agreed->rx_codewords = smaller_v44(local->rx_codewords, peer_v44.tx_codewords);
         agreed->tx_max_string = smaller_v44(local->tx_max_string, peer_v44.rx_max_string);
@@ -607,10 +612,10 @@ static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
         config.comp = 0;  /* At most one compression algorithm per response. */
     }
     ss->negotiated.valid = true;
-    ss->negotiated.tx_n401 = s->tx_n401;
-    ss->negotiated.rx_n401 = s->rx_n401;
-    ss->negotiated.tx_window_size_k = s->tx_window_size_k;
-    ss->negotiated.rx_window_size_k = s->rx_window_size_k;
+    ss->negotiated.tx_n401 = s->tx_n401 = config.v42_tx_n401;
+    ss->negotiated.rx_n401 = s->rx_n401 = config.v42_rx_n401;
+    ss->negotiated.tx_window_size_k = s->tx_window_size_k = config.v42_tx_window_size_k;
+    ss->negotiated.rx_window_size_k = s->rx_window_size_k = config.v42_rx_window_size_k;
     ss->negotiated.xid_optional_functions_octets = s->xid_optional_functions_octets;
     ss->negotiated.compression_p0 = config.comp;
     ss->negotiated.compression_p1 = config.comp_dict_size;
@@ -661,7 +666,7 @@ static void transmit_xid(v42_state_t *ss, uint8_t addr)
     *buf++ = PI_HDLC_OPTIONAL_FUNCTIONS;
     /* V.42 (03/2002) Table 11a Note 1 requires four octets. The older
        RasFinder 4.12 negotiated the private compression group correctly with
-       three in live tests; make that compatibility deviation explicit, not default. */
+       three in live tests. The XP PCTel driver loops on four (86Box, PR #4). */
     *buf++ = s->xid_optional_functions_octets;
     *buf++ = 0x8A;
     *buf++ = 0x89;
@@ -866,6 +871,11 @@ static int t401_bits(v42_state_t *s)
 {
     int n401 = (s->lapm.tx_n401 > s->lapm.rx_n401)  ?  s->lapm.tx_n401  :  s->lapm.rx_n401;
 
+    /* V.42 9.2.1: preserve initial XID retry timing for short-frame
+       offers without applying those sizes to unnegotiated data. */
+    if (s->lapm.configuring && s->lapm.state == LAPM_IDLE && !s->negotiated.valid)
+        n401 = (s->config.v42_tx_n401 > s->config.v42_rx_n401)
+             ? s->config.v42_tx_n401 : s->config.v42_rx_n401;
     if (n401 <= 0)
         n401 = V42_DEFAULT_N_401;
     /* Address, control x2, FCS x2, flag; ~1/8 for bit stuffing */
@@ -918,7 +928,7 @@ static void t401_expired(v42_state_t *ss)
                    anything: both ends keep the LAPM defaults.  Annex III.3's release is
                    for a response that arrived and was corrupted.  So go on to SABME with
                    the defaults; V.42bis was never negotiated and stays off. */
-                fprintf(stderr, "[V42] no XID response after %d attempts; establishing with SABME and LAPM defaults\n",
+                fprintf(stderr, "[V42] no XID response after %d retries; establishing with SABME and LAPM defaults\n",
                         ss->config.n400);
                 lapm_connect(ss);
                 return;
@@ -1217,15 +1227,28 @@ static void receive_information_frame(v42_state_t *ss, const uint8_t *frame, int
     /* NS sequence error */
     if ((frame[1] >> 1) != s->vr)
     {
-        if (!s->rejected)
+        /* V.42 8.5.1: a second pass over the same sequence numbers
+           shows the peer retransmitted but the requested frame was lost
+           again. Compare offsets from V(R) across the 127 -> 0 wrap.
+           Increasing offsets alone are still the original burst. */
+        unsigned gap = ((frame[1] >> 1) - s->vr) & 0x7F;
+        if (!s->rejected || (gap <= s->reject_gap && s->reject_gap < s->rx_window_size_k))
         {
             tx_supervisory_frame(s, s->rsp_addr, LAPM_S_REJ, (frame[2] & 0x1));
             ss->stats.rej_tx++;
             s->rejected = true;
         }
+        else if (frame[2] & 1)
+        {
+            /* V.42 8.5.1 and 8.4.6 Note 2: a poll still needs a final
+               response during REJ. Report the unchanged V(R) with RR. */
+            tx_supervisory_frame(s, s->rsp_addr, LAPM_S_RR, 1);
+        }
+        s->reject_gap = gap;
         return;
     }
     s->rejected = false;
+    s->reject_gap = 0;
 
     confirm_peer_ready(ss);
     s->iframe_put(s->iframe_put_user_data, frame + 3, len - 3);
@@ -1829,6 +1852,7 @@ static void reset_lapm(v42_state_t *ss)
     s->far_busy = false;
     s->busy_discarded = false;
     s->rejected = false;
+    s->reject_gap = 0;
     s->peer_ready_pending = false;
     s->vs = 0;
     s->va = 0;
@@ -1855,10 +1879,12 @@ static void reset_lapm(v42_state_t *ss)
     }
     else
     {
-        s->tx_window_size_k = ss->config.v42_tx_window_size_k;
-        s->rx_window_size_k = ss->config.v42_rx_window_size_k;
-        s->tx_n401 = ss->config.v42_tx_n401;
-        s->rx_n401 = ss->config.v42_rx_n401;
+        /* V.42 9.2.3/9.2.4: without agreement (including direct SABME),
+           the configured XID offer has no effect on the running link. */
+        s->tx_window_size_k = V42_DEFAULT_WINDOW_SIZE_K;
+        s->rx_window_size_k = V42_DEFAULT_WINDOW_SIZE_K;
+        s->tx_n401 = V42_DEFAULT_N_401;
+        s->rx_n401 = V42_DEFAULT_N_401;
     }
     /*endif*/
 }
@@ -2274,12 +2300,6 @@ SPAN_DECLARE(int) v42_set_link_parameters(v42_state_t *s, int tx_k, int rx_k,
     s->config.v42_rx_window_size_k = (uint8_t) rx_k;
     s->config.v42_tx_n401 = (uint16_t) tx_n401;
     s->config.v42_rx_n401 = (uint16_t) rx_n401;
-    /* reset_lapm() copied the old configuration when the context was set up;
-       until XID agrees on something, the link runs on what is offered. */
-    s->lapm.tx_window_size_k = (uint8_t) tx_k;
-    s->lapm.rx_window_size_k = (uint8_t) rx_k;
-    s->lapm.tx_n401 = (uint16_t) tx_n401;
-    s->lapm.rx_n401 = (uint16_t) rx_n401;
     return 0;
 }
 /*- End of function --------------------------------------------------------*/
@@ -2396,10 +2416,6 @@ SPAN_DECLARE(void) v42_require_peer_confirmation(v42_state_t *s)
 
 SPAN_DECLARE(void) v42_restart(v42_state_t *s)
 {
-    /* 86Box: begin with three octets, not four. The PCTel driver in Windows XP
-       takes this parameter to be three octets long whatever its length says,
-       and any more in a command makes it loop forever on the parameters after
-       it. Four octets are still tried if there is no response. */
     s->lapm.xid_optional_functions_octets = s->config.xid_optional_functions_octets
                                            ? s->config.xid_optional_functions_octets : 3;
     memset(&s->negotiated, 0, sizeof(s->negotiated));
