@@ -1809,6 +1809,9 @@ softmodem_sample(modem_softmodem_t *sm, int16_t tx_sample,
 
         sm_process_block_8k(sm, sm->tx_8k_buf, rx_8k);
         sm_update_speaker(sm);
+        /* Lose 6 dB on the line, as loud PCM codewords overshoot 16 bits when resampled. */
+        for (int i = 0; i < SM_BLOCK_8K; i++)
+            rx_8k[i] /= 2;
         memcpy(&sm->rx_8k_hist[sm->rx_8k_hist_pos], rx_8k, sizeof(rx_8k)); /* a whole number of blocks */
         sm->rx_8k_hist_pos = (sm->rx_8k_hist_pos + SM_BLOCK_8K) % SM_RX_HIST_SIZE;
         sm->tx_8k_count -= SM_BLOCK_8K;
