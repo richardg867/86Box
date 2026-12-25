@@ -1690,7 +1690,12 @@ SPAN_DECLARE(int) v8_rx(v8_state_t *s, const int16_t *amp, int len)
                    600 ms of this timer in reserve.  This reproduces the
                    4.5-second answer-tone window accepted by this receiver and
                    still leaves time to validate several clean repetitions. */
-                if (s->negotiation_timer > milliseconds_to_samples(600))
+                /* Other receivers can't wait that long: the ESS TeleDrive gives up
+                   on V.8 if it doesn't have JM 4 seconds into its CM. */
+                s->cm_hold_samples += len;
+                if (s->negotiation_timer > milliseconds_to_samples(600)
+                    &&
+                    s->cm_hold_samples < milliseconds_to_samples(1900))
                 {
                     s->negotiation_timer -= len;
                     break;
@@ -1944,6 +1949,7 @@ SPAN_DECLARE(int) v8_restart(v8_state_t *s, bool calling_party, v8_parms_t *parm
         /* Extend the CM-wait budget by the delay, so it doesn't eat into
            the time actually available for ANSam/CM once it starts. */
         s->negotiation_timer = milliseconds_to_samples(200 + 5000) + s->ansam_start_delay_timer;
+        s->cm_hold_samples = 0;
         modem_connect_tones_tx_init(&s->ansam_tx, s->parms.modem_connect_tone);
         s->modem_connect_tone_tx_timer = milliseconds_to_samples(75) + 1;
     }

@@ -105,6 +105,8 @@ struct v8_state_s
     int zero_byte_count;
     /* Samples left of a CJ accepted on two of its three octets. */
     int cj_hold_samples;
+    /*! \brief How long the answer tone has been held after recognising CM. */
+    int cm_hold_samples;
     /*! \brief Error and flow logging control */
     logging_state_t logging;
 };
