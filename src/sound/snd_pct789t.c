@@ -24,12 +24,11 @@
 #include <86box/pci.h>
 #include <86box/sound.h>
 #include <86box/timer.h>
-#include <86box/video.h>
 #include <86box/snd_pct789t.h>
 #include <86box/plat_unused.h>
 #include <86box/modem/modem_common.h>
+#include <86box/modem/modem_daa.h>
 #include <86box/modem/modem_ppp.h>
-#include <86box/modem/modem_softmodem.h>
 #include <86box/modem/modem_sound.h>
 
 enum {
@@ -85,23 +84,7 @@ typedef struct pct789t_t {
     uint16_t tx_ptr;
     uint16_t rx_ptr;
 
-    uint8_t  daa_regs[32];
-    uint8_t  off_hook;
-    uint16_t on_hook_delay;
-    uint8_t  ringing;
-    uint64_t ring_start;
-    double   rate;
-
-    modem_softmodem_t *softmodem;
-    pc_timer_t         timer;
-    uint64_t           timer_latch;
-
-    int16_t    out_l;
-    int16_t    out_r;
-    int        sound_pos;
-    int32_t    buffer[SOUNDBUFLEN * 2];
-    void      *src;
-    const int *sound_clock;
+    modem_daa_t *daa;
 } pct789t_t;
 
 #ifdef ENABLE_PCT789T_LOG
@@ -131,134 +114,6 @@ pct789t_update_irq(pct789t_t *dev)
         pci_clear_irq(*dev->pci_slot, dev->int_pin, &dev->irq_state);
 }
 
-static void
-pct789t_update_sound(pct789t_t *dev)
-{
-    int clk = SOUND_CLOCK(dev->sound_clock, sound_pos_global);
-
-    for (; dev->sound_pos < clk; dev->sound_pos++) {
-        dev->buffer[dev->sound_pos * 2]     = dev->out_l;
-        dev->buffer[dev->sound_pos * 2 + 1] = dev->out_r;
-    }
-}
-
-static void
-pct789t_get_buffer(int32_t *buffer, uint16_t len, void *priv)
-{
-    pct789t_t *dev = (pct789t_t *) priv;
-
-    pct789t_update_sound(dev);
-
-    for (int c = 0; c < len * 2; c++)
-        buffer[c] += dev->buffer[c] / 2;
-
-    dev->sound_pos = 0;
-}
-
-static void
-pct789t_gpi(void *priv, uint16_t gpi)
-{
-    pct789t_t *dev = (pct789t_t *) priv;
-
-    uint8_t ringing = !!(gpi & 0x0002);
-
-    if (ringing && !dev->ringing)
-        dev->ring_start = tsc;
-    dev->ringing = ringing;
-}
-
-/* The ring detector follows the 20 Hz ring signal, also while the sample clock is stopped. */
-static int
-pct789t_ring_detect(const pct789t_t *dev)
-{
-    return dev->ringing && (((uint32_t) (((tsc - dev->ring_start) * 40.0) / cpuclock)) & 1);
-}
-
-static int
-pct789t_wants_off_hook(const pct789t_t *dev)
-{
-    /* The DAA is held in reset without a clock. */
-    if (!(dev->ctrl & CTRL_RUN))
-        return 0;
-
-    /* Through register 5 (OH), or the hook pin if register 5 allows it (OHE). */
-    return (dev->daa_regs[0x05] & 0x01) || ((dev->daa_regs[0x05] & 0x02) && !(dev->gpio & GPIO_HOOK));
-}
-
-static void
-pct789t_set_hook(pct789t_t *dev, int off_hook)
-{
-    if (dev->off_hook != off_hook) {
-        pct789t_log("PCT789T: %s-hook\n", off_hook ? "Off" : "On");
-        dev->off_hook = off_hook;
-        softmodem_set_gpo(dev->softmodem, off_hook);
-    }
-    dev->on_hook_delay = 0;
-}
-
-static void
-pct789t_daa_update_rate(pct789t_t *dev)
-{
-    /* The CMI8738 feeds the DAA half the clock, which its driver makes up for
-       with the first PLL. */
-    double freq = (dev->type == PCTEL_CMI8738) ? 9216000.0 : 18432000.0;
-
-    freq = (freq * (dev->daa_regs[0x08] + 1)) / (dev->daa_regs[0x07] + 1);
-    freq = (freq * ((dev->daa_regs[0x09] & 0x0f) + 1)) / ((dev->daa_regs[0x09] >> 4) + 1);
-    if (dev->daa_regs[0x0a] & 0x01) /* CGM */
-        freq = (freq * 16.0) / 25.0;
-    freq /= 5120.0;
-
-    /* Ignore what comes out of a partially programmed PLL. */
-    if ((freq < 7200.0) || (freq > 16000.0) || (freq == dev->rate))
-        return;
-
-    pct789t_log("PCT789T: Sample rate %.2f Hz\n", freq);
-    pct789t_update_sound(dev);
-    dev->rate = freq;
-    pct789t_speed_changed(dev);
-    softmodem_set_rate(dev->softmodem, (uint32_t) (freq + 0.5));
-}
-
-static void
-pct789t_daa_reset(pct789t_t *dev)
-{
-    memset(dev->daa_regs, 0, sizeof(dev->daa_regs));
-    dev->daa_regs[0x02] = 0x03;
-    dev->daa_regs[0x06] = 0x70;
-    dev->daa_regs[0x0b] = 0x12; /* system side; drivers check for bits 7:4 = 1 */
-    dev->daa_regs[0x0d] = 0x4c; /* line side, international part */
-    dev->daa_regs[0x10] = 0x08;
-}
-
-static uint8_t
-pct789t_daa_read(pct789t_t *dev, uint8_t reg)
-{
-    uint8_t ret = dev->daa_regs[reg];
-
-    switch (reg) {
-        case 0x05: /* DAA Control 1 */
-            ret &= ~0x64;
-            if (dev->ringing)
-                ret |= 0x04 | (pct789t_ring_detect(dev) ? 0x20 : 0x40); /* RDT, RDTP, RDTN */
-            break;
-
-        case 0x0c: /* Line Side Status */
-            ret = 0x00;
-            if (!(dev->daa_regs[0x06] & 0x18)) { /* not powered down */
-                ret |= 0x40; /* FDT */
-                if (dev->off_hook)
-                    ret |= 0x04; /* LCS: about 24 mA */
-            }
-            break;
-
-        default:
-            break;
-    }
-
-    return ret;
-}
-
 /* Handle a secondary frame, returning what the DAA sends back in it. */
 static uint16_t
 pct789t_daa_frame(pct789t_t *dev, uint16_t val)
@@ -266,53 +121,16 @@ pct789t_daa_frame(pct789t_t *dev, uint16_t val)
     uint8_t reg = (val >> 8) & 0x1f;
 
     if (val & FRAME_READ) {
-        val = (val & 0xff00) | pct789t_daa_read(dev, reg);
+        val = (val & 0xff00) | modem_daa_read(dev->daa, reg);
         pct789t_log("PCT789T: daa_read(%02X) = %02X\n", reg, val & 0xff);
         return val;
     }
 
     pct789t_log("PCT789T: daa_write(%02X, %02X)\n", reg, val & 0xff);
 
-    switch (reg) {
-        case 0x01: /* Control 1 */
-            if (val & 0x80) { /* SR */
-                pct789t_daa_reset(dev);
-                break;
-            }
-            dev->daa_regs[reg] = val;
-            break;
-
-        case 0x07 ... 0x0a: /* PLL */
-            dev->daa_regs[reg] = val;
-            pct789t_daa_update_rate(dev);
-            break;
-
-        case 0x00:
-        case 0x0b ... 0x0d: /* read-only */
-            break;
-
-        default:
-            dev->daa_regs[reg] = val;
-            break;
-    }
+    modem_daa_write(dev->daa, reg, val);
 
     return val;
-}
-
-static int16_t
-pct789t_aout(int16_t sample, uint8_t level)
-{
-    switch (level) {
-        default:
-        case 0x00: /* -20 dB */
-            return sample;
-        case 0x01: /* -32 dB */
-            return sample >> 2;
-        case 0x02: /* mute */
-            return 0;
-        case 0x03: /* -26 dB */
-            return sample >> 1;
-    }
 }
 
 /* Take the next word from the transmit FIFO, putting one in the receive FIFO. */
@@ -338,42 +156,19 @@ pct789t_advance(pct789t_t *dev, uint16_t rx)
 }
 
 static void
-pct789t_poll(void *priv)
+pct789t_sample(void *priv)
 {
     pct789t_t *dev = (pct789t_t *) priv;
     uint16_t   tx  = dev->tx_fifo[dev->pos];
-    int16_t    tx_sample;
-    int16_t    rx_sample = 0;
-
-    timer_advance_u64(&dev->timer, dev->timer_latch);
-    pct789t_update_sound(dev);
-
-    /* Drivers toggle the hook enable in back to back register writes as a
-       workaround for some DAA problem, which a relay is too slow to follow. */
-    if (pct789t_wants_off_hook(dev))
-        pct789t_set_hook(dev, 1);
-    else if (dev->off_hook && (++dev->on_hook_delay >= 80))
-        pct789t_set_hook(dev, 0);
+    int16_t    rx;
 
     /* Primary frame: exchange a sample with the line. */
-    tx_sample = (int16_t) (tx & ~FRAME_SECONDARY);
-    softmodem_sample(dev->softmodem, tx_sample, &rx_sample);
-    if (dev->ringing && !dev->off_hook) /* the ring detector also drives the received data to full scale */
-        rx_sample = pct789t_ring_detect(dev) ? 32767 : -32768;
-    pct789t_advance(dev, rx_sample);
+    modem_daa_sample(dev->daa, (int16_t) (tx & ~FRAME_SECONDARY), &rx);
+    pct789t_advance(dev, rx);
 
     /* Secondary frame, in the same sample period. */
     if (tx & FRAME_SECONDARY)
         pct789t_advance(dev, pct789t_daa_frame(dev, dev->tx_fifo[dev->pos]));
-
-    /* Play the DAA's call progress output, one channel per path. */
-    if (dev->off_hook && (dev->gpio & GPIO_SPEAKER)) {
-        uint8_t levels = dev->daa_regs[0x06];
-
-        dev->out_l = pct789t_aout(tx_sample, ((levels >> 5) & 0x02) | ((levels >> 1) & 0x01)); /* ATM */
-        dev->out_r = pct789t_aout(rx_sample, ((levels >> 4) & 0x02) | (levels & 0x01));        /* ARM */
-    } else
-        dev->out_l = dev->out_r = 0;
 }
 
 static void
@@ -387,16 +182,7 @@ pct789t_write_ctrl(pct789t_t *dev, uint16_t val)
         dev->missed_irqs = 0;
     }
 
-    if ((val ^ dev->ctrl) & CTRL_RUN) {
-        if (val & CTRL_RUN)
-            timer_set_delay_u64(&dev->timer, dev->timer_latch);
-        else {
-            timer_disable(&dev->timer);
-            pct789t_update_sound(dev);
-            dev->out_l = dev->out_r = 0;
-            pct789t_set_hook(dev, 0);
-        }
-    }
+    modem_daa_set_running(dev->daa, val & CTRL_RUN);
 
     dev->ctrl = val;
     pct789t_update_irq(dev);
@@ -441,7 +227,7 @@ pct789t_read(uint16_t addr, void *priv)
         case 0x08: /* GPIO */
         case 0x88:
             ret = dev->gpio & ~GPIO_RING;
-            if (!pct789t_ring_detect(dev))
+            if (!modem_daa_ring_detect(dev->daa))
                 ret |= GPIO_RING;
             break;
 
@@ -511,6 +297,8 @@ pct789t_write(uint16_t addr, uint8_t val, void *priv)
         case 0x08: /* GPIO */
         case 0x88:
             dev->gpio = (dev->gpio & 0xff00) | val;
+            modem_daa_set_hook(dev->daa, !(dev->gpio & GPIO_HOOK));
+            modem_daa_set_speaker(dev->daa, (dev->gpio & GPIO_SPEAKER) ? MODEM_DAA_SPEAKER_MAX : 0);
             break;
 
         case 0x09:
@@ -571,6 +359,8 @@ pct789t_reset_chip(pct789t_t *dev)
     dev->status      = 0;
     dev->missed_irqs = 0;
     dev->gpio        = GPIO_HOOK;
+    modem_daa_set_hook(dev->daa, 0);
+    modem_daa_set_speaker(dev->daa, 0);
     dev->clock       = 0;
     dev->buf_size    = 24;
     dev->pos = dev->tx_ptr = dev->rx_ptr = 0;
@@ -578,7 +368,7 @@ pct789t_reset_chip(pct789t_t *dev)
     memset(dev->tx_fifo, 0, sizeof(dev->tx_fifo));
     memset(dev->rx_fifo, 0, sizeof(dev->rx_fifo));
 
-    pct789t_daa_reset(dev);
+    modem_daa_reset(dev->daa);
 }
 
 uint8_t
@@ -685,7 +475,7 @@ pct789t_reset(void *priv)
 
     pct789t_remap(dev);
     pct789t_reset_chip(dev);
-    softmodem_reset(dev->softmodem);
+    modem_daa_reset_line(dev->daa);
 }
 
 void
@@ -693,9 +483,13 @@ pct789t_speed_changed(void *priv)
 {
     pct789t_t *dev = (pct789t_t *) priv;
 
-    dev->timer_latch = (uint64_t) ((double) TIMER_USEC * (1000000.0 / dev->rate));
-    sound_source_set_rate(dev->src, dev->rate);
+    modem_daa_speed_changed(dev->daa);
 }
+
+static const modem_daa_callbacks_t pct789t_daa_callbacks = {
+    .sample = pct789t_sample,
+    .ring   = NULL
+};
 
 static void *
 pct789t_init_common(uint32_t type, uint8_t int_pin, uint8_t *pci_slot)
@@ -705,21 +499,12 @@ pct789t_init_common(uint32_t type, uint8_t int_pin, uint8_t *pci_slot)
     dev->type     = type;
     dev->int_pin  = int_pin;
     dev->pci_slot = pci_slot ? pci_slot : &dev->own_slot;
-    dev->rate     = 7200.0;
     pct789t_log("PCT789T: init(%04X)\n", dev->type);
 
-    dev->softmodem = softmodem_init(pct789t_gpi, dev);
-    /* Without any signal past 4 kHz, the CMI8738 driver only trains at V.90 if it happens
-       to start sampling at the right point between two symbols. */
-    softmodem_set_wide_rolloff(dev->softmodem, true);
-    softmodem_set_rate(dev->softmodem, (uint32_t) dev->rate);
-
-    timer_add(&dev->timer, pct789t_poll, dev, 0);
-
-    dev->src = sound_source_add_stream(I_NORMAL, pct789t_get_buffer, dev);
-    sound_source_set_label(dev->src, "Modem");
-    dev->sound_clock = sound_source_get_pos_ptr(dev->src);
-    pct789t_speed_changed(dev);
+    dev->daa = modem_daa_init(MODEM_DAA_SI3034, 7200.0, &pct789t_daa_callbacks, dev);
+    /* The CMI8738 feeds the DAA half the clock, which its driver makes up for
+       with the first PLL. */
+    modem_daa_set_clock(dev->daa, (dev->type == PCTEL_CMI8738) ? 9216000.0 : 18432000.0);
 
     return dev;
 }
@@ -757,9 +542,7 @@ pct789t_close(void *priv)
 
     pct789t_log("PCT789T: close()\n");
 
-    timer_disable(&dev->timer);
-    sound_source_remove(dev->src);
-    softmodem_close(dev->softmodem);
+    modem_daa_close(dev->daa);
     free(dev);
 }
 
