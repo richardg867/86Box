@@ -318,6 +318,7 @@ static const SOUND_CARD sound_cards[] = {
 #ifdef USE_SOFTMODEM
     { &teledrive_device             },
     { &sm56_device                  },
+    { &si3052_device                },
     { &pct789t_device               },
     { &rs56_device                  },
 #endif

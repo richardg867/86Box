@@ -6,7 +6,7 @@
  *
  *          This file is part of the 86Box distribution.
  *
- *          Motorola SM56 PCI softmodem emulation (Silicon Labs Si3052).
+ *          Motorola SM56 PCI softmodem emulation (first generation).
  *
  * Authors: RichardG, <richardg867@gmail.com>
  *
@@ -21,8 +21,8 @@
 #include <86box/86box.h>
 #include <86box/device.h>
 #include <86box/dma.h>
-#include <86box/io.h>
 #include <86box/mem.h>
+#include <86box/timer.h>
 #include <86box/pci.h>
 #include <86box/sound.h>
 #include <86box/plat_unused.h>
@@ -32,38 +32,49 @@
 #include <86box/modem/modem_softmodem.h>
 #include <86box/modem/modem_sound.h>
 
-/* Reset and control register */
-#define CTRL_RESET_DMA 0x01
-#define CTRL_RESET_DAA 0x02
+/* This is an Analog Devices part (also seen as 11D4:1805) with the same register
+   layout as the AD1889 audio controller. */
+#define REG_CTRL      0x00
+#define REG_RATE      0x02 /* line sample rate in Hz, before the multiplier in the control register */
+#define REG_LINE      0x06
+#define REG_DMA_ADDR  0x40 /* 16 per channel: base address, current address, base byte count, current byte count */
+#define REG_INT_COUNT 0x80 /* 8 per channel: current byte count, base byte count */
+#define REG_DMA_CTRL  0xa0 /* 8 per channel */
+#define REG_STATUS    0xc0
+#define REG_STATUS2   0xc4
+#define REG_GPIO_DIR  0xc8 /* 0 = output */
+#define REG_GPIO_OUT  0xca
+#define REG_GPIO_IN   0xcc
 
-/* Interrupt mask and status registers */
-#define INT_TX_END 0x01 /* transmit DMA wrapped around */
-#define INT_TX_POS 0x02 /* transmit DMA got to the interrupt position */
-#define INT_RX_POS 0x04
-#define INT_RX_END 0x08
+#define CTRL_RX        0x0001
+#define CTRL_SPEAKER   0x0004
+#define CTRL_TX        0x0010
+#define CTRL_RATE_8_7  0x0800
+#define CTRL_RATE_10_7 0x1000
 
-/* DMA registers */
-#define DMA_START 0
-#define DMA_END   1 /* last dword */
-#define DMA_INT   2
-#define DMA_POS   3
+#define LINE_SPEAKER_ATT  0x001f /* 1.5 dB steps */
+#define LINE_SPEAKER_MUTE 0x0020
+#define LINE_POWER_DOWN   0x0800
 
-#define DAA_BASE 0x30
+#define DMA_INT  0x0004 /* interrupt on byte count */
+
+#define STATUS_RX   0x00000001
+#define STATUS_TX   0x00000010
+#define STATUS_RING 0x00000080
+#define STATUS_W1C  0x0000c03f
+
+#define GPIO_HOOK 0x0001 /* off-hook, active low */
+
+/* DMA channels; the other two are for voice. */
+#define CH_LINE_RX 0
+#define CH_LINE_TX 2
 
 typedef struct sm56_t {
-    uint16_t vendor;
-    uint16_t io_base;
-    uint8_t  pci_regs[256];
-    uint8_t  pci_slot;
-    uint8_t  irq_state;
+    uint8_t pci_regs[256];
+    uint8_t pci_slot;
+    uint8_t irq_state;
 
-    uint8_t  ctrl;
-    uint8_t  dma_enable;
-    uint8_t  int_mask;
-    uint8_t  int_status;
-    uint8_t  misc[5];
-    uint32_t rx_dma[4];
-    uint32_t tx_dma[4];
+    uint8_t regs[256];
 
     mem_mapping_t mmio_mapping;
     modem_daa_t  *daa;
@@ -87,93 +98,117 @@ sm56_log(const char *fmt, ...)
 #    define sm56_log(fmt, ...)
 #endif
 
+#define REG32(reg) AS_U32(dev->regs[reg])
+#define REG16(reg) AS_U16(dev->regs[reg])
+
 static void
 sm56_update_irq(sm56_t *dev)
 {
-    if (dev->int_status & dev->int_mask)
+    if (REG32(REG_STATUS) & STATUS_W1C)
         pci_set_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
     else if (dev->irq_state)
         pci_clear_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
 }
 
 static void
-sm56_dma_advance(uint32_t *dma, uint8_t *status, uint8_t pos_flag, uint8_t end_flag)
+sm56_dma(sm56_t *dev, int ch, uint32_t status, uint16_t *data)
 {
-    if (dma[DMA_POS] == dma[DMA_END]) {
-        dma[DMA_POS] = dma[DMA_START];
-        *status |= end_flag;
-    } else
-        dma[DMA_POS] += 4;
+    int dma   = REG_DMA_ADDR + (ch << 4);
+    int count = REG_INT_COUNT + (ch << 3);
 
-    if (dma[DMA_POS] == dma[DMA_INT])
-        *status |= pos_flag;
+    if (dev->pci_regs[0x04] & 0x04) {
+        if (ch == CH_LINE_RX)
+            dma_bm_write(REG32(dma + 4), (uint8_t *) data, 2, 2);
+        else
+            dma_bm_read(REG32(dma + 4), (uint8_t *) data, 2, 2);
+    }
+
+    REG32(dma + 4) += 2;
+    if (REG32(dma + 12) > 2)
+        REG32(dma + 12) -= 2;
+    else {
+        REG32(dma + 4)  = REG32(dma);
+        REG32(dma + 12) = REG32(dma + 8);
+    }
+
+    if (REG32(count) > 2)
+        REG32(count) -= 2;
+    else {
+        REG32(count) = REG32(count + 4);
+        if (dev->regs[REG_DMA_CTRL + (ch << 3)] & DMA_INT) {
+            REG32(REG_STATUS) |= status;
+            sm56_update_irq(dev);
+        }
+    }
 }
 
 static void
 sm56_sample(void *priv)
 {
     sm56_t  *dev = (sm56_t *) priv;
-    uint8_t  buf[4] = { 0 };
+    uint16_t tx  = 0;
     int16_t  rx;
 
-    /* Every sample takes the low word of a dword in each direction. */
-    if (dev->pci_regs[0x04] & 0x04)
-        dma_bm_read(dev->tx_dma[DMA_POS], buf, 4, 4);
+    if (dev->regs[REG_CTRL] & CTRL_TX)
+        sm56_dma(dev, CH_LINE_TX, STATUS_TX, &tx);
 
-    modem_daa_sample(dev->daa, (int16_t) (buf[0] | (buf[1] << 8)), &rx);
+    modem_daa_sample(dev->daa, (int16_t) tx, &rx);
 
-    buf[0] = rx;
-    buf[1] = rx >> 8;
-    buf[2] = buf[3] = 0;
-    if (dev->pci_regs[0x04] & 0x04)
-        dma_bm_write(dev->rx_dma[DMA_POS], buf, 4, 4);
+    if (dev->regs[REG_CTRL] & CTRL_RX)
+        sm56_dma(dev, CH_LINE_RX, STATUS_RX, (uint16_t *) &rx);
+}
 
-    sm56_dma_advance(dev->tx_dma, &dev->int_status, INT_TX_POS, INT_TX_END);
-    sm56_dma_advance(dev->rx_dma, &dev->int_status, INT_RX_POS, INT_RX_END);
-    sm56_update_irq(dev);
+static void
+sm56_update_rate(sm56_t *dev)
+{
+    double rate = REG16(REG_RATE);
+
+    if (REG16(REG_CTRL) & CTRL_RATE_8_7)
+        rate = (rate * 8.0) / 7.0;
+    else if (REG16(REG_CTRL) & CTRL_RATE_10_7)
+        rate = (rate * 10.0) / 7.0;
+    modem_daa_set_rate(dev->daa, rate);
+}
+
+static void
+sm56_update_ctrl(sm56_t *dev)
+{
+    int volume = 0;
+
+    if ((REG16(REG_CTRL) & CTRL_SPEAKER) && !(REG16(REG_LINE) & (LINE_SPEAKER_MUTE | LINE_POWER_DOWN))) {
+        /* Drivers use attenuations of 0, 12 and 24 dB. */
+        volume = MODEM_DAA_SPEAKER_MAX - ((REG16(REG_LINE) & LINE_SPEAKER_ATT) >> 3);
+        if (volume < 1)
+            volume = 1;
+    }
+    modem_daa_set_speaker(dev->daa, volume);
+
+    modem_daa_set_running(dev->daa, REG16(REG_CTRL) & (CTRL_RX | CTRL_TX));
+}
+
+static void
+sm56_update_gpio(sm56_t *dev)
+{
+    modem_daa_set_hook(dev->daa, ~REG16(REG_GPIO_DIR) & ~REG16(REG_GPIO_OUT) & GPIO_HOOK);
 }
 
 static uint8_t
-sm56_reg_read(sm56_t *dev, uint8_t addr)
+sm56_read(uint32_t addr, void *priv)
 {
-    uint8_t ret = 0x00;
+    const sm56_t *dev = (sm56_t *) priv;
+    uint8_t       ret;
+
+    addr &= 0xff;
+    ret = dev->regs[addr];
 
     switch (addr) {
-        case 0x00:
-            ret = dev->ctrl;
+        case REG_STATUS:
+            if (modem_daa_ring_detect(dev->daa))
+                ret |= STATUS_RING;
             break;
 
-        case 0x01:
-            ret = dev->dma_enable;
-            break;
-
-        case 0x02:
-            ret = dev->int_mask;
-            break;
-
-        case 0x03:
-            ret = dev->misc[0];
-            break;
-
-        case 0x04: /* bit 7 of register 06 is set while the chip is still coming out of reset */
-            ret = dev->int_status;
-            break;
-
-        case 0x08 ... 0x17:
-            ret = dev->rx_dma[((addr >> 2) - 2) & 3] >> ((addr & 3) << 3);
-            break;
-
-        case 0x18 ... 0x27:
-            ret = dev->tx_dma[((addr >> 2) - 2) & 3] >> ((addr & 3) << 3);
-            break;
-
-        case 0x28 ... 0x2b:
-            ret = dev->misc[1 + (addr & 3)];
-            break;
-
-        case DAA_BASE ... (DAA_BASE + 0x3f):
-            ret = modem_daa_read(dev->daa, addr - DAA_BASE);
-            sm56_log("SM56: daa_read(%02X) = %02X\n", addr - DAA_BASE, ret);
+        case REG_GPIO_IN ... (REG_GPIO_IN + 1): /* outputs read back, inputs are pulled up */
+            ret = dev->regs[addr - (REG_GPIO_IN - REG_GPIO_OUT)] | dev->regs[addr - (REG_GPIO_IN - REG_GPIO_DIR)];
             break;
 
         default:
@@ -184,142 +219,80 @@ sm56_reg_read(sm56_t *dev, uint8_t addr)
 }
 
 static void
-sm56_write_dma_reg(uint32_t *dma, uint8_t addr, uint8_t val)
+sm56_write(uint32_t addr, uint8_t val, void *priv)
 {
-    int shift = (addr & 3) << 3;
-    int reg   = ((addr >> 2) - 2) & 3;
+    sm56_t *dev = (sm56_t *) priv;
 
-    if (reg == DMA_POS)
-        return;
-    if (shift == 0)
-        val &= 0xfc;
-
-    dma[reg] = (dma[reg] & ~(0xffU << shift)) | ((uint32_t) val << shift);
-}
-
-static void
-sm56_reg_write(sm56_t *dev, uint8_t addr, uint8_t val)
-{
-    if ((addr < 0x10) || (addr > 0x13))
+    addr &= 0xff;
+    if ((addr & 0xfc) != REG_STATUS)
         sm56_log("SM56: write(%02X, %02X)\n", addr, val);
 
     switch (addr) {
-        case 0x00:
-            dev->ctrl = val;
-            if (val & CTRL_RESET_DMA) {
-                dev->dma_enable = dev->int_mask = dev->int_status = 0;
-                sm56_update_irq(dev);
-            }
-            if (val & CTRL_RESET_DAA)
-                modem_daa_reset(dev->daa);
-            modem_daa_set_running(dev->daa, dev->dma_enable & !dev->ctrl);
+        case REG_CTRL:
+        case REG_LINE ... (REG_LINE + 1):
+            dev->regs[addr] = val;
+            sm56_update_ctrl(dev);
             break;
 
-        case 0x01:
-            if ((val & 0x01) && !(dev->dma_enable & 0x01)) {
-                dev->rx_dma[DMA_POS] = dev->rx_dma[DMA_START];
-                dev->tx_dma[DMA_POS] = dev->tx_dma[DMA_START];
-            }
-            dev->dma_enable = val & 0x01;
-            modem_daa_set_running(dev->daa, dev->dma_enable & !dev->ctrl);
+        case (REG_CTRL + 1):
+        case (REG_RATE + 1):
+            dev->regs[addr] = val;
+            sm56_update_rate(dev);
             break;
 
-        case 0x02:
-            dev->int_mask = val;
+        case REG_STATUS ... (REG_STATUS + 1): /* write 1 to clear */
+            dev->regs[addr] &= ~(val & (STATUS_W1C >> ((addr & 1) << 3)));
             sm56_update_irq(dev);
             break;
 
-        case 0x03:
-            dev->misc[0] = val;
+        case REG_STATUS2 ... (REG_STATUS2 + 3):
+            dev->regs[addr] &= ~val;
             break;
 
-        case 0x04:
-            dev->int_status &= ~val;
-            sm56_update_irq(dev);
+        case REG_GPIO_DIR:
+        case REG_GPIO_OUT:
+            dev->regs[addr] = val;
+            sm56_update_gpio(dev);
             break;
 
-        case 0x08 ... 0x17:
-            sm56_write_dma_reg(dev->rx_dma, addr, val);
-            break;
-
-        case 0x18 ... 0x27:
-            sm56_write_dma_reg(dev->tx_dma, addr, val);
-            break;
-
-        case 0x28 ... 0x2b:
-            dev->misc[1 + (addr & 3)] = val;
-            break;
-
-        case DAA_BASE ... (DAA_BASE + 0x3f):
-            modem_daa_write(dev->daa, addr - DAA_BASE, val);
-            if (addr == (DAA_BASE + 0x01)) /* PWME */
-                modem_daa_set_speaker(dev->daa, (val & 0x08) ? MODEM_DAA_SPEAKER_MAX : 0);
+        case REG_GPIO_IN ... (REG_GPIO_IN + 1): /* read-only */
             break;
 
         default:
+            dev->regs[addr] = val;
             break;
     }
-}
-
-static uint8_t
-sm56_io_read(uint16_t addr, void *priv)
-{
-    return sm56_reg_read((sm56_t *) priv, addr);
-}
-
-static void
-sm56_io_write(uint16_t addr, uint8_t val, void *priv)
-{
-    sm56_reg_write((sm56_t *) priv, addr, val);
-}
-
-static uint8_t
-sm56_mmio_read(uint32_t addr, void *priv)
-{
-    return (addr & 0xf00) ? 0x00 : sm56_reg_read((sm56_t *) priv, addr);
-}
-
-static void
-sm56_mmio_write(uint32_t addr, uint8_t val, void *priv)
-{
-    if (!(addr & 0xf00))
-        sm56_reg_write((sm56_t *) priv, addr, val);
 }
 
 static void
 sm56_remap(sm56_t *dev)
 {
-    uint32_t mmio_base = (dev->pci_regs[0x13] << 24) | (dev->pci_regs[0x12] << 16) | ((dev->pci_regs[0x11] & 0xf0) << 8);
-    int      powered   = !(dev->pci_regs[0x84] & 0x03);
+    uint32_t base = (dev->pci_regs[0x13] << 24) | (dev->pci_regs[0x12] << 16) | (dev->pci_regs[0x11] << 8);
 
-    if (dev->io_base)
-        io_removehandler(dev->io_base, 256, sm56_io_read, NULL, NULL, sm56_io_write, NULL, NULL, dev);
     mem_mapping_disable(&dev->mmio_mapping);
 
-    dev->io_base = (powered && (dev->pci_regs[0x04] & 0x01)) ? (dev->pci_regs[0x15] << 8) : 0;
-    if (!powered || !(dev->pci_regs[0x04] & 0x02))
-        mmio_base = 0;
-    sm56_log("SM56: remap(%08X, %04X)\n", mmio_base, dev->io_base);
+    /* The function has to be enabled and in D0. */
+    if (!(dev->pci_regs[0x04] & 0x02) || (dev->pci_regs[0xe0] & 0x03))
+        base = 0;
+    sm56_log("SM56: remap(%08X)\n", base);
 
-    if (dev->io_base)
-        io_sethandler(dev->io_base, 256, sm56_io_read, NULL, NULL, sm56_io_write, NULL, NULL, dev);
-    if (mmio_base)
-        mem_mapping_set_addr(&dev->mmio_mapping, mmio_base, 4096);
+    if (base)
+        mem_mapping_set_addr(&dev->mmio_mapping, base, 256);
 }
 
 /* Reset everything but the PCI configuration. */
 static void
 sm56_reset_chip(sm56_t *dev)
 {
-    dev->ctrl = dev->dma_enable = dev->int_mask = dev->int_status = 0;
-    memset(dev->misc, 0, sizeof(dev->misc));
-    memset(dev->rx_dma, 0, sizeof(dev->rx_dma));
-    memset(dev->tx_dma, 0, sizeof(dev->tx_dma));
+    memset(dev->regs, 0, sizeof(dev->regs));
+    REG16(REG_RATE)     = 8000;
+    REG16(REG_LINE)     = LINE_POWER_DOWN | LINE_SPEAKER_MUTE;
+    REG16(REG_GPIO_DIR) = 0xffff;
     sm56_update_irq(dev);
 
-    modem_daa_set_running(dev->daa, 0);
-    modem_daa_set_speaker(dev->daa, 0);
-    modem_daa_reset(dev->daa);
+    sm56_update_rate(dev);
+    sm56_update_ctrl(dev);
+    sm56_update_gpio(dev);
 }
 
 static uint8_t
@@ -343,7 +316,7 @@ sm56_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
 
     switch (addr) {
         case 0x04:
-            dev->pci_regs[addr] = val & 0x07;
+            dev->pci_regs[addr] = val & 0x06;
             sm56_remap(dev);
             break;
 
@@ -351,13 +324,7 @@ sm56_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
             dev->pci_regs[addr] = val & 0x01;
             break;
 
-        case 0x11: /* memory BAR */
-            dev->pci_regs[addr] = val & 0xf0;
-            sm56_remap(dev);
-            break;
-
-        case 0x12 ... 0x13:
-        case 0x15: /* I/O BAR */
+        case 0x11 ... 0x13:
             dev->pci_regs[addr] = val;
             sm56_remap(dev);
             break;
@@ -366,7 +333,7 @@ sm56_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
             dev->pci_regs[addr] = val;
             break;
 
-        case 0x84: /* power management control/status */
+        case 0xe0: /* power management control/status */
             old                 = dev->pci_regs[addr];
             dev->pci_regs[addr] = val & 0x03;
             if ((old & 0x03) == 0x03 && !(val & 0x03))
@@ -374,7 +341,7 @@ sm56_pci_write(int func, int addr, UNUSED(int len), uint8_t val, void *priv)
             sm56_remap(dev);
             break;
 
-        case 0x85:
+        case 0xe1:
             dev->pci_regs[addr] = val & 0x01; /* nothing sets the PME status */
             break;
 
@@ -389,25 +356,23 @@ sm56_reset(void *priv)
     sm56_t *dev = (sm56_t *) priv;
 
     memset(dev->pci_regs, 0, sizeof(dev->pci_regs));
-    dev->pci_regs[0x00] = dev->pci_regs[0x2c] = dev->vendor;
-    dev->pci_regs[0x01] = dev->pci_regs[0x2d] = dev->vendor >> 8;
-    dev->pci_regs[0x02]                       = 0x52;
-    dev->pci_regs[0x03]                       = 0x30;
+    dev->pci_regs[0x00] = dev->pci_regs[0x2c] = 0x57;
+    dev->pci_regs[0x01] = dev->pci_regs[0x2d] = 0x10;
+    dev->pci_regs[0x02]                       = 0x00;
+    dev->pci_regs[0x03]                       = 0x56;
     dev->pci_regs[0x06]                       = 0x10;
     dev->pci_regs[0x07]                       = 0x02;
-    dev->pci_regs[0x08]                       = 0x03;
     dev->pci_regs[0x0a]                       = 0x80;
     dev->pci_regs[0x0b]                       = 0x07;
-    dev->pci_regs[0x14]                       = 0x01;
-    dev->pci_regs[0x2e]                       = 0x20;
-    dev->pci_regs[0x2f]                       = 0x30;
-    dev->pci_regs[0x34]                       = 0x80;
+    dev->pci_regs[0x2e]                       = 0x00;
+    dev->pci_regs[0x2f]                       = 0x03;
+    dev->pci_regs[0x34]                       = 0xdc;
     dev->pci_regs[0x3d]                       = PCI_INTA;
 
     /* Power management capability: D2, PME# from all supported states. */
-    dev->pci_regs[0x80] = 0x01;
-    dev->pci_regs[0x82] = 0x02;
-    dev->pci_regs[0x83] = 0xec;
+    dev->pci_regs[0xdc] = 0x01;
+    dev->pci_regs[0xde] = 0x02;
+    dev->pci_regs[0xdf] = 0xec;
 
     sm56_remap(dev);
     sm56_reset_chip(dev);
@@ -432,12 +397,11 @@ sm56_init(UNUSED(const device_t *info))
 {
     sm56_t *dev = calloc(1, sizeof(sm56_t));
 
-    dev->vendor = device_get_config_int("vendor_id");
-    sm56_log("SM56: init(%04X)\n", dev->vendor);
+    sm56_log("SM56: init()\n");
 
-    dev->daa = modem_daa_init(MODEM_DAA_SI3052, 7200.0, &sm56_daa_callbacks, dev);
+    dev->daa = modem_daa_init(MODEM_DAA_DISCRETE, 8000.0, &sm56_daa_callbacks, dev);
 
-    mem_mapping_add(&dev->mmio_mapping, 0, 0, sm56_mmio_read, NULL, NULL, sm56_mmio_write, NULL, NULL, NULL, MEM_MAPPING_EXTERNAL, dev);
+    mem_mapping_add(&dev->mmio_mapping, 0, 0, sm56_read, NULL, NULL, sm56_write, NULL, NULL, NULL, MEM_MAPPING_EXTERNAL, dev);
 
     pci_add_card(PCI_ADD_NORMAL, sm56_pci_read, sm56_pci_write, dev, &dev->pci_slot);
 
@@ -459,28 +423,13 @@ sm56_close(void *priv)
 
 static const device_config_t sm56_config[] = {
   // clang-format off
-    {
-        .name           = "vendor_id",
-        .description    = "PCI Vendor ID",
-        .type           = CONFIG_SELECTION,
-        .default_string = NULL,
-        .default_int    = 0x1543,
-        .file_filter    = NULL,
-        .spinner        = { 0 },
-        .selection      = {
-            { .description = "1057 (Motorola)",             .value = 0x1057 },
-            { .description = "1543 (Silicon Laboratories)", .value = 0x1543 },
-            { .description = "" }
-        },
-        .bios           = { { 0 } }
-    },
 #include <86box/modem/modem_softmodem_config.h>
     { .name = "", .description = "", .type = CONFIG_END }
   // clang-format on
 };
 
 const device_t sm56_device = {
-    .name          = "Motorola SM56 (Si3052)",
+    .name          = "Motorola SM56",
     .internal_name = "sm56",
     .flags         = DEVICE_PCI,
     .local         = 0,

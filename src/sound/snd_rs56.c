@@ -6,7 +6,7 @@
  *
  *          This file is part of the 86Box distribution.
  *
- *          Conexant RS56 (HSF) PCI softmodem emulation.
+ *          Conexant RS56 and SoftV92 (HSF) PCI softmodem emulation.
  *
  * Authors: RichardG, <richardg867@gmail.com>
  *
@@ -32,6 +32,11 @@
 #include <86box/modem/modem_softmodem.h>
 #include <86box/modem/modem_sound.h>
 
+/* PCI vendor and device IDs */
+#define MODEL_RS56_ROCKWELL 0x127a2013
+#define MODEL_RS56          0x14f12013
+#define MODEL_SOFTV92       0x14f12f00
+
 /* Registers */
 #define REG_DMA_CTRL    0x00
 #define REG_INT_STATUS  0x04
@@ -41,23 +46,26 @@
 #define REG_GPIO_IN     0x20
 #define REG_GPIO_OUT    0x24
 #define REG_GPIO_OE     0x28
-#define REG_CODEC0      0x34 /* line */
-#define REG_CODEC1      0x38 /* voice */
-#define REG_FIFO_STATUS 0x40
+#define REG_GPIO_INT    0x2c /* SoftV92 only */
+#define REG_CODEC0      0x34
+#define REG_CODEC1      0x38
+#define REG_FIFO_STATUS 0x40 /* also GPIO interrupt status on the SoftV92 */
 #define REG_DMA_BASE    0x100 /* 8 per channel: start address, size (bytes), interrupt period (dwords) */
 #define REG_DMA_POS     0x180 /* 4 per channel */
 #define REG_UART_STATUS 0x210
 
 #define GPIO_HOOK 0x01 /* off-hook to the DAA, active low */
+#define GPIO_RING 0x08
 
 #define INT_TIMER 0x00004000
 #define INT_RING  0x00080000
+#define INT_GPIO  0x08000000 /* SoftV92 only */
 
-/* DMA channels, and also their bits in the control and interrupt registers */
-#define CH_LINE_TX  0
-#define CH_LINE_RX  1
-#define CH_VOICE_TX 2
-#define CH_VOICE_RX 3
+/* There are two codec ports, each with a DMA channel for transmit and one for receive,
+   which are also bits in the control and interrupt registers. The line is on port 0 of
+   the RS56 (where port 1 is for voice), and on port 1 of the SoftV92. */
+#define CH_TX(port) ((port) << 1)
+#define CH_RX(port) (((port) << 1) | 1)
 
 /* Codec registers are 13 bits wide */
 #define CODEC_WRITE   0x2000
@@ -66,7 +74,7 @@
 #define TIMER_CLOCK (28224000.0 / 512.0)
 
 typedef struct rs56_t {
-    uint16_t vendor;
+    uint32_t model;
     uint8_t  pci_regs[256];
     uint8_t  pci_slot;
     uint8_t  irq_state;
@@ -76,6 +84,7 @@ typedef struct rs56_t {
     uint16_t dma_count[4];
     uint16_t sample[2][2]; /* a dword for each direction */
     uint8_t  sample_phase;
+    uint8_t  line_port;
 
     mem_mapping_t mmio_mapping;
     pc_timer_t    timer;
@@ -152,15 +161,15 @@ rs56_sample(void *priv)
     int16_t  rx;
 
     if (!dev->sample_phase)
-        rs56_dma(dev, CH_LINE_TX, dev->sample[0]);
+        rs56_dma(dev, CH_TX(dev->line_port), dev->sample[0]);
 
     modem_daa_sample(dev->daa, (int16_t) dev->sample[0][dev->sample_phase], &rx);
     dev->sample[1][dev->sample_phase] = rx;
 
     if (dev->sample_phase) {
-        rs56_dma(dev, CH_LINE_RX, dev->sample[1]);
-        rs56_dma(dev, CH_VOICE_RX, silence);
-        rs56_dma(dev, CH_VOICE_TX, silence);
+        rs56_dma(dev, CH_RX(dev->line_port), dev->sample[1]);
+        rs56_dma(dev, CH_RX(dev->line_port ^ 1), silence);
+        rs56_dma(dev, CH_TX(dev->line_port ^ 1), silence);
     }
     dev->sample_phase ^= 1;
 }
@@ -170,10 +179,17 @@ rs56_ring(void *priv, int state)
 {
     rs56_t *dev = (rs56_t *) priv;
 
-    if (state) {
+    if (!state)
+        return;
+
+    if (dev->model == MODEL_SOFTV92) {
+        if (!(dev->regs[REG_GPIO_INT] & GPIO_RING))
+            return;
+        REG32(REG_FIFO_STATUS) |= GPIO_RING << 16;
+        REG32(REG_INT_STATUS) |= INT_GPIO;
+    } else
         REG32(REG_INT_STATUS) |= INT_RING;
-        rs56_update_irq(dev);
-    }
+    rs56_update_irq(dev);
 }
 
 static void
@@ -203,10 +219,10 @@ rs56_codec_write(rs56_t *dev, int codec, uint16_t val)
 
     /* The speaker is on the line codec: register 0 has the volume (off, medium,
        high, low) and register 2 the path. */
-    if (codec == 0) {
+    if (codec == dev->line_port) {
         static const uint8_t volumes[4] = { 0, 2, 3, 1 };
 
-        modem_daa_set_speaker(dev->daa, (dev->codec_regs[0][2] & CODEC_SPEAKER) ? volumes[dev->codec_regs[0][0] & 0x03] : 0);
+        modem_daa_set_speaker(dev->daa, (dev->codec_regs[codec][2] & CODEC_SPEAKER) ? volumes[dev->codec_regs[codec][0] & 0x03] : 0);
     }
 }
 
@@ -263,7 +279,7 @@ rs56_write(uint32_t addr, uint8_t val, void *priv)
     switch (addr) {
         case REG_DMA_CTRL:
             set = val & ~dev->regs[addr];
-            for (int ch = CH_LINE_TX; ch <= CH_VOICE_RX; ch++) {
+            for (int ch = 0; ch < 4; ch++) {
                 if (set & (1 << ch)) {
                     REG32(REG_DMA_POS + (ch << 2)) = REG32(REG_DMA_BASE + (ch << 3)) & 0xfffffffc;
                     dev->dma_count[ch]             = 0;
@@ -407,10 +423,10 @@ rs56_reset(void *priv)
     rs56_t *dev = (rs56_t *) priv;
 
     memset(dev->pci_regs, 0, sizeof(dev->pci_regs));
-    dev->pci_regs[0x00] = dev->pci_regs[0x2c] = dev->vendor;
-    dev->pci_regs[0x01] = dev->pci_regs[0x2d] = dev->vendor >> 8;
-    dev->pci_regs[0x02] = dev->pci_regs[0x2e] = 0x13;
-    dev->pci_regs[0x03] = dev->pci_regs[0x2f] = 0x20;
+    dev->pci_regs[0x00] = dev->pci_regs[0x2c] = dev->model >> 16;
+    dev->pci_regs[0x01] = dev->pci_regs[0x2d] = dev->model >> 24;
+    dev->pci_regs[0x02] = dev->pci_regs[0x2e] = dev->model;
+    dev->pci_regs[0x03] = dev->pci_regs[0x2f] = dev->model >> 8;
     dev->pci_regs[0x06]                       = 0x10;
     dev->pci_regs[0x07]                       = 0x02;
     dev->pci_regs[0x08]                       = 0x01;
@@ -419,11 +435,17 @@ rs56_reset(void *priv)
     dev->pci_regs[0x34]                       = 0x40;
     dev->pci_regs[0x3d]                       = PCI_INTA;
 
-    /* Power management capability: D2, PME# from all supported states.
-       Later chips have a revision register right after it. */
+    /* Power management capability: D2, PME# from all supported states. */
     dev->pci_regs[0x40] = 0x01;
     dev->pci_regs[0x42] = 0x02;
     dev->pci_regs[0x43] = 0xec;
+
+    /* Later chips have a part number register right after it. */
+    if (dev->model == MODEL_SOFTV92) {
+        dev->pci_regs[0x48] = 0x52;
+        dev->pci_regs[0x49] = 0x12;
+        dev->pci_regs[0x4a] = 0x01;
+    }
 
     rs56_remap(dev);
     rs56_reset_chip(dev);
@@ -448,8 +470,9 @@ rs56_init(UNUSED(const device_t *info))
 {
     rs56_t *dev = calloc(1, sizeof(rs56_t));
 
-    dev->vendor = device_get_config_int("vendor_id");
-    rs56_log("RS56: init(%04X)\n", dev->vendor);
+    dev->model = device_get_config_int("model");
+    rs56_log("RS56: init(%08X)\n", dev->model);
+    dev->line_port = (dev->model == MODEL_SOFTV92);
 
     /* The codec always runs at 16 KHz. */
     dev->daa = modem_daa_init(MODEM_DAA_DISCRETE, 16000.0, &rs56_daa_callbacks, dev);
@@ -479,16 +502,17 @@ rs56_close(void *priv)
 static const device_config_t rs56_config[] = {
   // clang-format off
     {
-        .name           = "vendor_id",
-        .description    = "PCI Vendor ID",
+        .name           = "model",
+        .description    = "Model",
         .type           = CONFIG_SELECTION,
         .default_string = NULL,
-        .default_int    = 0x14f1,
+        .default_int    = MODEL_RS56,
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = {
-            { .description = "127A (Rockwell)", .value = 0x127a },
-            { .description = "14F1 (Conexant)", .value = 0x14f1 },
+            { .description = "RS56 (Rockwell PCI ID)",  .value = MODEL_RS56_ROCKWELL },
+            { .description = "RS56 (Conexant PCI ID)",  .value = MODEL_RS56          },
+            { .description = "CX11252 (SoftV92)",       .value = MODEL_SOFTV92       },
             { .description = "" }
         },
         .bios           = { { 0 } }
