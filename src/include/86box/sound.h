@@ -325,6 +325,11 @@ extern const device_t cmi8738_hsp56_device;
 extern const device_t cmi8738_onboard_device;
 extern const device_t cmi8738_6ch_onboard_device;
 
+/* Conexant RS56 */
+#ifdef USE_SOFTMODEM
+extern const device_t rs56_device;
+#endif
+
 /* Covox ISA */
 extern const device_t voicemasterkey_device;
 extern const device_t soundmaster_device;
@@ -404,6 +409,11 @@ extern const device_t ess_1869_onboard_device;
 extern const device_t ess_solo1_device;
 extern const device_t ess_solo1_onboard_device;
 
+/* ESS TeleDrive */
+#ifdef USE_SOFTMODEM
+extern const device_t teledrive_device;
+#endif
+
 /* Yamaha DS-XG */
 extern const device_t ymf724_device;
 extern const device_t ymf724f_device;
@@ -468,6 +478,11 @@ extern const device_t mmb_device;
 extern const device_t thunderboard_device;
 extern const device_t jazz16_device;
 extern const device_t soundman_wave_device;
+
+/* Motorola SM56 */
+#ifdef USE_SOFTMODEM
+extern const device_t sm56_device;
+#endif
 
 /* Oak Technology OTI-601 */
 extern const device_t mozart_device;

@@ -249,7 +249,7 @@ if(ENABLE_VORTEX2_LOG)
 endif()
 
 if(SOFTMODEM)
-    target_sources(snd PRIVATE snd_pct789t.c)
+    target_sources(snd PRIVATE snd_pct789t.c snd_rs56.c snd_sm56.c snd_teledrive.c)
     target_compile_definitions(snd PRIVATE USE_SOFTMODEM)
     # For the options in modem_softmodem_config.h.
     if(ENABLE_MODEM_ADVANCED_CONFIG)
