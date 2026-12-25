@@ -135,12 +135,15 @@ struct v32bis_state_s
     uint32_t startup_rx_b1_reg;
     int startup_rx_b1_diff;
     int startup_rx_b1_convolution;
-    /* The other reading of where B1's differential encoder starts (see
-       startup_b1_symbol()), and the vote between the two. */
-    int startup_rx_b1_diff_alt;
-    int startup_rx_b1_convolution_alt;
-    int startup_rx_b1_votes;
-    int startup_rx_b1_voted;
+    /*! The start states B1 may have, and how far each has been from it so far.
+        See startup_b1_symbol(). */
+    struct
+    {
+        uint32_t reg;
+        int diff;
+        int convolution;
+        float error;
+    } startup_rx_b1_start[8];
     /* ITU-T V.32bis 6.  The reactive start-up machine.  v32bis_prepare_startup_tx()
        still queues one self-contained burst for the offline harnesses; when
        v32bis_start_startup() is used instead, these drive the clause 6

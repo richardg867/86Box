@@ -445,7 +445,7 @@ static int v32bis_retrain_watch(v32bis_state_t *s, const int16_t amp[], int len,
 
 static void v32bis_begin_retrain(v32bis_state_t *s, int64_t rx_line_sample, bool local);
 static bool v32bis_trace(void);
-static void startup_b1_reset_vote(v32bis_state_t *s);
+static void startup_b1_restart(v32bis_state_t *s, uint32_t reg, int diff);
 static bool v32bis_rx_carrying_data(v32bis_state_t *s);
 static bool v32bis_rx_in_far_preamble(v32bis_state_t *s);
 
@@ -1494,11 +1494,7 @@ static void v32bis_reneg_rx_symbol(v32bis_state_t *s, int state)
         return;
     /*endif*/
     s->reneg_selected_rate = rate;
-    s->startup_rx_b1_pos = 0;
-    s->startup_rx_b1_reg = s->reneg_rx_reg;
-    s->startup_rx_b1_diff = s->reneg_rx_diff;
-    s->startup_rx_b1_convolution = 0;
-    startup_b1_reset_vote(s);
+    startup_b1_restart(s, s->reneg_rx_reg, s->reneg_rx_diff);
     s->rx_b1_target = V32BIS_RENEG_B1_SYMBOLS;
     s->startup_rx_stage = V32BIS_RX_B1;
     s->rx.symbol_sink_uses_data_constellation = true;
@@ -1827,29 +1823,41 @@ static void startup_track_gain(v32bis_state_t *s, const complexf_t *z, int state
 
 /*! B1 is "binary ones scrambled and encoded as for the subsequent transmission
     of data" (6.1, 6.2), and the receiver trains on it as a known sequence.  The
-    scrambler runs on from E and the convolutional encoder's delay elements
-    "shall be set to zero"; the Recommendation does not say where the trellis
-    path's differential encoder starts -- V.32's own Figure 2 draws it as a
-    block separate from the convolutional encoder, and only the latter is
-    zeroed.  This modem continues it from E's final symbol.  slmodemd starts
-    it from Y1Y2 = 00: its B1, demodulated off the line, matches that reading
-    in 128 of 128 symbols and this modem's in none, and a receiver that
-    trained 128 symbols of equalizer on the wrong reading entered data mode
-    white and never recovered.  Both readings are generated, the first
-    V32BIS_B1_VOTE_SYMBOLS are decided on whichever lies nearer, and the
-    reading that was nearer more often is kept. */
+    convolutional encoder's delay elements "shall be set to zero", but the
+    Recommendation does not say where the trellis path's differential encoder
+    starts, and modems differ on that and on the scrambler:
+      this modem                      scrambler runs on from E, E's final state
+      slmodemd                        scrambler runs on from E, state 00
+      ESS TeleDrive, Conexant RS56    scrambler runs on from E, E's final state
+                                      with the low bit inverted
+      Motorola SM56                   scrambler from zero, E's final state
+    A receiver that trains 128 symbols of equalizer on the wrong sequence enters
+    data mode white and never recovers.  All eight start states are generated,
+    nothing adapts for the first V32BIS_B1_VOTE_SYMBOLS, and the one that has
+    been nearest to them is the sequence trained on from there. */
 #define V32BIS_B1_VOTE_SYMBOLS  16
 
-static void startup_b1_reset_vote(v32bis_state_t *s)
+static void startup_b1_restart(v32bis_state_t *s, uint32_t reg, int diff)
 {
-    s->startup_rx_b1_diff_alt = 0;
-    s->startup_rx_b1_convolution_alt = 0;
-    s->startup_rx_b1_votes = 0;
-    s->startup_rx_b1_voted = 0;
+    int i;
+
+    s->startup_rx_b1_pos = 0;
+    s->startup_rx_b1_reg = reg;
+    s->startup_rx_b1_diff = diff;
+    s->startup_rx_b1_convolution = 0;
+    for (i = 0;  i < 8;  i++)
+    {
+        s->startup_rx_b1_start[i].reg = (i < 4)  ?  reg  :  0;
+        s->startup_rx_b1_start[i].diff = (diff + i) & 3;
+        s->startup_rx_b1_start[i].convolution = 0;
+        s->startup_rx_b1_start[i].error = 0.0f;
+    }
+    /*endfor*/
 }
 /*- End of function --------------------------------------------------------*/
 
-static int startup_b1_symbol(v32bis_state_t *s, const complexf_t *z)
+/*! Encode the next symbol of B1 from the given state. */
+static int startup_b1_encode(v32bis_state_t *s, uint32_t *reg, int *diff, int *convolution)
 {
     static const uint8_t differential_4800[4][4] =
     {
@@ -1865,66 +1873,72 @@ static int startup_b1_symbol(v32bis_state_t *s, const complexf_t *z)
         {2, 0, 1, 3}, {6, 5, 7, 4}, {3, 1, 0, 2}, {5, 6, 4, 7}
     };
     int bits;
-    int bit;
     int i;
     int tap;
-    int primary;
-    int alt;
-    bool alt_nearer;
 
     tap = (!s->calling_party) ? 17 : 4;
     bits = 0;
     for (i = 0;  i < s->rx.bits_per_symbol;  i++)
-    {
-        bit = startup_scramble_bit(&s->startup_rx_b1_reg, tap, 1);
-        bits |= bit << i;
-    }
+        bits |= startup_scramble_bit(reg, tap, 1) << i;
+    /*endfor*/
     if (s->rx.bits_per_symbol == 2)
     {
-        s->startup_rx_b1_diff = differential_4800[s->startup_rx_b1_diff][bits & 3];
-        return s->startup_rx_b1_diff;
+        *diff = differential_4800[*diff][bits & 3];
+        return *diff;
     }
-    s->startup_rx_b1_diff = differential_coded[s->startup_rx_b1_diff][bits & 3];
-    s->startup_rx_b1_convolution =
-        convolutional[s->startup_rx_b1_convolution][s->startup_rx_b1_diff];
-    primary = ((bits << 1) & 0x78)
-            | (s->startup_rx_b1_diff << 1)
-            | ((s->startup_rx_b1_convolution >> 2) & 1);
-    if (s->startup_rx_b1_voted >= V32BIS_B1_VOTE_SYMBOLS)
-        return primary;
     /*endif*/
-    s->startup_rx_b1_diff_alt = differential_coded[s->startup_rx_b1_diff_alt][bits & 3];
-    s->startup_rx_b1_convolution_alt =
-        convolutional[s->startup_rx_b1_convolution_alt][s->startup_rx_b1_diff_alt];
-    alt = ((bits << 1) & 0x78)
-        | (s->startup_rx_b1_diff_alt << 1)
-        | ((s->startup_rx_b1_convolution_alt >> 2) & 1);
-    {
-        float pr = z->re - s->rx.constellation[primary].re;
-        float pi = z->im - s->rx.constellation[primary].im;
-        float ar = z->re - s->rx.constellation[alt].re;
-        float ai = z->im - s->rx.constellation[alt].im;
+    *diff = differential_coded[*diff][bits & 3];
+    *convolution = convolutional[*convolution][*diff];
+    return ((bits << 1) & 0x78) | (*diff << 1) | ((*convolution >> 2) & 1);
+}
+/*- End of function --------------------------------------------------------*/
 
-        alt_nearer = (ar*ar + ai*ai < pr*pr + pi*pi);
-    }
-    s->startup_rx_b1_votes += alt_nearer  ?  -1  :  1;
-    if (++s->startup_rx_b1_voted >= V32BIS_B1_VOTE_SYMBOLS
-        &&  s->startup_rx_b1_votes < 0)
+/*! Returns the constellation point the next symbol of B1 should be, or -1 while
+    the start state is not known yet. */
+static int startup_b1_symbol(v32bis_state_t *s, const complexf_t *z)
+{
+    complexf_t diff;
+    int best;
+    int state;
+    int i;
+
+    if (s->startup_rx_b1_pos >= V32BIS_B1_VOTE_SYMBOLS)
     {
-        /* The other reading won: carry on from its state. */
-        s->startup_rx_b1_diff = s->startup_rx_b1_diff_alt;
-        s->startup_rx_b1_convolution = s->startup_rx_b1_convolution_alt;
-        if (v32bis_trace())
-        {
-            fprintf(stderr,
-                    "[V32BIS %s] B1's trellis differential state starts at 00 (%d votes)\n",
-                    s->calling_party ? "call  " : "answer",
-                    s->startup_rx_b1_votes);
-        }
+        return startup_b1_encode(s,
+                                 &s->startup_rx_b1_reg,
+                                 &s->startup_rx_b1_diff,
+                                 &s->startup_rx_b1_convolution);
+    }
+    /*endif*/
+    best = 0;
+    for (i = 0;  i < 8;  i++)
+    {
+        state = startup_b1_encode(s,
+                                  &s->startup_rx_b1_start[i].reg,
+                                  &s->startup_rx_b1_start[i].diff,
+                                  &s->startup_rx_b1_start[i].convolution);
+        diff.re = z->re - s->rx.constellation[state].re;
+        diff.im = z->im - s->rx.constellation[state].im;
+        s->startup_rx_b1_start[i].error += startup_power(&diff);
+        if (s->startup_rx_b1_start[i].error < s->startup_rx_b1_start[best].error)
+            best = i;
         /*endif*/
     }
+    /*endfor*/
+    s->startup_rx_b1_reg = s->startup_rx_b1_start[best].reg;
+    s->startup_rx_b1_diff = s->startup_rx_b1_start[best].diff;
+    s->startup_rx_b1_convolution = s->startup_rx_b1_start[best].convolution;
+    if (s->startup_rx_b1_pos == V32BIS_B1_VOTE_SYMBOLS - 1  &&  v32bis_trace())
+    {
+        fprintf(stderr,
+                "[V32BIS %s] B1 starts with the scrambler %s, differential state %d past E's (error power %.3f)\n",
+                s->calling_party ? "call  " : "answer",
+                (best < 4) ? "running on" : "at zero",
+                best & 3,
+                s->startup_rx_b1_start[best].error/V32BIS_B1_VOTE_SYMBOLS);
+    }
     /*endif*/
-    return alt_nearer  ?  alt  :  primary;
+    return -1;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2146,7 +2160,10 @@ static void v32bis_rx_event_rate(v32bis_state_t *s, int rates)
     if (!s->reactive_startup)
         return;
     /*endif*/
-    if (s->tx_phase == V32BIS_TX_PHASE_SILENT  ||  s->tx_phase == V32BIS_TX_PHASE_R)
+    /* 6.2: the answer modem repeats R3 until it detects E.  Conexant's call
+       modem answers R3 with a rate signal naming its one rate, ahead of E. */
+    if (s->tx_phase == V32BIS_TX_PHASE_SILENT
+        ||  (s->calling_party  &&  s->tx_phase == V32BIS_TX_PHASE_R))
         s->tx_released = true;
     /*endif*/
 }
@@ -2281,11 +2298,7 @@ static void startup_finish_word(v32bis_state_t *s)
         if (s->reactive_startup  &&  s->tx_phase == V32BIS_TX_PHASE_R)
             s->tx_released = true;
         /*endif*/
-        s->startup_rx_b1_pos = 0;
-        s->startup_rx_b1_reg = reg;
-        s->startup_rx_b1_diff = diff;
-        s->startup_rx_b1_convolution = 0;
-        startup_b1_reset_vote(s);
+        startup_b1_restart(s, reg, diff);
         s->rx_b1_target = V32BIS_B1_SYMBOLS;
         s->startup_rx_stage = V32BIS_RX_B1;
         s->rx.symbol_sink = v32bis_startup_symbol_sink;
@@ -4135,11 +4148,7 @@ static void startup_rx_reset(v32bis_state_t *s)
     s->startup_rx_trn_diff = V32BIS_STARTUP_A;
     s->startup_rx_word_pos = 0;
     s->startup_rx_first_r = 0;
-    s->startup_rx_b1_pos = 0;
-    s->startup_rx_b1_reg = 0;
-    s->startup_rx_b1_diff = V32BIS_STARTUP_A;
-    s->startup_rx_b1_convolution = 0;
-    startup_b1_reset_vote(s);
+    startup_b1_restart(s, 0, V32BIS_STARTUP_A);
     s->startup_remote_rates = 0;
     s->startup_selected_rate = 0;
     s->startup_complete = false;
