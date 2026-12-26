@@ -114,6 +114,9 @@ typedef struct joystick_t {
 
     /* A USB pad: the device for each pad, added instead of using a game port. */
     const device_t *usb_device[MAX_USB_JOYSTICKS];
+
+    /* A controller on a serial port: its device, added instead of using a game port. */
+    const device_t *serial_device;
 } joystick_t;
 
 typedef struct plat_joystick_state_t {
@@ -225,7 +228,7 @@ extern const char *joystick_get_button_name(int js, int id);
 extern const char *joystick_get_pov_name(int js, int id);
 extern const device_t *joystick_get_usb_device(int js);
 
-/* The game port side of a USB pad, which is nothing. */
+/* The game port side of a USB or serial controller, which is nothing. */
 extern void   *joystick_usb_init(uint8_t gp);
 extern void    joystick_usb_close(void *priv);
 extern uint8_t joystick_usb_read(void *priv);
@@ -269,6 +272,8 @@ extern const joystick_t joystick_usb_gamepad;
 extern const joystick_t joystick_usb_gamepad_6axis;
 
 extern const joystick_t joystick_gravis_gamepad;
+
+extern const joystick_t joystick_savquest;
 
 // Generic Steering Wheels
 extern const joystick_t joystick_steering_wheel_2_button;

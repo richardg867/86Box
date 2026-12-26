@@ -188,6 +188,7 @@ static const struct {
     { &joystick_gravis_xterminator_dualcontrol          },
     { &joystick_gravis_eliminator_precision_pro         },
 #endif
+    { &joystick_savquest                                },
     { NULL                                              }
 };
 
@@ -573,12 +574,15 @@ gameport_update_joystick_type(uint8_t gp)
     const joystick_t *intf = joysticks[joystick_type[gp]].joystick;
 
     /* Add a standalone game port if a joystick is enabled but no other game ports exist.
-       A USB pad needs no port, only a device for each pad that is mapped. */
+       A USB pad needs no port, only a device for each pad that is mapped, and
+       a serial controller only its device, which is there even with no pad mapped. */
     if (intf->usb_device[0] != NULL) {
         for (int js = 0; js < intf->max_joysticks; js++)
             if (JOYSTICK_PRESENT(gp, js))
                 device_add(intf->usb_device[js]);
-    } else if (standalone_gameport_type)
+    } else if (intf->serial_device != NULL)
+        device_add(intf->serial_device);
+    else if (standalone_gameport_type)
         gameport_add(standalone_gameport_type);
 
     /* Reset the joystick interface. */

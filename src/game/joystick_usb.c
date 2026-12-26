@@ -21,7 +21,7 @@
 #include <86box/gameport.h>
 #include <86box/plat_unused.h>
 
-/* USB pads never answer on a game port. */
+/* USB pads and serial controllers never answer on a game port. */
 void *
 joystick_usb_init(UNUSED(uint8_t gp))
 {
