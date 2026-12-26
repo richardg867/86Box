@@ -4845,6 +4845,9 @@ static uint8_t v90_phase3_codeword(v90_state_t *s)
                     s->phase4_frame_pos = V90_FRAME_LEN;
                     s->cp_ack_received = false;
                     s->data_cp_received = false;
+                    /* The CP after the silence may ask for another rate:
+                     * Smart Link's 3.20 driver goes one step down. */
+                    s->data_mapper_ready = false;
                     (void) v90_build_mp_type0(s, false);
                     fprintf(stderr, "[V90] Rate renegotiation %d: Rt-bar "
                             "complete; MP (§9.6.1.2.6)\n", s->reneg_count);
