@@ -20,8 +20,7 @@ typedef struct modem_daa_t modem_daa_t;
 
 enum {
     MODEM_DAA_DISCRETE = 0, /* controlled by GPIO pins */
-    MODEM_DAA_SI3034,       /* Silicon Labs Si3034, or Si3021/Si3014 chipset */
-    MODEM_DAA_SI3052        /* Silicon Labs Si3052 internal DAA */
+    MODEM_DAA_SI3034        /* Silicon Labs Si3034, or Si3021/Si3014 chipset */
 };
 
 /* All the callbacks are optional, except for the sample one. */

@@ -230,22 +230,13 @@ modem_daa_set_rate(modem_daa_t *dev, double rate)
 static void
 modem_daa_update_rate(modem_daa_t *dev)
 {
-    double rate;
+    double rate = (dev->clock * (dev->regs[0x08] + 1)) / (dev->regs[0x07] + 1);
 
-    if (dev->type == MODEM_DAA_SI3052) {
-        static const double rates[16] = {
-            7200.0, 8000.0, 57600.0 / 7.0, 8400.0, 9000.0, 9600.0, 72000.0 / 7.0, 12000.0, 96000.0 / 7.0, 16000.0
-        };
-        rate = rates[dev->regs[0x07] & 0x0f];
-    } else {
-        rate = (dev->clock * (dev->regs[0x08] + 1)) / (dev->regs[0x07] + 1);
-        rate = (rate * ((dev->regs[0x09] & 0x0f) + 1)) / ((dev->regs[0x09] >> 4) + 1);
-        if (dev->regs[0x0a] & 0x01) /* CGM */
-            rate = (rate * 16.0) / 25.0;
-        rate /= 5120.0;
-    }
+    rate = (rate * ((dev->regs[0x09] & 0x0f) + 1)) / ((dev->regs[0x09] >> 4) + 1);
+    if (dev->regs[0x0a] & 0x01) /* CGM */
+        rate = (rate * 16.0) / 25.0;
 
-    modem_daa_set_rate(dev, rate);
+    modem_daa_set_rate(dev, rate / 5120.0);
 }
 
 void
@@ -274,7 +265,7 @@ modem_daa_read(modem_daa_t *dev, uint8_t reg)
             if (!(dev->regs[0x06] & 0x18)) { /* not powered down */
                 ret |= 0x40; /* FDT */
                 if (dev->off_hook)
-                    ret |= (dev->type == MODEM_DAA_SI3052) ? 0x08 : 0x04; /* LCS: about 24 mA */
+                    ret |= 0x04; /* LCS: about 24 mA */
             }
             break;
 
@@ -299,7 +290,7 @@ modem_daa_write(modem_daa_t *dev, uint8_t reg, uint8_t val)
             dev->regs[reg] = val;
             break;
 
-        case 0x07 ... 0x0a: /* PLL, or only Sample Rate Control on the Si3052 */
+        case 0x07 ... 0x0a: /* PLL */
             dev->regs[reg] = val;
             modem_daa_update_rate(dev);
             break;
@@ -384,15 +375,6 @@ modem_daa_reset(modem_daa_t *dev)
             dev->regs[0x0b] = 0x12; /* system side; PCTel drivers check for bits 7:4 = 1 */
             dev->regs[0x0d] = 0x4c; /* line side, international part */
             dev->regs[0x10] = 0x08;
-            break;
-
-        case MODEM_DAA_SI3052:
-            dev->regs[0x02] = 0x03;
-            dev->regs[0x06] = 0x78;
-            dev->regs[0x0b] = 0x33; /* line side ID in bits 7:4: global */
-            dev->regs[0x0d] = 0x60; /* line side revision in bits 5:2 */
-            dev->regs[0x10] = 0x08;
-            modem_daa_update_rate(dev);
             break;
 
         default:

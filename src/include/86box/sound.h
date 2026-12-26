@@ -482,7 +482,6 @@ extern const device_t soundman_wave_device;
 
 /* Motorola SM56 */
 #ifdef USE_SOFTMODEM
-extern const device_t si3052_device;
 extern const device_t sm56_device;
 #endif
 
