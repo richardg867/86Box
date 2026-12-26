@@ -530,6 +530,12 @@ extern const device_t pas16d_device;
 /* Rainbow Arts PC-Soundman */
 extern const device_t soundman_device;
 
+/* Smart Link */
+#ifdef USE_SOFTMODEM
+extern const device_t sl1500_device;
+extern const device_t sl1800_device;
+#endif
+
 /* Tandy PSSJ */
 extern const device_t pssj_device;
 extern const device_t pssj_isa_device;

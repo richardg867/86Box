@@ -322,6 +322,8 @@ static const SOUND_CARD sound_cards[] = {
     { &pct789t_device               },
     { &rs56pci_device               },
     { &cx11252_device               },
+    { &sl1500_device                },
+    { &sl1800_device                },
 #endif
     { &sb_awe64d_device             },
     { &es1373_device                },
