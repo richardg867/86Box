@@ -182,7 +182,6 @@ struct modem_softmodem_t {
     int                     region;
     int                     law;
     int                     standard;
-    bool                    v8bis;
     int                     listen_port;
     int                     telnet_mode;
     int                     connection_type;
@@ -1339,12 +1338,10 @@ sm_start_v90_call(modem_softmodem_t *sm, bool originate)
     modem_line_tone_set_state(&sm->line_tone, MODEM_LINE_TONE_SILENCE);
     sm->state = SM_STATE_V90_TRAINING;
     sm->law   = modem_sound_region_law(sm->region);
-    pclog("Softmodem: %s with v90modem (%s, mode=%s, V.8bis %s)\n",
+    pclog("Softmodem: %s with v90modem (%s, mode=%s)\n",
           originate ? "Calling" : "Answering call",
           sm->law == V90M_LAW_ALAW ? "A-law" : "u-law",
-          mode,
-          sm->v8bis ? "on" : "off");
-    v90m_set_v8bis(sm->v8bis);
+          mode);
     v90m_start_call(sm->law, mode, originate);
 }
 
@@ -1884,7 +1881,6 @@ softmodem_init(softmodem_gpi_cb_t gpi_cb, void *gpi_priv)
     sm->standard        = device_get_config_int("modem_standard");
     if (sm->standard <= MODEM_SOUND_STD_AUTO || sm->standard >= MODEM_SOUND_STD_COUNT)
         sm->standard = MODEM_SOUND_STD_V90;
-    sm->v8bis           = device_get_config_int("v8bis") != 0;
     sm->listen_port     = device_get_config_int("listen_port");
     sm->telnet_mode     = device_get_config_int("telnet_mode");
     sm->connection_type = device_get_config_int("connection_type");

@@ -511,6 +511,9 @@ teledrive_close(void *priv)
 
 static const device_config_t teledrive_config[] = {
   // clang-format off
+/* Drivers never settle on a V.90 rate: they keep trying faster ones and dropping back,
+   which leaves the line several times slower than V.34. */
+#define SOFTMODEM_DEFAULT_STANDARD MODEM_SOUND_STD_V34
 #include <86box/modem/modem_softmodem_config.h>
     { .name = "", .description = "", .type = CONFIG_END }
   // clang-format on

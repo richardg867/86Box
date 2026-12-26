@@ -16,7 +16,11 @@
  *
  *          Copyright 2026 RichardG.
  */
-/* No include guard: a file may have more than one such device. */
+/* No include guard: a file may have more than one such device. Each one can define
+   SOFTMODEM_DEFAULT_STANDARD beforehand to change the default modem standard. */
+#ifndef SOFTMODEM_DEFAULT_STANDARD
+#    define SOFTMODEM_DEFAULT_STANDARD MODEM_SOUND_STD_V90
+#endif
     {
         .name           = "sound_region",
         .description    = "Telephone Tone Region",
@@ -36,7 +40,7 @@
         .description    = "Modem Standard",
         .type           = CONFIG_SELECTION,
         .default_string = NULL,
-        .default_int    = MODEM_SOUND_STD_V90,
+        .default_int    = SOFTMODEM_DEFAULT_STANDARD,
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = {
@@ -52,17 +56,6 @@
             { .description = "V.92",                .value = MODEM_SOUND_STD_V92 },
             { .description = "" }
         },
-        .bios           = { { 0 } }
-    },
-    {
-        .name           = "v8bis",
-        .description    = "V.8bis negotiation",
-        .type           = CONFIG_BINARY,
-        .default_string = NULL,
-        .default_int    = 0,
-        .file_filter    = NULL,
-        .spinner        = { 0 },
-        .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
     {
@@ -310,3 +303,4 @@
         },
         .bios           = { { 0 } }
     },
+#undef SOFTMODEM_DEFAULT_STANDARD

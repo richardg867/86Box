@@ -238,16 +238,6 @@ v90m_destroy(void)
 }
 
 void
-v90m_set_v8bis(bool enabled)
-{
-    if (!g_engine_inited)
-        return;
-    v90m_dsp_lock();
-    me_set_v8bis(enabled);
-    v90m_dsp_unlock();
-}
-
-void
 v90m_start_call(int law, const char *mode, bool originate)
 {
     if (!g_engine_inited)

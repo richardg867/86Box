@@ -516,6 +516,8 @@ static const device_config_t rs56_config[] = {
         },
         .bios           = { { 0 } }
     },
+/* Quick Connect saves about 2 seconds on SoftV92 modems; others negotiate V.90 as usual. */
+#define SOFTMODEM_DEFAULT_STANDARD MODEM_SOUND_STD_V92
 #include <86box/modem/modem_softmodem_config.h>
     { .name = "", .description = "", .type = CONFIG_END }
   // clang-format on
