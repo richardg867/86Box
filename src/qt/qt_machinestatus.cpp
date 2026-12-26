@@ -1403,7 +1403,10 @@ MachineStatus::refresh(QStatusBar *sbar)
         d->board_leds[i]      = std::make_unique<QLabel>();
         d->board_led_shown[i] = board_led_get(i);
         d->board_leds[i]->setPixmap(d->board_led_shown[i] ? d->board_led_on : d->board_led_off);
-        d->board_leds[i]->setToolTip((board_led_count() > 1) ? tr("Board LED %1").arg(i + 1) : tr("Board LED"));
+        if (board_led_get_name(i))
+            d->board_leds[i]->setToolTip(tr(board_led_get_name(i)));
+        else
+            d->board_leds[i]->setToolTip((board_led_count() > 1) ? tr("Board LED %1").arg(i + 1) : tr("Board LED"));
         sbar->addWidget(d->board_leds[i].get());
     }
 

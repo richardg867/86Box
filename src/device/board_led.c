@@ -12,6 +12,9 @@
  *          number of LEDs as its parameter, and drives them with
  *          board_led_set(). The user interface polls their states.
  *
+ *          Any other device with LEDs or lamps of its own adds each one
+ *          with board_led_add(), which gives it a name.
+ *
  * Authors: Nathan Lewis, <git@nrlewis.dev>
  *
  *          Copyright 2026 Nathan Lewis.
@@ -29,6 +32,7 @@
 
 static int              led_num = 0;
 static volatile uint8_t led_state[BOARD_LED_MAX];
+static const char      *led_name[BOARD_LED_MAX];
 
 int
 board_led_count(void)
@@ -49,6 +53,31 @@ board_led_set(int led, int on)
         led_state[led] = !!on;
 }
 
+const char *
+board_led_get_name(int led)
+{
+    return ((led >= 0) && (led < led_num)) ? led_name[led] : NULL;
+}
+
+int
+board_led_add(const char *name)
+{
+    if (led_num >= BOARD_LED_MAX)
+        return -1;
+
+    led_state[led_num] = 0;
+    led_name[led_num]  = name;
+
+    return led_num++;
+}
+
+void
+board_led_remove(int led)
+{
+    if ((led >= 0) && (led < led_num))
+        led_num = led;
+}
+
 static void *
 board_led_init(const device_t *info)
 {
@@ -57,6 +86,7 @@ board_led_init(const device_t *info)
         led_num = BOARD_LED_MAX;
 
     memset((void *) led_state, 0x00, sizeof(led_state));
+    memset(led_name, 0x00, sizeof(led_name));
 
     /* Not used, but a device needs something to hand back. */
     return (void *) &led_num;

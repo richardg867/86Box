@@ -21,10 +21,23 @@
 extern "C" {
 #endif
 
-/* How many LEDs the machine has: 0 unless its init added board_led_device. */
+/* How many LEDs there are: 0 unless the machine's init added board_led_device,
+   or another device called board_led_add(). */
 extern int  board_led_count(void);
 extern int  board_led_get(int led);
 extern void board_led_set(int led, int on);
+
+/* The name given to board_led_add(), or NULL for an LED of the machine. */
+extern const char *board_led_get_name(int led);
+
+/* Add an LED which is not part of the machine, after any others. The name must
+   remain valid, and be in the translations. Returns the number for the other
+   functions, or -1, which they ignore, if there are too many LEDs. */
+extern int board_led_add(const char *name);
+
+/* Remove an LED added by board_led_add(), and any others added after it, as
+   devices are closed in the reverse of the order they were added in. */
+extern void board_led_remove(int led);
 
 #ifdef EMU_DEVICE_H
 /* The parameter is the number of LEDs, up to BOARD_LED_MAX. */
