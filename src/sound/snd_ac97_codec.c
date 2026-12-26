@@ -142,7 +142,17 @@ static const struct {
     },
 #ifdef USE_SOFTMODEM
     {
-        .device      = &si3036_device,
+        .device      = &si3036_1_device,
+        .misc_flags  = AC97_MODEM | AC97_GAIN_3B,
+        .min_rate    = 7200,
+        .max_rate    = 13714,
+        .modem_flags = AC97_LIN1 | AC97_LIN2,
+        .gpi_mask    = 0xe83a,
+        .gpo_mask    = 0xfc3f,
+        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x5a, 0x0142, 0x0000}, {0, 0x5c, 0xf010, 0xfefd}, {0, 0x5e, 0x004c, 0x0000}, {0, 0x62, 0x2000, 0x01f8}, {0, 0x64, 0x0080, 0x0000}, {0}}
+    },
+    {
+        .device      = &si3036_2_device,
         .misc_flags  = AC97_MODEM | AC97_GAIN_3B,
         .min_rate    = 7200,
         .max_rate    = 13714,
@@ -989,9 +999,7 @@ ac97_codec_init(const device_t *info)
     }
 
 #ifdef USE_SOFTMODEM
-    if (info->local == AC97_CODEC_SI3036) {
-        /* Drivers insist on the silicon revision they were made for. */
-        dev->vendor_id = (dev->vendor_id & ~0xff) | (device_get_config_int("codec_revision") & 0xff);
+    if ((info->local == AC97_CODEC_SI3036_1) || (info->local == AC97_CODEC_SI3036_2)) {
         timer_add(&dev->ring_timer, ac97_codec_ring_poll, dev, 0);
         dev->softmodem = softmodem_init(ac97_codec_line_gpi, dev);
     }
@@ -1231,17 +1239,33 @@ const device_t wm9701a_device = {
 };
 
 #ifdef USE_SOFTMODEM
-const device_t si3036_device = {
-    .name          = "Silicon Laboratories Si3036 Modem",
-    .internal_name = "si3036",
+/* The same codec, but drivers insist on the silicon revision they were made for. */
+const device_t si3036_1_device = {
+    .name          = "PCTel HSP56 MR",
+    .internal_name = "si3036_1",
     .flags         = DEVICE_AC97,
-    .local         = AC97_CODEC_SI3036,
+    .local         = AC97_CODEC_SI3036_1,
     .init          = ac97_codec_init,
     .close         = ac97_codec_close,
     .reset         = ac97_codec_reset,
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
+    .config        = softmodem_config
+};
+
+const device_t si3036_2_device = {
+    .name          = "Smart Link HAMR5603",
+    .internal_name = "si3036_2",
+    .flags         = DEVICE_AC97,
+    .local         = AC97_CODEC_SI3036_2,
+    .init          = ac97_codec_init,
+    .close         = ac97_codec_close,
+    .reset         = ac97_codec_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .alias         = "Aztech MR2800-W",
     .config        = softmodem_config
 };
 #endif

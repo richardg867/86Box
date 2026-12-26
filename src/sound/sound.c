@@ -320,7 +320,8 @@ static const SOUND_CARD sound_cards[] = {
     { &sm56_device                  },
     { &si3052_device                },
     { &pct789t_device               },
-    { &rs56_device                  },
+    { &rs56pci_device               },
+    { &cx11252_device               },
 #endif
     { &sb_awe64d_device             },
     { &es1373_device                },
@@ -336,7 +337,8 @@ static const SOUND_CARD sound_cards[] = {
     { &ad1881_device                },
     { &cs4297a_device               },
 #ifdef USE_SOFTMODEM
-    { &si3036_device                },
+    { &si3036_1_device              },
+    { &si3036_2_device              },
 #endif
     /* USB */
     { &usb_speaker_device           },

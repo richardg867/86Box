@@ -2006,21 +2006,6 @@ softmodem_close(modem_softmodem_t *sm)
 
 // clang-format off
 const device_config_t softmodem_config[] = {
-    {
-        .name           = "codec_revision",
-        .description    = "Codec",
-        .type           = CONFIG_SELECTION,
-        .default_string = NULL,
-        .default_int    = 0x22,
-        .file_filter    = NULL,
-        .spinner        = { 0 },
-        .selection      = {
-            { .description = "PCTEL",      .value = 0x21 },
-            { .description = "Smart Link", .value = 0x22 },
-            { .description = "" }
-        },
-        .bios           = { { 0 } }
-    },
 #include <86box/modem/modem_softmodem_config.h>
     { .name = "", .description = "", .type = CONFIG_END }
 };

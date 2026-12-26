@@ -327,7 +327,8 @@ extern const device_t cmi8738_6ch_onboard_device;
 
 /* Conexant RS56 */
 #ifdef USE_SOFTMODEM
-extern const device_t rs56_device;
+extern const device_t rs56pci_device;
+extern const device_t cx11252_device;
 #endif
 
 /* Covox ISA */

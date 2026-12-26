@@ -466,11 +466,11 @@ static const modem_daa_callbacks_t rs56_daa_callbacks = {
 };
 
 static void *
-rs56_init(UNUSED(const device_t *info))
+rs56_init(const device_t *info)
 {
     rs56_t *dev = calloc(1, sizeof(rs56_t));
 
-    dev->model = device_get_config_int("model");
+    dev->model = info->local ? info->local : device_get_config_int("model");
     rs56_log("RS56: init(%08X)\n", dev->model);
     dev->line_port = (dev->model == MODEL_SOFTV92);
 
@@ -510,9 +510,8 @@ static const device_config_t rs56_config[] = {
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = {
-            { .description = "RS56 (Rockwell PCI ID)",  .value = MODEL_RS56_ROCKWELL },
-            { .description = "RS56 (Conexant PCI ID)",  .value = MODEL_RS56          },
-            { .description = "CX11252 (SoftV92)",       .value = MODEL_SOFTV92       },
+            { .description = "Rockwell", .value = MODEL_RS56_ROCKWELL },
+            { .description = "Conexant", .value = MODEL_RS56          },
             { .description = "" }
         },
         .bios           = { { 0 } }
@@ -522,9 +521,9 @@ static const device_config_t rs56_config[] = {
   // clang-format on
 };
 
-const device_t rs56_device = {
-    .name          = "Conexant RS56",
-    .internal_name = "rs56",
+const device_t rs56pci_device = {
+    .name          = "Rockwell RS56-PCI",
+    .internal_name = "rs56pci",
     .flags         = DEVICE_PCI,
     .local         = 0,
     .init          = rs56_init,
@@ -534,4 +533,18 @@ const device_t rs56_device = {
     .speed_changed = rs56_speed_changed,
     .force_redraw  = NULL,
     .config        = rs56_config
+};
+
+const device_t cx11252_device = {
+    .name          = "Conexant HSFi",
+    .internal_name = "cx11252",
+    .flags         = DEVICE_PCI,
+    .local         = MODEL_SOFTV92,
+    .init          = rs56_init,
+    .close         = rs56_close,
+    .reset         = rs56_reset,
+    .available     = NULL,
+    .speed_changed = rs56_speed_changed,
+    .force_redraw  = NULL,
+    .config        = &rs56_config[1] /* no model */
 };
