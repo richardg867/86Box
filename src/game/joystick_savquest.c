@@ -42,6 +42,7 @@
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include <86box/device.h>
+#include <86box/board_led.h>
 #include <86box/timer.h>
 #include <86box/fifo8.h>
 #include <86box/char.h>
@@ -95,6 +96,16 @@ static const struct {
     [SAVQUEST_REPORT_JOYSTICK] = { 'H', 'G', 6 }
 };
 
+/* Lamps shown in the status bar, and their bits in the first digit of Z3. */
+static const struct {
+    const char *name;
+    uint8_t     mask;
+} savquest_lamps[] = {
+    { "Start lamp", 0x8 },
+    { "Roar lamp",  0x2 }
+};
+#define SAVQUEST_LAMPS (sizeof(savquest_lamps) / sizeof(savquest_lamps[0]))
+
 typedef struct {
     ser_port_t *serial;
     pc_timer_t  scan_timer;
@@ -108,6 +119,8 @@ typedef struct {
     uint8_t poll_count;
     uint8_t joystick_period;
     uint8_t joystick_elapsed;
+
+    int leds[SAVQUEST_LAMPS];
 
     struct {
         uint8_t  pressed; /* bitmask */
@@ -193,6 +206,13 @@ savquest_send_report(savquest_t *dev, int report, char command)
 
     savquest_log("Savage Quest: Sending [%s]\n", msg);
     savquest_send(dev, msg);
+}
+
+static void
+savquest_set_lamps(savquest_t *dev, uint8_t val)
+{
+    for (int i = 0; i < SAVQUEST_LAMPS; i++)
+        board_led_set(dev->leds[i], val & savquest_lamps[i].mask);
 }
 
 static uint8_t
@@ -282,11 +302,14 @@ savquest_process(savquest_t *dev)
             memset(dev->report, 0, sizeof(dev->report));
             dev->initialized     = 1;
             dev->joystick_period = 0;
+            savquest_set_lamps(dev, 0);
             savquest_send(dev, "Z0REX 1.00");
             break;
 
         case '3':
-            /* First digit: 2 = roar lamp, 8 = start lamp. */
+            /* The lamps in the second digit and the tickets are not used by this cabinet. */
+            if (sscanf(data, "%1x", &val[0]) == 1)
+                savquest_set_lamps(dev, val[0]);
             break;
 
         case '9':
@@ -352,6 +375,9 @@ savquest_close(void *priv)
     if (dev->serial)
         serial_port_detach(dev->serial);
 
+    for (int i = SAVQUEST_LAMPS - 1; i >= 0; i--)
+        board_led_remove(dev->leds[i]);
+
     timer_disable(&dev->scan_timer);
     timer_disable(&dev->tx_timer);
     fifo8_destroy(&dev->tx_fifo);
@@ -367,6 +393,9 @@ savquest_init(UNUSED(const device_t *info))
     fifo8_create(&dev->tx_fifo, 256);
     timer_add(&dev->tx_timer, savquest_tx_timer, dev, 0);
     timer_add(&dev->scan_timer, savquest_scan_timer, dev, 0);
+
+    for (int i = 0; i < SAVQUEST_LAMPS; i++)
+        dev->leds[i] = board_led_add(savquest_lamps[i].name);
 
     dev->serial = serial_attach(SAVQUEST_PORT, NULL, savquest_write, dev);
     if (dev->serial) {

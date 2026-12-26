@@ -2329,6 +2329,12 @@ msgstr ""
 msgid "Board LED %1"
 msgstr ""
 
+msgid "Start lamp"
+msgstr ""
+
+msgid "Roar lamp"
+msgstr ""
+
 msgid "Custom…"
 msgstr ""
 
