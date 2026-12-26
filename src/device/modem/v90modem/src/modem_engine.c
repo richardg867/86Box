@@ -372,6 +372,16 @@ static bool g_data_lapm_detect = true;
 static int g_data_connect_rate = 0;
 static bool g_data_connect_reported = false;
 static volatile bool g_data_link_failed = false;
+/* V.42 7.7/8.7: drain the DTE and LAPM queues, then DISC/UA. The
+ * optional local policy does not alter existing PHY-only cleardown.
+ * Remote DISC always gets its UA out before the SIP bearer is dropped. */
+typedef enum { LAPM_HANGUP_NONE, LAPM_HANGUP_DRAIN, LAPM_HANGUP_WAIT,
+               LAPM_HANGUP_TAIL } lapm_hangup_t;
+static lapm_hangup_t g_lapm_hangup;
+static uint64_t g_lapm_hangup_deadline_ms;
+#define LAPM_DRAIN_GUARD_MS 15000
+#define LAPM_RELEASE_GUARD_MS 10000
+#define LAPM_REMOTE_TAIL_MS 250
 /* Set when a V.42 detection verdict was reached over a data channel that was
    not decoding, so the next data-mode entry must run detection again rather
    than resume a link that was never established.  See DS_LINK_UNSUPPORTED. */
@@ -1080,6 +1090,27 @@ static void data_stack_link_event(void *user_data, ds_link_event_t event)
         break;
     case DS_LINK_DISCONNECTED:
         g_v42_detecting = false;
+        if (g_data_stack.framing == DS_FRAMING_V42 && g_data_stack.v42) {
+            v42_release_result_t result = v42_get_release_result(g_data_stack.v42);
+            if (result == V42_RELEASE_REMOTE) {
+                /* The HDLC closing flag has reached the bit source; give
+                   the physical mapper/interleaver and media queue time
+                   to finish transmitting those bits. */
+                g_lapm_hangup = LAPM_HANGUP_TAIL;
+                g_lapm_hangup_deadline_ms = trace_now_ms() + LAPM_REMOTE_TAIL_MS;
+                trace_phase("V.42 LAPM peer DISC answered with UA; flushing PHY");
+                break;
+            }
+            if (g_lapm_hangup == LAPM_HANGUP_WAIT
+                && (result == V42_RELEASE_CONFIRMED || result == V42_RELEASE_TIMEOUT)) {
+                g_lapm_hangup = LAPM_HANGUP_TAIL;
+                g_lapm_hangup_deadline_ms = trace_now_ms();
+                trace_phase(result == V42_RELEASE_CONFIRMED
+                            ? "V.42 LAPM DISC confirmed"
+                            : "V.42 LAPM DISC retries exhausted");
+                break;
+            }
+        }
         ME_LOG("[ME] %s disconnected\n",
                g_data_stack.framing == DS_FRAMING_MNP ? "MNP" : "V.42 LAPM");
         g_data_link_failed = true;
@@ -9683,9 +9714,10 @@ static void v90_reset_upstream_data_arming(void)
  * T/3 equalizer on the newest 600 symbols, and read its decision error. */
 /* False means this attempt was restarted: the RX caller must stop using its
  * old Phase-4 state. No measurement is not permission to offer the ceiling. */
-static bool v90_upstream_measure_locked(void)
+static bool v90_upstream_measure_locked(int len)
 {
     float snr;
+    int elapsed;
 
     if (g_v90_up_snr_done || !g_v34 || !g_v90 || g_v92_active)
         return true;
@@ -9703,8 +9735,15 @@ static bool v90_upstream_measure_locked(void)
         return true;
     }
     /* 300 ms: 960 symbols at 3200 baud, room for 600 and the filter edges. */
-    if (g_v34_rx_samples - g_v90_up_snr_start < 2400)
+    elapsed = (int) (g_v34_rx_samples - g_v90_up_snr_start);
+    if (elapsed < 2400) {
+        /* Fit the windows that are already whole now, one per block, rather
+         * than all five in the block that sets the MP rate. */
+        if (len > 0)
+            v34_v90_upstream_4point_prepare(g_v34, 600,
+                                            (2400 - elapsed + len - 1)/len*len);
         return true;
+    }
     g_v90_up_snr_done = true;
     snr = v34_v90_upstream_4point_snr(g_v34, 600);
     {
@@ -11282,8 +11321,16 @@ static void me_v92_rn_poll_locked(void)
    it only acts on a change. */
 static void me_v90_track_reneg_rates_locked(void)
 {
+    /* Renegotiations already reported to the data stack.  The count falls to
+     * 0 with a new v90_state_t, and this follows it down. */
+    static int restored = 0;
+    int count = v90_rate_renegotiation_count(g_v90);
     int downstream = (v90_data_bits_per_frame(g_v90)*8000)/6;
     int upstream = g_v34 ? v34_get_current_bit_rate(g_v34) : 0;
+
+    if (count > restored)
+        ds_line_restored(&g_data_stack, downstream);
+    restored = count;
 
     if (downstream > 0 && downstream != g_report_tx_rate) {
         ME_LOG("[ME] V.90 9.6 rate renegotiation %d: downstream %d -> %d bps\n",
@@ -11314,7 +11361,7 @@ static void me_v92_rn_rx_done_locked(void)
     if (downstream > 0) {
         g_report_tx_rate = downstream;
         g_data_connect_rate = downstream;
-        ds_set_line_bit_rate(&g_data_stack, downstream);
+        ds_line_restored(&g_data_stack, downstream);
     }
     g_report_rx_rate = upstream;
     g_v92_rn_resid_n = 0;
@@ -17472,6 +17519,28 @@ void me_answer(void)
 void me_hangup(void)
 {
     pthread_mutex_lock(&g_state_mtx);
+    if (g_lapm_hangup != LAPM_HANGUP_NONE) {
+        /* A second ATH or an independent carrier-loss request is hard. */
+        trace_phase("V.42 LAPM orderly release superseded by immediate hangup");
+        g_lapm_hangup = LAPM_HANGUP_NONE;
+        g_state = ME_HANGUP;
+        pthread_mutex_unlock(&g_state_mtx);
+        return;
+    }
+    const char *lapm_release = getenv("ME_LAPM_ORDERLY_RELEASE");
+    if (lapm_release && strcmp(lapm_release,"1") == 0
+        && di_local_hangup_requested()
+        && g_state == ME_DATA && g_data_connect_reported && !g_data_link_failed
+        && !g_data_loss_recovering && !g_data_stack.suspended
+        && g_data_stack.framing == DS_FRAMING_V42 && g_data_stack.v42
+        && ds_link_is_ready(&g_data_stack)) {
+        g_lapm_hangup = LAPM_HANGUP_DRAIN;
+        g_lapm_hangup_deadline_ms = trace_now_ms() + LAPM_DRAIN_GUARD_MS;
+        trace_phase("V.42 LAPM orderly release: draining DTE and I frames (DTE=%d engine=%d)",
+                    di_queued_data(), dring_used(&downstream_ring));
+        pthread_mutex_unlock(&g_state_mtx);
+        return;
+    }
     /* V.34 §11.7: exchange MP/MP' before releasing the bearer. As with
      * V.92, a second hangup or a request outside stable data is immediate. */
     if (g_mod == ME_MOD_V34 && g_state == ME_DATA && g_data_connect_reported
@@ -17894,6 +17963,8 @@ void me_on_sip_connected(void)
     g_mh_resume_pending = false;
     g_mh_hold_until_ms = 0;
     g_data_link_failed = false;
+    g_lapm_hangup = LAPM_HANGUP_NONE;
+    g_lapm_hangup_deadline_ms = 0;
     g_data_connect_reported = false;
     g_call_had_v34_data = false;
     g_retrains_spent_hangup_pending = false;
@@ -18177,6 +18248,8 @@ void me_on_sip_disconnected_status(int sip_status)
 
     me_state_t prev = g_state;
     bool was_caller = g_calling_party;
+    g_lapm_hangup = LAPM_HANGUP_NONE;
+    g_lapm_hangup_deadline_ms = 0;
     g_state = ME_IDLE;
     g_mod   = ME_MOD_NONE;
     g_calling_party = false;
@@ -20255,7 +20328,7 @@ skip_8k_codewords:
                     me_v90_report_deferred_connect();
                     me_rx_accounting_check();
                     if (g_mod == ME_MOD_V90 && g_state == ME_TRAINING
-                        && !v90_upstream_measure_locked()) {
+                        && !v90_upstream_measure_locked(len)) {
                         pthread_mutex_unlock(&g_state_mtx);
                         return;
                     }
@@ -23119,6 +23192,17 @@ static bool generate_v90_raw_codewords_locked(uint8_t *codewords, int len)
          * of ME_V90_RENEG, which only governs the broad chronic-loss policy.
          * It is bounded by the same per-call cap so a bad line cannot spend
          * the whole call renegotiating. */
+        /* A peer can clear its physical carrier immediately on DISC
+         * (V.42 7.7). Never retrain a call that we are already releasing.
+         * If no UA was decoded this is an unconfirmed release, not success. */
+        if (g_lapm_hangup != LAPM_HANGUP_NONE && g_v34
+            && (v34_v90_upstream_resync_required(g_v34)
+                || v34_v90_upstream_carrier_lost(g_v34))) {
+            trace_phase("V.42 LAPM release interrupted by upstream carrier loss");
+            g_hangup_cause = "Carrier lost during LAPM release";
+            g_state = ME_HANGUP;
+            return false;
+        }
         if (g_v34 && v34_v90_upstream_resync_required(g_v34)
             && !v90_rate_renegotiation_active(g_v90)
             && !v90_rate_renegotiation_pending(g_v90)) {
@@ -24589,6 +24673,33 @@ static void me_v90a_equalised_locked(const int16_t *amp, int len)
 }
 
 /*
+ * How late the 16 kHz stream is being sampled in V.90 data mode, in T/2
+ * samples, over at least `min_symbols` symbols since the last reading, for the
+ * caller to steer its resamplers by (loop timing, V.34 5.2: this modem's
+ * transmitter runs on the receive clock too).  A clock fitted once on the
+ * answer tone is good to a few tenths of a ppm, which is a whole T/2 sample in
+ * a few minutes, and the data equaliser's taps are frozen.  Only in data mode,
+ * on the equaliser's own decisions.  False when there is no reading.
+ */
+bool me_v90a_rx_timing(int min_symbols, double *late, double *trusted)
+{
+    const v90_analogue_phase4_t *p4;
+    bool ok = false;
+
+    pthread_mutex_lock(&g_state_mtx);
+    p4 = (g_v90a != NULL) ? v90_analogue_phase3_phase4_state(g_v90a) : NULL;
+    if (g_v90a_fse != NULL) {
+        if (g_state == ME_DATA  &&  p4 != NULL
+            &&  v90_analogue_phase4_stage(p4) == V90A4_RX_DATA)
+            ok = v90a_fse_take_timing(g_v90a_fse, min_symbols, late, trusted);
+        else
+            v90a_fse_clear_timing(g_v90a_fse);
+    }
+    pthread_mutex_unlock(&g_state_mtx);
+    return ok;
+}
+
+/*
  * The analogue role fed from the caller's own 16 kHz stream.
  *
  * Two samples per DS0 interval is what makes the downstream recoverable over a
@@ -25991,9 +26102,58 @@ static bool me_data_hold_locked(void)
     return hold != 0;
 }
 
+/* Control thread progression, after its normal me_pump_dte pass. The
+ * media callbacks keep modulation and LAPM running during both waits.
+ * V.42 8.7.1 discards outstanding data at L-RELEASE: request it only after
+ * all three software queues and the acknowledgement window drain. */
+static void me_lapm_hangup_progress_locked(void)
+{
+    if (g_lapm_hangup == LAPM_HANGUP_NONE || g_state == ME_IDLE
+        || g_state == ME_HANGUP)
+        return;
+    uint64_t now = trace_now_ms();
+    if (g_data_link_failed || g_data_loss_recovering || g_state != ME_DATA
+        || (g_mod == ME_MOD_V34 && g_v34 && v34_rate_renegotiation_active(g_v34))
+        || (g_mod == ME_MOD_V90 && g_v90
+            && (v90_rate_renegotiation_active(g_v90)
+                || v90_rate_renegotiation_pending(g_v90)))) {
+        trace_phase("V.42 LAPM release interrupted by link or PHY recovery");
+        g_lapm_hangup = LAPM_HANGUP_NONE;
+        g_state = ME_HANGUP;
+        return;
+    }
+    if (g_lapm_hangup == LAPM_HANGUP_DRAIN) {
+        if (di_queued_data() == 0 && dring_used(&downstream_ring) == 0
+            && ds_lapm_tx_drained(&g_data_stack)) {
+            trace_phase("V.42 LAPM TX drained; transmitting DISC");
+            g_lapm_hangup = LAPM_HANGUP_WAIT;
+            g_lapm_hangup_deadline_ms = now + LAPM_RELEASE_GUARD_MS;
+            ds_stop_link(&g_data_stack);
+        } else if (now >= g_lapm_hangup_deadline_ms) {
+            trace_phase("V.42 LAPM drain timed out; releasing bearer");
+            g_hangup_cause = "Local (LAPM drain timeout)";
+            g_state = ME_HANGUP;
+        }
+    } else if (now >= g_lapm_hangup_deadline_ms) {
+        if (g_lapm_hangup == LAPM_HANGUP_WAIT) {
+            trace_phase("V.42 LAPM DISC timed out; releasing bearer");
+            g_hangup_cause = "Local (LAPM DISC timeout)";
+        } else {
+            v42_release_result_t result = v42_get_release_result(g_data_stack.v42);
+            g_hangup_cause = result == V42_RELEASE_REMOTE
+                ? "Remote (LAPM DISC)" : result == V42_RELEASE_CONFIRMED
+                ? "Local (LAPM DISC confirmed)" : "Local (LAPM DISC retries exhausted)";
+        }
+        g_state = ME_HANGUP;
+    }
+    if (g_state == ME_HANGUP)
+        g_lapm_hangup = LAPM_HANGUP_NONE;
+}
+
 me_state_t me_get_state(void)
 {
     pthread_mutex_lock(&g_state_mtx);
+    me_lapm_hangup_progress_locked();
     if (g_lim_refused && g_state != ME_HANGUP && g_state != ME_IDLE) {
         g_lim_refused = false;
         trace_phase("rate outside +MS bounds -> HANGUP");

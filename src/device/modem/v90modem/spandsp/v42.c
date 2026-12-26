@@ -200,6 +200,8 @@ SPAN_DECLARE(const char *) v42_status_to_str(int status)
         return "V.42 unsupported";
     case V42_STATUS_XID_NEGOTIATED:
         return "V.42 XID negotiated";
+    case V42_STATUS_XID_UPDATED:
+        return "V.42 live XID link parameters updated";
     case SIG_STATUS_LINK_CONNECTED:
     case SIG_STATUS_LINK_DISCONNECTED:
     case SIG_STATUS_LINK_ERROR:
@@ -376,6 +378,58 @@ static bool valid_v44(const v42_v44_parameters_t *v)
 
 static int smaller_v44(int a, int b) { return a < b ? a : b; }
 
+/* V.42 7.6/8.10.1/9.2.3/9.2.4: accept live link parameter
+   negotiation without invalidating already transmitted/prefetched I frames.
+   The responder can choose any value between the proposal and defaults.
+   We cannot know which old-size incoming I frames the peer still has
+   to retransmit, so do not shrink our receive limits mid-connection.
+   For our transmit direction, protect the retained I-frame queue. */
+static int update_live_xid(v42_state_t *ss, v42_config_parameters_t *p, bool response)
+{
+    lapm_state_t *s = &ss->lapm;
+    int pending = (s->info_put - s->info_acked + V42_INFO_FRAMES) % V42_INFO_FRAMES;
+    int minimum_n401 = 1;
+    for (int i = s->info_acked; i != s->info_put; i = (i + 1) % V42_INFO_FRAMES)
+    {
+        if (s->info_buf[i].len - 3 > minimum_n401)
+            minimum_n401 = s->info_buf[i].len - 3;
+    }
+    if (p->v42_tx_n401 < minimum_n401
+        || p->v42_tx_window_size_k < pending
+        || p->v42_rx_n401 < s->rx_n401
+        || p->v42_rx_window_size_k < s->rx_window_size_k)
+    {
+        /* A responder can state a conservative (larger) value. A response
+           cannot be unilaterally changed: reject an unsafe agreement. */
+        if (response)
+            return -1;
+        if (p->v42_tx_n401 < minimum_n401) p->v42_tx_n401 = minimum_n401;
+        if (p->v42_tx_window_size_k < pending) p->v42_tx_window_size_k = pending;
+        if (p->v42_rx_n401 < s->rx_n401) p->v42_rx_n401 = s->rx_n401;
+        if (p->v42_rx_window_size_k < s->rx_window_size_k) p->v42_rx_window_size_k = s->rx_window_size_k;
+    }
+    /* V.42bis 5.1/5.6: compression parameters are fixed for the duration
+       of the established error-corrected connection. V.44 7.3/7.4:
+       this implementation negotiated XID mode (C0.N=0), not EPM.
+       Preserve all dictionary settings/history, including when the
+       live XID omits a private negotiation group. */
+    if (!ss->negotiated.valid)
+    {
+        /* A connection established by SABME with no XID has no codec. */
+        memset(&ss->negotiated,0,sizeof(ss->negotiated));
+        ss->negotiated.compression_p1 = 512;
+        ss->negotiated.compression_p2 = 6;
+    }
+    ss->negotiated.valid = true;
+    ss->negotiated.tx_n401 = s->tx_n401 = p->v42_tx_n401;
+    ss->negotiated.rx_n401 = s->rx_n401 = p->v42_rx_n401;
+    ss->negotiated.tx_window_size_k = s->tx_window_size_k = p->v42_tx_window_size_k;
+    ss->negotiated.rx_window_size_k = s->rx_window_size_k = p->v42_rx_window_size_k;
+    ss->negotiated.xid_optional_functions_octets = s->xid_optional_functions_octets;
+    report_rx_status_change(ss,V42_STATUS_XID_UPDATED);
+    return 0;
+}
+
 static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
 {
     lapm_state_t *s;
@@ -390,11 +444,16 @@ static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
     bool v44_present = false;
     int peer_options_octets = 0;
     bool unrequested_options = false;
+    bool peer_srej = false;
+    bool peer_fcs = false;
     bool response = len > 0 && frame[0] == ss->lapm.cmd_addr;
     v42_v44_parameters_t peer_v44 = {0};
 
     s = &ss->lapm;
     if (len < 3 || frame[2] != FI_GENERAL)
+        return -1;
+    /* V.42 8.7.1: release is not a compression negotiation. */
+    if (s->state == LAPM_RELEASE || ss->release_ua_stage || ss->release_ua_tail_bits)
         return -1;
     config = ss->config;
     /* V.42 8.10.2, 9.2.3/9.2.4: stage the proposed values until the
@@ -453,12 +512,16 @@ static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
                         return -1;
                     peer_options_octets = param_len;
                     /* Table 11a numbers bits in transmission order. We
-                       request none of its optional procedures: s-SREJ (3),
-                       TEST (14), extended FCS (17), or m-SREJ (24).
+                       offer s-SREJ (3) and extended FCS (17) only by
+                       explicit opt-in. TEST (14) and m-SREJ (24) remain
+                       unsupported.
                        Mandatory encoding bits are ignored per Note 1. */
-                    unrequested_options = (buf[0] & 0x04)
+                    peer_srej = (buf[0] & 0x04) != 0;
+                    peer_fcs = (buf[2] & 0x01) != 0;
+                    unrequested_options = (peer_srej && !ss->srej_offer)
+                                          || (peer_fcs && !ss->extended_fcs_offer)
                                           || (buf[1] & 0x20)
-                                          || (buf[2] & 0x81);
+                                          || (buf[2] & 0x80);
                     break;
                 /* Table 11 Note 2: "transmit" and "receive" are each from the
                    point of view of the entity sending this XID (PI 7 from the
@@ -593,6 +656,21 @@ static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
     if (response && v44_present && ss->config.v44_enabled
         && (peer_directions & ~ss->config.v44.directions))
         return -1;
+    if (s->state == LAPM_DATA)
+    {
+        /* Do not change recovery procedure while frames may be outstanding.
+           A peer cannot silently withdraw an agreed procedure mid-link. */
+        if (s->srej_enabled != (peer_srej && ss->srej_offer)
+            || ss->negotiated.extended_fcs != (peer_fcs && ss->extended_fcs_offer))
+            return -1;
+        return update_live_xid(ss,&config,response);
+    }
+    ss->negotiated.single_srej = peer_srej && ss->srej_offer;
+    ss->negotiated.extended_fcs = peer_fcs && ss->extended_fcs_offer;
+    /* 8.10.2: called DCE checks both widths after agreement, but XID
+       responses remain 16 bit until SABME selects the actual width. */
+    if (!ss->calling_party && !response && s->state == LAPM_IDLE)
+        s->hdlc_rx.dual_crc = ss->negotiated.extended_fcs;
     ss->negotiated.v44_valid = v44_present && ss->config.v44_enabled;
     memset(&ss->negotiated.v44, 0, sizeof(ss->negotiated.v44));
     if (ss->negotiated.v44_valid)
@@ -618,6 +696,7 @@ static int receive_xid(v42_state_t *ss, const uint8_t *frame, int len)
     ss->negotiated.rx_window_size_k = s->rx_window_size_k = config.v42_rx_window_size_k;
     ss->negotiated.xid_optional_functions_octets = s->xid_optional_functions_octets;
     ss->negotiated.compression_p0 = config.comp;
+    ss->negotiated.v42bis_initiator_local = response;
     ss->negotiated.compression_p1 = config.comp_dict_size;
     ss->negotiated.compression_p2 = config.comp_max_string;
     report_rx_status_change(ss, V42_STATUS_XID_NEGOTIATED);
@@ -668,9 +747,13 @@ static void transmit_xid(v42_state_t *ss, uint8_t addr)
        RasFinder 4.12 negotiated the private compression group correctly with
        three in live tests. The XP PCTel driver loops on four (86Box, PR #4). */
     *buf++ = s->xid_optional_functions_octets;
-    *buf++ = 0x8A;
+    *buf++ = 0x8A | ((s->state == LAPM_DATA ? s->srej_enabled
+                       : addr == s->rsp_addr ? ss->negotiated.single_srej
+                       : ss->srej_offer) ? 0x04 : 0);
     *buf++ = 0x89;
-    *buf++ = 0x00;
+    *buf++ = (s->state == LAPM_DATA || addr == s->rsp_addr)
+             ? (ss->negotiated.extended_fcs ? 1 : 0)
+             : (ss->extended_fcs_offer ? 1 : 0);
     if (s->xid_optional_functions_octets == 4)
         *buf++ = 0x00;
 
@@ -712,9 +795,13 @@ static void transmit_xid(v42_state_t *ss, uint8_t addr)
        so it goes last.  An offer of V.44 alone (no V.42bis configured) keeps
        its V.44-only form. */
     {
-        bool v44_out = (addr == s->cmd_addr && ss->config.v44_enabled)
-                       || (addr == s->rsp_addr && ss->negotiated.valid && ss->negotiated.v44_valid);
-        bool v42bis_out = !v44_out || (addr == s->cmd_addr && ss->config.comp != 0);
+        bool live = s->state == LAPM_DATA && ss->negotiated.valid;
+        bool rsp = addr == s->rsp_addr;
+        bool agreed = live || (rsp && ss->negotiated.valid);
+        bool v44_out = live ? ss->negotiated.v44_valid
+                       : (!rsp && ss->config.v44_enabled)
+                         || (rsp && ss->negotiated.valid && ss->negotiated.v44_valid);
+        bool v42bis_out = !v44_out || (!live && !rsp && ss->config.comp != 0);
 
         if (v42bis_out)
         {
@@ -742,29 +829,30 @@ static void transmit_xid(v42_state_t *ss, uint8_t addr)
                11 Both directions. */
             *buf++ = PI_V42BIS_COMPRESSION_REQUEST;
             *buf++ = 1;
-            *buf++ = (addr == s->rsp_addr && ss->negotiated.valid)
-                         ? ss->negotiated.compression_p0 : ss->config.comp;
+            int p0 = agreed ? ss->negotiated.compression_p0 : ss->config.comp;
+            /* Re-express the existing directions relative to the
+               initiator of this XID, which may be the opposite DCE. */
+            if (live && ss->negotiated.v42bis_initiator_local != !rsp)
+                p0 = ((p0 & 1) << 1) | ((p0 & 2) >> 1);
+            *buf++ = p0;
 
             /* V.42bis P1 */
             *buf++ = PI_V42BIS_NUM_CODEWORDS;
             *buf++ = 2;
-            put_net_unaligned_uint16(buf, (addr == s->rsp_addr && ss->negotiated.valid)
-                                         ? ss->negotiated.compression_p1 : ss->config.comp_dict_size);
+            put_net_unaligned_uint16(buf, agreed ? ss->negotiated.compression_p1 : ss->config.comp_dict_size);
             buf += 2;
 
             /* V.42bis P2 */
             *buf++ = PI_V42BIS_MAX_STRING_LENGTH;
             *buf++ = 1;
-            *buf++ = (addr == s->rsp_addr && ss->negotiated.valid)
-                         ? ss->negotiated.compression_p2 : ss->config.comp_max_string;
+            *buf++ = agreed ? ss->negotiated.compression_p2 : ss->config.comp_max_string;
 
             len += group_len;
         }
 
         if (v44_out)
         {
-            const v42_v44_parameters_t *v = addr == s->cmd_addr
-                                           ? &ss->config.v44 : &ss->negotiated.v44;
+            const v42_v44_parameters_t *v = live || rsp ? &ss->negotiated.v44 : &ss->config.v44;
             int values[] = {v->capability, v->directions, v->tx_codewords, v->rx_codewords,
                             v->tx_max_string, v->rx_max_string, v->tx_history, v->rx_history};
             static const int widths[] = {1, 1, 2, 2, 1, 1, 2, 2};
@@ -819,7 +907,8 @@ static void stats_report(v42_state_t *ss)
             "[V42STAT] %s rate=%d k=%d/%d n401=%d/%d | tx I=%d (%d retx) %.0f oct/s rx I=%d %.0f oct/s RR=%d"
             " | line: I %.0f%% ctrl %.0f%% idle-window %.0f%% idle-busy %.0f%% idle-nodata %.0f%% idle-other %.0f%%"
             " | ack rtt ms n=%d avg %.0f min %.0f max %.0f outstanding<=%d"
-            " | err badfcs=%d rej rx=%d tx=%d t401=%d\n",
+            " | err badfcs=%d rej rx=%d tx=%d t401=%d"
+            " | srej rx=%d tx=%d retx=%d\n",
             ss->calling_party  ?  "caller"  :  "answerer",
             ss->tx_bit_rate,
             ss->lapm.tx_window_size_k, ss->lapm.rx_window_size_k,
@@ -834,7 +923,8 @@ static void stats_report(v42_state_t *ss)
             (st->rtt_n)  ?  stats_ms(ss, st->rtt_min)  :  0.0,
             stats_ms(ss, st->rtt_max),
             st->outstanding_max,
-            st->bad_fcs, st->rej_rx, st->rej_tx, st->t401);
+            st->bad_fcs, st->rej_rx, st->rej_tx, st->t401,
+            st->srej_rx, st->srej_tx, st->selective_retransmit);
     st->last_report = st->tx_bits;
     st->bits_iframe = 0;
     st->bits_ctrl = 0;
@@ -851,6 +941,9 @@ static void stats_report(v42_state_t *ss)
     st->bad_fcs = 0;
     st->rej_rx = 0;
     st->rej_tx = 0;
+    st->srej_rx = 0;
+    st->srej_tx = 0;
+    st->selective_retransmit = 0;
     st->t401 = 0;
     st->rtt_n = 0;
     st->rtt_sum = 0;
@@ -878,8 +971,8 @@ static int t401_bits(v42_state_t *s)
              ? s->config.v42_tx_n401 : s->config.v42_rx_n401;
     if (n401 <= 0)
         n401 = V42_DEFAULT_N_401;
-    /* Address, control x2, FCS x2, flag; ~1/8 for bit stuffing */
-    return ms_to_bits(s, T_401) + 3*(n401 + 6)*9;
+    /* Address, control x2, FCS (2 or 4), flag; ~1/8 bit stuffing. */
+    return ms_to_bits(s, T_401) + 3*(n401 + 4 + s->lapm.fcs_bytes)*9;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -912,7 +1005,10 @@ static void t401_expired(v42_state_t *ss)
     span_log(&ss->logging, SPAN_LOG_FLOW, "T.401 expired\n");
     ss->stats.t401++;
     s = &ss->lapm;
-    if ((s->configuring && s->retry_count >= ss->config.n400)
+    /* V.42 8.3.2.2: after N400 SABME retransmissions, the next
+       unanswered expiry is the failure, not another retransmission. */
+    if (((s->configuring || s->state == LAPM_RELEASE || s->state == LAPM_ESTABLISH)
+         && s->retry_count >= ss->config.n400)
         || s->retry_count > ss->config.n400)
     {
         s->retry_count = 0;
@@ -943,6 +1039,8 @@ static void t401_expired(v42_state_t *ss)
         {
         case LAPM_ESTABLISH:
         case LAPM_RELEASE:
+            if (s->state == LAPM_RELEASE)
+                ss->release_result = V42_RELEASE_TIMEOUT;
             s->state = LAPM_IDLE;
             report_rx_status_change(ss, SIG_STATUS_LINK_DISCONNECTED);
             break;
@@ -1046,10 +1144,12 @@ static int tx_information_frame(v42_state_t *ss)
     int info_put_next;
 
     s = &ss->lapm;
-    if (s->far_busy  ||  ((s->vs - s->va) & 0x7F) >= s->tx_window_size_k)
+    if (s->state != LAPM_DATA || s->far_busy)
         return false;
     if (s->info_get != s->info_put)
         return true;
+    if (((s->tx_high - s->va) & 0x7F) >= s->tx_window_size_k)
+        return false;
     if ((info_put_next = s->info_put + 1) >= V42_INFO_FRAMES)
         info_put_next = 0;
     if (info_put_next == s->info_get  ||  info_put_next == s->info_acked)
@@ -1097,9 +1197,10 @@ static int reject_info(lapm_state_t *s)
     /* Reject all non-acked frames */
     if (s->state != LAPM_DATA)
         return 0;
-    n = (s->vs - s->va) & 0x7F;
+    n = (s->tx_high - s->va) & 0x7F;
     s->vs = s->va;
     s->info_get = s->info_acked;
+    memset(s->srej_tx_pending, 0, sizeof(s->srej_tx_pending));
     return n;
 }
 /*- End of function --------------------------------------------------------*/
@@ -1110,18 +1211,29 @@ static int ack_info(v42_state_t *ss, uint8_t nr)
     int n;
 
     s = &ss->lapm;
-    /* Check that NR is valid - i.e.  VA <= NR <= VS  &&  VS-VA <= k */
-    if (!((((nr - s->va) & 0x7F) + ((s->vs - nr) & 0x7F)) <= s->tx_window_size_k
-         &&
-         ((s->vs - s->va) & 0x7F) <= s->tx_window_size_k))
+    /* V.42 8.4.3.2 acknowledges frames already transmitted. REJ (8.4.4)
+       rewinds V(S) to the requested N(R), but an ACK for an original
+       transmission can already be in flight (e.g. after a duplicate
+       caused REJ and the original next frame then arrived). Keep the
+       original sent high-water until it is acknowledged. A frame merely
+       queued by iframe_get, but never passed to HDLC, is not ACKable.
+       This narrowly resolves the crossed REJ/ACK ambiguity in 8.5.2;
+       backward or genuinely future N(R) still initiates termination. */
+    unsigned advance = (nr - s->va) & 0x7F;
+    unsigned sent = (s->tx_high - s->va) & 0x7F;
+    unsigned cursor = (s->vs - s->va) & 0x7F;
+    unsigned queued = (s->info_put - s->info_acked + V42_INFO_FRAMES) % V42_INFO_FRAMES;
+    if (advance > sent || sent > s->tx_window_size_k
+        || cursor > sent || sent > queued)
     {
-        fprintf(stderr, "[V42] disconnect: invalid N(R)=%d with V(A)=%d V(S)=%d k=%d\n",
-                nr, s->va, s->vs, s->tx_window_size_k);
+        fprintf(stderr, "[V42] disconnect: invalid N(R)=%d with V(A)=%d V(S)=%d high=%d k=%d\n",
+                nr, s->va, s->vs, s->tx_high, s->tx_window_size_k);
         lapm_disconnect(ss);
         return -1;
     }
+    s->peer_data_seen = true;
     n = 0;
-    while (s->va != nr  &&  s->info_acked != s->info_get)
+    while (s->va != nr)
     {
         if (ss->stats.enabled_bits)
         {
@@ -1136,20 +1248,45 @@ static int ack_info(v42_state_t *ss, uint8_t nr)
         }
         if (++s->info_acked >= V42_INFO_FRAMES)
             s->info_acked = 0;
+        s->srej_tx_pending[s->va] = false;
         s->va = (s->va + 1) & 0x7F;
         n++;
     }
-    if (n > 0  &&  s->retry_count == 0)
+    if (advance > cursor)
+    {
+        /* The ACK overtook the rewind cursor: skip only the frames
+           which were actually acknowledged, including across 127 -> 0. */
+        s->info_get = s->info_acked;
+        s->vs = nr;
+    }
+    /* 8.4.3.2 Notes 1 and 2: don't stop T401 while a poll is
+       outstanding or the peer is busy. A busy peer may still send
+       I-frames which cumulatively ACK our own last I-frame. */
+    if (n > 0  &&  s->retry_count == 0  &&  !s->far_busy)
     {
         t401_stop_t403_start(ss);
-        /* 8.4.8 */
-        if (((s->vs - s->va) & 0x7F))
+        if (s->tx_high != s->va)
             t401_start(ss);
     }
     return n;
 }
 /*- End of function --------------------------------------------------------*/
 
+/* V.42 8.4.9.2: a fatal protocol violation does not start the
+   orderly DISC procedure. Notify the control function to drop the bearer. */
+static void terminate_connected_link(v42_state_t *ss, const char *reason)
+{
+    if (ss->lapm.state != LAPM_DATA)
+        return;
+    ss->lapm.state = LAPM_IDLE;
+    ss->lapm.configuring = false;
+    reset_lapm(ss);
+    t401_stop(ss);
+    report_link_disconnected(ss, reason);
+}
+
+/* Distinct from peer_ready_pending (an optional DTE go-ahead poll).
+   This evidence must survive modulo-128 sequence wrap and live XID. */
 static int valid_data_state(v42_state_t *ss)
 {
     lapm_state_t *s;
@@ -1161,16 +1298,18 @@ static int valid_data_state(v42_state_t *ss)
     case LAPM_IDLE:
         break;
     case LAPM_ESTABLISH:
+        /* V.42 8.3.2.1: an I/S frame can substitute for a lost UA.
+           Complete the ENTIRE establishment, including the transition
+           from SABME acknowledgement T401 to the idle timer T403. */
         reset_lapm(ss);
         s->state = LAPM_DATA;
+        t401_stop_t403_start(ss);
         report_rx_status_change(ss, SIG_STATUS_LINK_CONNECTED);
         return 1;
     case LAPM_DATA:
         return 1;
     case LAPM_RELEASE:
-        reset_lapm(ss);
-        s->state = LAPM_IDLE;
-        report_rx_status_change(ss, SIG_STATUS_LINK_DISCONNECTED);
+        /* V.42 8.7.1: ignore all I/S frames while awaiting UA/DM. */
         break;
     case LAPM_SIGNAL:
     case LAPM_SETPARM:
@@ -1201,6 +1340,79 @@ static void poll_peer_ready(v42_state_t *ss)
     s->retry_count = 1;
 }
 
+/* V.42 8.2.4.8.1: N(R) in s-SREJ is a requested sequence, NOT an ACK.
+   Do not move V(A), V(S), or the compression input cursor. */
+static void receive_single_srej(v42_state_t *ss, const uint8_t *frame)
+{
+    lapm_state_t *s = &ss->lapm;
+    unsigned ns = frame[2] >> 1;
+    if (!s->srej_enabled || (frame[2] & 1)
+        || ((ns - s->va) & 127) >= ((s->tx_high - s->va) & 127))
+    {
+        /* 8.4.5.1, 8.5.5: unnegotiated or invalid control. */
+        lapm_disconnect(ss);
+        return;
+    }
+    /* 8.4.6: an SREJ response also clears peer-receiver busy. An
+       outstanding poll still gates I-frame transmission in underflow. */
+    if (frame[0] == s->cmd_addr)
+        s->far_busy = false;
+    s->peer_data_seen = true;
+    ss->stats.srej_rx++;
+    s->srej_tx_pending[ns] = true;
+}
+
+/* 8.5.1: retain correct out-of-order information fields, and report each
+   missing sequence once. No data reaches the (stateful) decompressor
+   until all earlier frames are available. Window <= 15, ring size 16. */
+static void receive_selective_info(v42_state_t *ss, const uint8_t *frame, int len)
+{
+    lapm_state_t *s = &ss->lapm;
+    unsigned ns = frame[1] >> 1;
+    unsigned gap = (ns - s->vr) & 127;
+    if (gap >= s->rx_window_size_k)
+    {
+        /* A retransmitted already-accepted frame cannot occupy a slot. */
+        tx_supervisory_frame(s, s->rsp_addr, LAPM_S_RR, frame[2] & 1);
+        return;
+    }
+    if (s->rejected && gap)
+    {
+        /* Busy clearance uses the mandatory REJ recovery (8.4.7). */
+        if (frame[2] & 1)
+            tx_supervisory_frame(s, s->rsp_addr, LAPM_S_RR, 1);
+        return;
+    }
+    if (s->srej_rx_state[ns] != 3)
+    {
+        v42_frame_t *f = &s->srej_rx_buf[ns % V42_INFO_FRAMES];
+        memcpy(f->buf, frame + 3, len - 3);
+        f->len = len - 3;
+        s->srej_rx_state[ns] = 3;
+    }
+    for (unsigned i = 0; i < gap; i++)
+    {
+        unsigned missing = (s->vr + i) & 127;
+        if (!s->srej_rx_state[missing])
+            s->srej_rx_state[missing] = 1;
+    }
+    while (!s->local_busy && s->srej_rx_state[s->vr] == 3)
+    {
+        v42_frame_t *f = &s->srej_rx_buf[s->vr % V42_INFO_FRAMES];
+        s->srej_rx_state[s->vr] = 0;
+        s->vr = (s->vr + 1) & 127;
+        s->rejected = false;
+        if (s->recent_rx < s->rx_window_size_k)
+            s->recent_rx++;
+        confirm_peer_ready(ss);
+        ss->stats.iframes_rx++;
+        ss->stats.octets_rx += f->len;
+        /* Advance V(R) before the callback: it may raise local busy. */
+        s->iframe_put(s->iframe_put_user_data, f->buf, f->len);
+    }
+    tx_information_rr_rnr_response(ss, frame, len);
+}
+
 static void receive_information_frame(v42_state_t *ss, const uint8_t *frame, int len)
 {
     lapm_state_t *s;
@@ -1218,10 +1430,15 @@ static void receive_information_frame(v42_state_t *ss, const uint8_t *frame, int
         /* 8.4.7: discarded after updating V(A); P=1 is answered RNR F=1.
            A frame in sequence that is discarded here is an N(S) gap the
            clearance has to report, or the peer only resends it on T401. */
-        if ((frame[1] >> 1) == s->vr)
+        if ((frame[1] >> 1) == s->vr || s->srej_enabled)
             s->busy_discarded = true;
         if ((frame[2] & 0x1))
             tx_supervisory_frame(s, s->rsp_addr, LAPM_S_RNR, 1);
+        return;
+    }
+    if (s->srej_enabled)
+    {
+        receive_selective_info(ss, frame, len);
         return;
     }
     /* NS sequence error */
@@ -1232,6 +1449,17 @@ static void receive_information_frame(v42_state_t *ss, const uint8_t *frame, int
            again. Compare offsets from V(R) across the 127 -> 0 wrap.
            Increasing offsets alone are still the original burst. */
         unsigned gap = ((frame[1] >> 1) - s->vr) & 0x7F;
+        /* Non-standard compatibility mode, deliberately opt-in (8.5.1).
+           Never bypass N(R) validation or local busy handling above.
+           Only recognise sequences actually accepted on this link, within
+           the recent receive window. Do not disturb an active REJ. */
+        if (ss->duplicate_rr_compat && !s->rejected
+            && ((s->vr - (frame[1] >> 1)) & 0x7F) <= s->recent_rx
+            && ((s->vr - (frame[1] >> 1)) & 0x7F) <= s->rx_window_size_k)
+        {
+            tx_supervisory_frame(s, s->rsp_addr, LAPM_S_RR, frame[2] & 1);
+            return;
+        }
         if (!s->rejected || (gap <= s->reject_gap && s->reject_gap < s->rx_window_size_k))
         {
             tx_supervisory_frame(s, s->rsp_addr, LAPM_S_REJ, (frame[2] & 0x1));
@@ -1256,6 +1484,8 @@ static void receive_information_frame(v42_state_t *ss, const uint8_t *frame, int
     ss->stats.octets_rx += len - 3;
     /* Increment vr */
     s->vr = (s->vr + 1) & 0x7F;
+    if (s->recent_rx < s->rx_window_size_k)
+        s->recent_rx++;
     tx_information_rr_rnr_response(ss, frame, len);
 }
 /*- End of function --------------------------------------------------------*/
@@ -1270,13 +1500,15 @@ static void rx_supervisory_cmd_frame(v42_state_t *ss, const uint8_t *frame, int 
     {
     case LAPM_S_RR:
         s->far_busy = false;
-        ack_info(ss, frame[2] >> 1);
+        if (ack_info(ss, frame[2] >> 1) < 0)
+            return;
         /* If p = 1 may be used for status checking? */
         tx_information_rr_rnr_response(ss, frame, len);
         break;
     case LAPM_S_RNR:
         s->far_busy = true;
-        ack_info(ss, frame[2] >> 1);
+        if (ack_info(ss, frame[2] >> 1) < 0)
+            return;
         /* V.42 8.4.6: on an RNR, "restart timer T401", and on its expiry
            poll the busy peer.  Without this an RNR that acknowledged
            everything outstanding left only T403 running, so a peer that
@@ -1291,7 +1523,8 @@ static void rx_supervisory_cmd_frame(v42_state_t *ss, const uint8_t *frame, int 
     case LAPM_S_REJ:
         ss->stats.rej_rx++;
         s->far_busy = false;
-        ack_info(ss, frame[2] >> 1);
+        if (ack_info(ss, frame[2] >> 1) < 0)
+            return;
         if (s->retry_count == 0)
         {
             t401_stop_t403_start(ss);
@@ -1300,7 +1533,7 @@ static void rx_supervisory_cmd_frame(v42_state_t *ss, const uint8_t *frame, int 
         tx_information_rr_rnr_response(ss, frame, len);
         break;
     case LAPM_S_SREJ:
-        /* TODO: */
+        receive_single_srej(ss, frame);
         return;
     default:
         return;
@@ -1313,14 +1546,16 @@ static void rx_supervisory_rsp_frame(v42_state_t *ss, const uint8_t *frame, int 
     lapm_state_t *s;
 
     s = &ss->lapm;
-    if (s->retry_count == 0  &&  (frame[2] & 0x1))
+    if (s->retry_count == 0  &&  (frame[2] & 0x1)
+        && (frame[1] & 0x0C) != LAPM_S_SREJ)
         return;
     /* Ack I frames <= NR - 1 */
     switch (frame[1] & 0x0C)
     {
     case LAPM_S_RR:
         s->far_busy = false;
-        ack_info(ss, frame[2] >> 1);
+        if (ack_info(ss, frame[2] >> 1) < 0)
+            return;
         if (s->retry_count  &&  (frame[2] & 0x1))
         {
             reject_info(s);
@@ -1329,7 +1564,8 @@ static void rx_supervisory_rsp_frame(v42_state_t *ss, const uint8_t *frame, int 
         break;
     case LAPM_S_RNR:
         s->far_busy = true;
-        ack_info(ss, frame[2] >> 1);
+        if (ack_info(ss, frame[2] >> 1) < 0)
+            return;
         if (s->retry_count  &&  (frame[2] & 0x1))
         {
             reject_info(s);
@@ -1341,7 +1577,8 @@ static void rx_supervisory_rsp_frame(v42_state_t *ss, const uint8_t *frame, int 
     case LAPM_S_REJ:
         ss->stats.rej_rx++;
         s->far_busy = false;
-        ack_info(ss, frame[2] >> 1);
+        if (ack_info(ss, frame[2] >> 1) < 0)
+            return;
         if (s->retry_count == 0  ||  (frame[2] & 0x1))
         {
             reject_info(s);
@@ -1349,7 +1586,7 @@ static void rx_supervisory_rsp_frame(v42_state_t *ss, const uint8_t *frame, int 
         }
         break;
     case LAPM_S_SREJ:
-        /* TODO: */
+        receive_single_srej(ss, frame);
         return;
     default:
         return;
@@ -1367,6 +1604,21 @@ static int rx_unnumbered_cmd_frame(v42_state_t *ss, const uint8_t *frame, int le
     switch (frame[1] & 0xEC)
     {
     case LAPM_U_SABME:
+        /* 8.4.9.1: only an answering entity awaiting the peer's initial
+           acceptance may repeat UA after a lost UA. Once I/S proves
+           acceptance, SABME must terminate rather than silently reset
+           the sequence numbers and compression session. */
+        if (s->state == LAPM_DATA && (ss->calling_party || s->peer_data_seen))
+        {
+            terminate_connected_link(ss, "unexpected connected SABME (8.4.9.1)");
+            break;
+        }
+        if (s->state == LAPM_RELEASE)
+        {
+            /* 8.9.2: crossed SABME/DISC does not cancel our release. */
+            tx_unnumbered_frame(s, s->rsp_addr, LAPM_U_DM | (frame[1] & 0x10), NULL, 0);
+            break;
+        }
         /* Discard un-acked I frames. Reset vs, vr, and va. Clear exceptions */
         reset_lapm(ss);
         /* Going to connected state */
@@ -1394,6 +1646,12 @@ static int rx_unnumbered_cmd_frame(v42_state_t *ss, const uint8_t *frame, int le
         /* TODO: */
         break;
     case LAPM_U_DISC:
+        /* 8.9.2: a crossed DISC/SABME also receives DM. */
+        if (s->state == LAPM_ESTABLISH)
+        {
+            tx_unnumbered_frame(s, s->rsp_addr, LAPM_U_DM | (frame[1] & 0x10), NULL, 0);
+            break;
+        }
         /* Respond UA (or DM) */
         if (s->state == LAPM_IDLE)
         {
@@ -1406,8 +1664,9 @@ static int rx_unnumbered_cmd_frame(v42_state_t *ss, const uint8_t *frame, int le
             reset_lapm(ss);
             tx_unnumbered_frame(s, s->rsp_addr, LAPM_U_UA | (frame[1] & 0x10), NULL, 0);
             t401_stop(ss);
-            /* TODO: notify CF */
-            report_link_disconnected(ss, "peer sent DISC (8.5.4)");
+            /* V.42 8.7.2: do not let the control function remove the
+               bearer while UA is still queued or being serialized. */
+            ss->release_ua_stage = 1;
         }
         break;
     case LAPM_U_XID:
@@ -1441,17 +1700,20 @@ static int rx_unnumbered_rsp_frame(v42_state_t *ss, const uint8_t *frame, int le
                connected without establishing anything: the control function
                went online over a LAPM entity still in the disconnected state,
                which discarded every I frame it was then given. */
-            if (!(frame[1] & 0x10)  &&  !s->configuring)
+            if (!(frame[1] & 0x10)  &&  !s->configuring
+                && !ss->release_ua_stage && !ss->release_ua_tail_bits)
                 lapm_connect(ss);
             break;
         case LAPM_ESTABLISH:
         case LAPM_RELEASE:
             if ((frame[1] & 0x10))
             {
+                bool releasing = s->state == LAPM_RELEASE;
                 s->state = LAPM_IDLE;
                 reset_lapm(ss);
                 t401_stop(ss);
-                /* TODO: notify CF */
+                if (releasing)
+                    ss->release_result = V42_RELEASE_CONFIRMED;
                 report_link_disconnected(ss, "peer DM answering our SABME/DISC");
             }
             break;
@@ -1477,6 +1739,10 @@ static int rx_unnumbered_rsp_frame(v42_state_t *ss, const uint8_t *frame, int le
         switch (s->state)
         {
         case LAPM_ESTABLISH:
+            /* V.42 8.3.2.1/8.3.2.2: our SABME has P=1; only
+               UA(F=1) confirms it. Leave T401 running on UA(F=0). */
+            if (!(frame[1] & 0x10))
+                break;
             s->state = LAPM_DATA;
             reset_lapm(ss);
             /* §8.3.2.1 completes LAPM establishment at UA. On an
@@ -1491,10 +1757,14 @@ static int rx_unnumbered_rsp_frame(v42_state_t *ss, const uint8_t *frame, int le
             }
             break;
         case LAPM_RELEASE:
+            /* V.42 8.7.2: only F=1 completes our DISC. */
+            if (!(frame[1] & 0x10))
+                break;
             s->state = LAPM_IDLE;
             reset_lapm(ss);
             t401_stop(ss);
-            report_rx_status_change(ss, SIG_STATUS_LINK_DISCONNECTED);
+            ss->release_result = V42_RELEASE_CONFIRMED;
+            report_link_disconnected(ss, "UA confirms DISC (8.7.2)");
             break;
         default:
             /* Unsolicited UA */
@@ -1552,7 +1822,7 @@ static int rx_unnumbered_rsp_frame(v42_state_t *ss, const uint8_t *frame, int le
         }
         break;
     default:
-        break;
+        return -1;
     }
     return 0;
 }
@@ -1609,10 +1879,10 @@ static void lapm_frame_log(const v42_state_t *ss, const char *dir, const uint8_t
         if (iframes < 0)
             iframes = (atoi(getenv("V42_FRAME_LOG")) >= 2);
         if (iframes)
-            fprintf(stderr, "[V42] t=%.3f %s I ns=%d nr=%d p=%d len=%d state=%d vs=%d vr=%d va=%d retry=%d\n",
+            fprintf(stderr, "[V42] t=%.3f %s I ns=%d nr=%d p=%d len=%d state=%d vs=%d vr=%d va=%d retry=%d high=%d\n",
                     stats_ms((v42_state_t *) ss, ss->stats.tx_bits)/1000.0, dir,
                     frame[1] >> 1, frame[2] >> 1, frame[2] & 1, len,
-                    ss->lapm.state, ss->lapm.vs, ss->lapm.vr, ss->lapm.va, ss->lapm.retry_count);
+                    ss->lapm.state, ss->lapm.vs, ss->lapm.vr, ss->lapm.va, ss->lapm.retry_count, ss->lapm.tx_high);
         return;
     }
     if ((frame[1] & 0x03) == LAPM_FRAMETYPE_S)
@@ -1642,11 +1912,11 @@ static void lapm_frame_log(const v42_state_t *ss, const char *dir, const uint8_t
         default: name = "?"; break;
         }
     }
-    fprintf(stderr, "[V42] t=%.3f %s %s %-5s addr=%02x %s ctrl=%02x ctrl2=%02x len=%d state=%d vs=%d vr=%d va=%d\n",
+    fprintf(stderr, "[V42] t=%.3f %s %s %-5s addr=%02x %s ctrl=%02x ctrl2=%02x len=%d state=%d vs=%d vr=%d va=%d high=%d\n",
             stats_ms((v42_state_t *) ss, ss->stats.tx_bits)/1000.0, dir, kind, name, frame[0],
             (frame[0] == ss->lapm.cmd_addr) ? "(our cmd/their rsp)" : "(their cmd/our rsp)",
             frame[1], (len > 2) ? frame[2] : 0, len,
-            ss->lapm.state, ss->lapm.vs, ss->lapm.vr, ss->lapm.va);
+            ss->lapm.state, ss->lapm.vs, ss->lapm.vr, ss->lapm.va, ss->lapm.tx_high);
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -1660,6 +1930,20 @@ static void lapm_hdlc_underflow(void *user_data)
     ss = (v42_state_t *) user_data;
     s = &ss->lapm;
     st = &ss->stats;
+    if (s->hdlc_tx.crc_bytes != s->fcs_bytes)
+    {
+        /* Underflow runs only at a frame boundary; never change CRC
+           width or seed while an XID is still being serialized. */
+        s->hdlc_tx.crc_bytes = s->fcs_bytes;
+        s->hdlc_tx.crc = s->fcs_bytes == 4 ? 0xFFFFFFFF : 0xFFFF;
+    }
+    if (ss->release_ua_stage == 2)
+    {
+        /* HDLC underflow occurs as the final FCS octet is packed, before
+           all closing flag bits leave hdlc_tx_get_bit. Allow three octets. */
+        ss->release_ua_stage = 0;
+        ss->release_ua_tail_bits = 24;
+    }
     if (s->ctrl_get != s->ctrl_put)
     {
         /* Send control frame */
@@ -1667,13 +1951,61 @@ static void lapm_hdlc_underflow(void *user_data)
         if (++s->ctrl_get >= V42_CTRL_FRAMES)
             s->ctrl_get = 0;
         lapm_frame_log(ss, "tx", f->buf, f->len);
+        if (ss->release_ua_stage == 1 && f->len == 2
+            && (f->buf[1] & 0xEC) == LAPM_U_UA)
+            ss->release_ua_stage = 2;
         /* Opening flag + frame + FCS, ignoring bit stuffing */
-        st->bits_ctrl += 8*(f->len + 3);
+        st->bits_ctrl += 8*(f->len + 1 + s->fcs_bytes);
         if (f->len == 3  &&  (f->buf[1] & 0x0F) == (LAPM_FRAMETYPE_S | LAPM_S_RR))
             st->rr_tx++;
     }
     else
     {
+        if (s->srej_enabled && s->state == LAPM_DATA && !s->configuring)
+        {
+            if (!s->local_busy)
+            {
+                for (unsigned i = 0; i < s->rx_window_size_k; i++)
+                {
+                    unsigned ns = (s->vr + i) & 127;
+                    if (s->srej_rx_state[ns] == 1)
+                    {
+                        uint8_t request[3] = {s->rsp_addr, LAPM_FRAMETYPE_S | LAPM_S_SREJ, ns << 1};
+                        s->srej_rx_state[ns] = 2;
+                        st->bits_ctrl += 8*(4 + s->fcs_bytes);
+                        st->srej_tx++;
+                        lapm_frame_log(ss, "tx", request, 3);
+                        hdlc_tx_frame(&s->hdlc_tx, request, 3);
+                        return;
+                    }
+                }
+            }
+            if (!s->far_busy && !s->retry_count && !s->peer_ready_pending)
+            {
+                unsigned outstanding = (s->tx_high - s->va) & 127;
+                for (unsigned i = 0; i < outstanding; i++)
+                {
+                    unsigned ns = (s->va + i) & 127;
+                    if (!s->srej_tx_pending[ns]) continue;
+                    s->srej_tx_pending[ns] = false;
+                    f = &s->info_buf[(s->info_acked + i) % V42_INFO_FRAMES];
+                    f->buf[0] = s->cmd_addr;
+                    f->buf[1] = ns << 1;
+                    f->buf[2] = s->vr << 1;
+                    st->sent_at[ns] = st->tx_bits;
+                    st->iframes_tx++;
+                    st->retransmit++;
+                    st->selective_retransmit++;
+                    st->octets_tx += f->len - 3;
+                    st->bits_iframe += 8*(f->len + 1 + s->fcs_bytes);
+                    if (!ss->bit_timer || ss->bit_timer_func != t401_expired)
+                        t401_start(ss);
+                    lapm_frame_log(ss, "tx", f->buf, f->len);
+                    hdlc_tx_frame(&s->hdlc_tx, f->buf, f->len);
+                    return;
+                }
+            }
+        }
         /* V.42 8.4.8/8.5.3: no new I-frames in the timer-recovery condition
            (retry_count > 0, a poll outstanding).  The F=1 response sets V(S)
            to its N(R), so an I-frame sent after the poll would be rewound
@@ -1709,14 +2041,14 @@ static void lapm_hdlc_underflow(void *user_data)
         st->sent_at[s->vs] = st->tx_bits;
         st->iframes_tx++;
         st->octets_tx += f->len - 3;
-        st->bits_iframe += 8*(f->len + 3);
-        if (((st->next_new - s->vs) & 0x7F) != 0  &&  ((st->next_new - s->vs) & 0x7F) < 64)
+        st->bits_iframe += 8*(f->len + 1 + s->fcs_bytes);
+        if (s->vs != s->tx_high)
             st->retransmit++;
         else
-            st->next_new = (s->vs + 1) & 0x7F;
+            s->tx_high = (s->vs + 1) & 0x7F;
         s->vs = (s->vs + 1) & 0x7F;
-        if (((s->vs - s->va) & 0x7F) > st->outstanding_max)
-            st->outstanding_max = (s->vs - s->va) & 0x7F;
+        if (((s->tx_high - s->va) & 0x7F) > st->outstanding_max)
+            st->outstanding_max = (s->tx_high - s->va) & 0x7F;
         /* V.42 8.4.1: transmitting an I-frame starts T401 if it is not
            already running -- and T403, the idle timer, is not T401.  This
            tested only for no timer at all, so an I-frame sent while T403 ran
@@ -1763,8 +2095,29 @@ SPAN_DECLARE(void) lapm_receive(void *user_data, const uint8_t *frame, int len, 
         return;
     if ((frame[1] & LAPM_FRAMETYPE_MASK) != LAPM_FRAMETYPE_U  &&  len < 3)
         return;
-    if ((frame[1] & LAPM_FRAMETYPE_MASK) == LAPM_FRAMETYPE_S  &&  len != 3)
+    if ((frame[1] & LAPM_FRAMETYPE_MASK) == LAPM_FRAMETYPE_S
+        && ((frame[1] & 0xF0) || len != 3))
+    {
+        /* Table 8 and 8.5.5: a CRC-valid frame with undefined control
+           or incorrect S length is not an invalid-FCS/short frame. */
+        terminate_connected_link(ss, "undefined or wrong-length S frame (8.5.5)");
         return;
+    }
+    if (s->hdlc_rx.dual_crc)
+    {
+        /* Before selection, the only legal 32-bit establishment frame
+           is SABME. Other XIDs still use the original 16-bit width. */
+        if (len == 2 && frame[0] == s->rsp_addr
+            && (frame[1] & 0xEC) == LAPM_U_SABME
+            && (frame[1] & LAPM_FRAMETYPE_MASK) == LAPM_FRAMETYPE_U)
+        {
+            s->fcs_bytes = s->hdlc_rx.frame_crc_bytes == 4 ? 4 : 2;
+            s->hdlc_rx.crc_bytes = s->fcs_bytes;
+            s->hdlc_rx.dual_crc = false;
+        }
+        else if (s->hdlc_rx.frame_crc_bytes == 4)
+            return;
+    }
     lapm_frame_log(ss, "rx", frame, len);
 
     switch ((frame[1] & LAPM_FRAMETYPE_MASK))
@@ -1782,11 +2135,21 @@ SPAN_DECLARE(void) lapm_receive(void *user_data, const uint8_t *frame, int len, 
             rx_supervisory_rsp_frame(ss, frame, len);
         break;
     case LAPM_FRAMETYPE_U:
-        if (frame[0] == s->rsp_addr)
-            rx_unnumbered_cmd_frame(ss, frame, len);
-        else
-            rx_unnumbered_rsp_frame(ss, frame, len);
+    {
+        int control = frame[1] & 0xEC;
+        if (len != 2 && (control == LAPM_U_SABME || control == LAPM_U_DISC
+                         || control == LAPM_U_DM || control == LAPM_U_UA))
+        {
+            terminate_connected_link(ss, "wrong-length U frame (8.5.5)");
+            break;
+        }
+        int result = frame[0] == s->rsp_addr
+                   ? rx_unnumbered_cmd_frame(ss, frame, len)
+                   : rx_unnumbered_rsp_frame(ss, frame, len);
+        if (result < 0)
+            terminate_connected_link(ss, "undefined U control (8.5.5)");
         break;
+    }
     }
 }
 /*- End of function --------------------------------------------------------*/
@@ -1803,6 +2166,11 @@ static int lapm_connect(v42_state_t *ss)
     //transmit_xid(s, s->cmd_addr);
 
     reset_lapm(ss);
+    /* 8.10.2: XID itself used 16-bit FCS. The originator selects
+       the negotiated extended width on its SABME and expects UA in it. */
+    s->fcs_bytes = ss->negotiated.valid && ss->negotiated.extended_fcs ? 4 : 2;
+    s->hdlc_rx.crc_bytes = s->fcs_bytes;
+    s->hdlc_rx.dual_crc = false;
     /* Connect */
     s->state = LAPM_ESTABLISH;
     tx_unnumbered_frame(s, s->cmd_addr, LAPM_U_SABME | LAPM_U_PF, NULL, 0);
@@ -1848,15 +2216,23 @@ static void reset_lapm(v42_state_t *ss)
 
     s = &ss->lapm;
     /* Reset the LAP.M state */
+    ss->release_result = V42_RELEASE_NONE;
+    ss->release_ua_stage = ss->release_ua_tail_bits = 0;
     s->local_busy = false;
     s->far_busy = false;
     s->busy_discarded = false;
     s->rejected = false;
     s->reject_gap = 0;
     s->peer_ready_pending = false;
+    s->peer_data_seen = false;
     s->vs = 0;
+    s->tx_high = 0;
     s->va = 0;
     s->vr = 0;
+    s->recent_rx = 0;
+    s->srej_enabled = ss->negotiated.valid && ss->negotiated.single_srej;
+    memset(s->srej_rx_state, 0, sizeof(s->srej_rx_state));
+    memset(s->srej_tx_pending, 0, sizeof(s->srej_tx_pending));
     /* Discard any info frames still queued for transmission */
     s->info_put = 0;
     s->info_acked = 0;
@@ -1890,11 +2266,30 @@ static void reset_lapm(v42_state_t *ss)
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(v42_release_result_t) v42_get_release_result(const v42_state_t *s)
+{
+    return s ? s->release_result : V42_RELEASE_NONE;
+}
+
+SPAN_DECLARE(bool) v42_tx_drained(const v42_state_t *s)
+{
+    return s && s->lapm.state == LAPM_DATA
+           && s->lapm.info_acked == s->lapm.info_put;
+}
+
 SPAN_DECLARE(void) v42_stop(v42_state_t *ss)
 {
     lapm_state_t *s;
 
     s = &ss->lapm;
+    if (s->state == LAPM_RELEASE)
+        return;
+    /* 8.7.1: DISC supersedes queued controls and I-frame requests.
+       A frame already being serialized completes before DISC. */
+    s->configuring = false;
+    s->ctrl_get = s->ctrl_put;
+    s->info_get = s->info_put = s->info_acked;
+    ss->release_result = V42_RELEASE_NONE;
     ss->bit_timer = 0;
     s->packer_process = NULL;
     lapm_disconnect(ss);
@@ -2178,6 +2573,11 @@ SPAN_DECLARE(int) v42_tx_bit(void *user_data)
     else
         bit = hdlc_tx_get_bit(&s->lapm.hdlc_tx);
     /*endif*/
+    if (s->release_ua_tail_bits && --s->release_ua_tail_bits == 0)
+    {
+        s->release_result = V42_RELEASE_REMOTE;
+        report_link_disconnected(s, "peer DISC answered with UA (8.7.2)");
+    }
     return bit;
 }
 /*- End of function --------------------------------------------------------*/
@@ -2192,6 +2592,32 @@ SPAN_DECLARE(void) v42_suspend(v42_state_t *s)
                           ?  (int) (((int64_t) s->bit_timer*1000)/s->tx_bit_rate)
                           :  0;
     span_log(&s->logging, SPAN_LOG_FLOW, "Suspended (V.92 9.10.3), timer %d ms left\n", s->suspended_timer_ms);
+}
+/*- End of function --------------------------------------------------------*/
+
+/* I-frames are outstanding and an interruption of the line may have cut them,
+   or their acknowledgements, off.  Checkpoint now, exactly as T401 expiry does
+   (V.42 8.4.8), rather than wait for it.  A poll already outstanding is left
+   to its own timer. */
+static void checkpoint_outstanding(v42_state_t *s)
+{
+    lapm_state_t *l;
+
+    l = &s->lapm;
+    if (l->state == LAPM_DATA  &&  !l->configuring  &&  l->retry_count == 0  &&  l->tx_high != l->va)
+    {
+        tx_supervisory_frame(l, l->cmd_addr, (l->local_busy)  ?  LAPM_S_RNR  :  LAPM_S_RR, 1);
+        s->bit_timer = t401_bits(s);
+        s->bit_timer_func = t401_expired;
+        l->retry_count = 1;
+    }
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(void) v42_line_restored(v42_state_t *s)
+{
+    if (s != NULL  &&  !s->suspended)
+        checkpoint_outstanding(s);
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2218,15 +2644,7 @@ SPAN_DECLARE(void) v42_resume(v42_state_t *s, int bit_rate)
         if (s->bit_timer < 1)
             s->bit_timer = 1;
     }
-    if (l->state == LAPM_DATA  &&  !l->configuring  &&  l->retry_count == 0  &&  l->vs != l->va)
-    {
-        /* An I-frame, or its acknowledgement, may have been the frame cut
-           off.  Checkpoint now, exactly as T403 expiry does (V.42 8.4.8). */
-        tx_supervisory_frame(l, l->cmd_addr, (l->local_busy)  ?  LAPM_S_RNR  :  LAPM_S_RR, 1);
-        s->bit_timer = t401_bits(s);
-        s->bit_timer_func = t401_expired;
-        l->retry_count = 1;
-    }
+    checkpoint_outstanding(s);
     span_log(&s->logging, SPAN_LOG_FLOW, "Resumed (V.92 9.10.3) at %d bit/s\n", s->tx_bit_rate);
 }
 /*- End of function --------------------------------------------------------*/
@@ -2282,6 +2700,12 @@ SPAN_DECLARE(int) v42_set_xid_optional_functions_octets(v42_state_t *s, int octe
         return -1;
     s->config.xid_optional_functions_octets = octets;
     return 0;
+}
+
+SPAN_DECLARE(void) v42_set_duplicate_rr_compat(v42_state_t *s, bool enabled)
+{
+    if (s)
+        s->duplicate_rr_compat = enabled;
 }
 
 SPAN_DECLARE(int) v42_set_link_parameters(v42_state_t *s, int tx_k, int rx_k,
@@ -2379,6 +2803,12 @@ SPAN_DECLARE(bool) v42_set_local_busy_status(v42_state_t *s, bool busy)
            sequence error (here, a frame discarded while busy) has not been
            reported.  Without it the peer stayed in its peer-busy condition
            until it next polled, ~T401 per busy spell. */
+        if (l->srej_enabled)
+        {
+            for (unsigned i = 0; i < 128; i++)
+                if (l->srej_rx_state[i]) l->busy_discarded = true;
+            memset(l->srej_rx_state, 0, sizeof(l->srej_rx_state));
+        }
         if (l->busy_discarded  &&  !l->rejected)
             s->stats.rej_tx++;
         tx_supervisory_frame(l, l->rsp_addr, (l->busy_discarded  &&  !l->rejected)  ?  LAPM_S_REJ  :  LAPM_S_RR, 0);
@@ -2389,6 +2819,16 @@ SPAN_DECLARE(bool) v42_set_local_busy_status(v42_state_t *s, bool busy)
     return previous_busy;
 }
 /*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(void) v42_set_single_srej(v42_state_t *s, bool enabled)
+{
+    if (s) s->srej_offer = enabled;
+}
+
+SPAN_DECLARE(void) v42_set_extended_fcs(v42_state_t *s, bool enabled)
+{
+    if (s) s->extended_fcs_offer = enabled;
+}
 
 SPAN_DECLARE(bool) v42_get_far_busy_status(v42_state_t *s)
 {
@@ -2416,11 +2856,14 @@ SPAN_DECLARE(void) v42_require_peer_confirmation(v42_state_t *s)
 
 SPAN_DECLARE(void) v42_restart(v42_state_t *s)
 {
+    s->release_result = V42_RELEASE_NONE;
+    s->release_ua_stage = s->release_ua_tail_bits = 0;
     s->lapm.xid_optional_functions_octets = s->config.xid_optional_functions_octets
                                            ? s->config.xid_optional_functions_octets : 3;
     memset(&s->negotiated, 0, sizeof(s->negotiated));
     s->suspended = false;
     s->suspended_timer_active = false;
+    s->lapm.fcs_bytes = 2;
     hdlc_tx_init(&s->lapm.hdlc_tx, false, 1, true, lapm_hdlc_underflow, s);
     hdlc_rx_init(&s->lapm.hdlc_rx, false, false, 1, lapm_receive, s);
 
@@ -2483,6 +2926,7 @@ SPAN_DECLARE(v42_state_t *) v42_init(v42_state_t *ss,
     s->iframe_put_user_data = user_data;
 
     s->state = (ss->detect)  ?  LAPM_DETECT  :  LAPM_IDLE;
+    s->fcs_bytes = 2;
     s->local_busy = false;
     s->far_busy = false;
 

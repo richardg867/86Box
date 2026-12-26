@@ -261,6 +261,13 @@ static void ds_v42_status(void *user_data, int status)
     case V42_STATUS_DETECTION_SUCCEEDED:
         event = DS_LINK_DETECTED;
         break;
+    case V42_STATUS_XID_UPDATED:
+        /* L-SETPARM on an established link is not C-INIT. The compressed
+           stream, partial encoder output and dictionaries remain live.
+           Do not re-emit the initial DS_LINK_XID_NEGOTIATED event: its
+           consumers enforce the DTE's connection-establishment policy. */
+        report = false;
+        break;
     case V42_STATUS_XID_NEGOTIATED:
     {
         v42_negotiated_parameters_t p;
@@ -271,6 +278,10 @@ static void ds_v42_status(void *user_data, int status)
             ds_compression_error(s);
             return;
         }
+        if (p.extended_fcs)
+            fprintf(stderr, "[V42] XID agreed extended FCS (V.42 8.10.2)\n");
+        if (p.single_srej)
+            fprintf(stderr, "[V42] XID agreed single-SREJ (V.42 clause 10)\n");
         if (p.v44_valid && p.v44.directions)
         {
             if (p.v44.directions & 1)
@@ -293,7 +304,7 @@ static void ds_v42_status(void *user_data, int status)
         {
             /* Annex A P0 bit 0 means initiator->responder. SpanDSP's codec
                API uses bit 1 for local encoding and bit 0 for decoding. */
-            int local_p0 = s->calling_party
+            int local_p0 = p.v42bis_initiator_local
                            ? ((p.compression_p0 & 1) << 1) | ((p.compression_p0 & 2) >> 1)
                            : p.compression_p0;
             s->v42bis = v42bis_init(NULL, local_p0, p.compression_p1, p.compression_p2,
@@ -463,6 +474,15 @@ int ds_init_v42_ex(data_stack_t *s,
         return -1;
     v42_set_status_callback(s->v42, ds_v42_status, s);
     v42_set_n400(s->v42, ds_v42_n400());
+    {
+        const char *compat = getenv("ME_V42_DUPLICATE_RR");
+        v42_set_duplicate_rr_compat(s->v42, compat && strcmp(compat, "1") == 0);
+        /* V.42 clause 10: opt-in single-frame selective retransmission. */
+        const char *srej = getenv("ME_V42_SREJ");
+        v42_set_single_srej(s->v42, srej && strcmp(srej, "1") == 0);
+        const char *fcs32 = getenv("ME_V42_FCS32");
+        v42_set_extended_fcs(s->v42, fcs32 && strcmp(fcs32, "1") == 0);
+    }
     if (v42_set_compression(s->v42, p0, p1, p2) != 0
         || v42_set_bit_rate(s->v42, line_bit_rate) != 0) {
         v42_free(s->v42);
@@ -501,6 +521,15 @@ int ds_init_v44(data_stack_t *s, bool calling_party, bool detect, int line_bit_r
         return -1;
     v42_set_status_callback(s->v42, ds_v42_status, s);
     v42_set_n400(s->v42, ds_v42_n400());
+    {
+        const char *compat = getenv("ME_V42_DUPLICATE_RR");
+        v42_set_duplicate_rr_compat(s->v42, compat && strcmp(compat, "1") == 0);
+        /* V.42 clause 10: opt-in single-frame selective retransmission. */
+        const char *srej = getenv("ME_V42_SREJ");
+        v42_set_single_srej(s->v42, srej && strcmp(srej, "1") == 0);
+        const char *fcs32 = getenv("ME_V42_FCS32");
+        v42_set_extended_fcs(s->v42, fcs32 && strcmp(fcs32, "1") == 0);
+    }
     if (v42_set_v44(s->v42, parameters ? parameters : &defaults) != 0
         || v42_set_bit_rate(s->v42, line_bit_rate) != 0)
     {
@@ -760,6 +789,15 @@ bool ds_link_is_ready(const data_stack_t *s)
                  || s->link_ready);
 }
 
+bool ds_lapm_tx_drained(const data_stack_t *s)
+{
+    return s && s->framing == DS_FRAMING_V42 && s->link_ready
+        && !s->suspended && !s->compression_failed
+        && !s->compressed_tx_unflushed
+        && s->compressed_tx_pos == s->compressed_tx_len
+        && v42_tx_drained(s->v42);
+}
+
 void ds_stop_link(data_stack_t *s)
 {
     if (s && s->v42)
@@ -811,6 +849,14 @@ void ds_set_line_bit_rate(data_stack_t *s, int line_bit_rate)
         mnp_set_bit_rate(s->mnp, line_bit_rate);
 }
 
+/* ME_V42_RESTORE_POLL: 0 leaves frames lost in a renegotiation or retrain to T401 (V.42 8.4.8). */
+static bool ds_restore_poll_enabled(void)
+{
+    const char *v = getenv("ME_V42_RESTORE_POLL");
+
+    return !(v && *v == '0');
+}
+
 void ds_line_restored(data_stack_t *s, int line_bit_rate)
 {
     if (!s)
@@ -818,6 +864,8 @@ void ds_line_restored(data_stack_t *s, int line_bit_rate)
     ds_set_line_bit_rate(s, line_bit_rate);
     if (s->mnp  &&  s->framing == DS_FRAMING_MNP)
         mnp_line_restored(s->mnp);
+    if (s->v42  &&  ds_restore_poll_enabled())
+        v42_line_restored(s->v42);
 }
 
 bool ds_link_is_suspended(const data_stack_t *s)

@@ -538,3 +538,15 @@ v90m_dtmf_active(v90m_dtmf_t *dtmf)
         return 0;
     return dtmf_rx_status(dtmf->rx);
 }
+
+int
+di_queued_data(void)
+{
+    return 0;
+}
+
+bool
+di_local_hangup_requested(void)
+{
+    return false;
+}

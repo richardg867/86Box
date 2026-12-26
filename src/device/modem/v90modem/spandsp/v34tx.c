@@ -14232,6 +14232,12 @@ SPAN_DECLARE(int) v34_free(v34_state_t *s)
         s->rx.v90_t3_cma_tx = NULL;
     }
     /*endif*/
+    if (s->rx.v90_t3_cma_bg_tx)
+    {
+        v34_free((v34_state_t *) s->rx.v90_t3_cma_bg_tx);
+        s->rx.v90_t3_cma_bg_tx = NULL;
+    }
+    /*endif*/
     span_free(s);
     return 0;
 }

@@ -226,6 +226,9 @@ void ds_set_fallback_buffered(data_stack_t *s, bool enable);
 void ds_compression_state(const data_stack_t *s, int *scheme, bool *tx, bool *rx);
 
 bool ds_link_is_ready(const data_stack_t *s);
+/* All compressed output and queued LAPM frames have been acknowledged;
+   the caller must check its own DTE input queues separately. */
+bool ds_lapm_tx_drained(const data_stack_t *s);
 void ds_stop_link(data_stack_t *s);
 
 /* V.92 9.10.3 (Amd.2): suspend error correction for modem-on-hold and
@@ -254,8 +257,9 @@ void ds_set_rx_room(data_stack_t *s, ds_rx_room_fn room, void *ctx,
  * be re-expressed in bits at the new rate.  Nothing else changes. */
 void ds_set_line_bit_rate(data_stack_t *s, int line_bit_rate);
 /* The physical layer has just retrained or renegotiated (V.34 11.5/11.6,
- * V.90 9.5/9.6) under a live link: take the new rate, and let an MNP
- * establishment still in progress restart its LR exchange (mnp_line_restored). */
+ * V.90 9.5/9.6) under a live link: take the new rate, let an MNP
+ * establishment still in progress restart its LR exchange (mnp_line_restored),
+ * and have LAPM poll for frames the interruption lost (v42_line_restored). */
 void ds_line_restored(data_stack_t *s, int line_bit_rate);
 
 /* Reset framing state (e.g. on retrain) without dropping callbacks. */

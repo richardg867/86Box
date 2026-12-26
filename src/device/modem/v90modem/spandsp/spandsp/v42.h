@@ -45,7 +45,9 @@ typedef enum
     V42_STATUS_DETECTING = 0,
     V42_STATUS_DETECTION_SUCCEEDED = 1,
     V42_STATUS_DETECTION_UNSUPPORTED = 2,
-    V42_STATUS_XID_NEGOTIATED = 3
+    V42_STATUS_XID_NEGOTIATED = 3,
+    /* Only link-layer parameters may change during a live XID. Not C-INIT. */
+    V42_STATUS_XID_UPDATED = 4
 } v42_status_t;
 
 /* V.44 Annex A: parameters are relative to the sending/local endpoint,
@@ -67,7 +69,12 @@ typedef struct
     int tx_window_size_k;
     int rx_window_size_k;
     int xid_optional_functions_octets;
+    bool single_srej;
+    bool extended_fcs; /* XID agreement, actual width selected by SABME. */
     int compression_p0;
+    /* V.42bis P0 is relative to the original compression negotiation,
+       not to the initiator of any later link-layer XID. */
+    bool v42bis_initiator_local;
     int compression_p1;
     int compression_p2;
     bool v44_valid;
@@ -86,6 +93,21 @@ SPAN_DECLARE(const char *) v42_status_to_str(int status);
 SPAN_DECLARE(void) lapm_receive(void *user_data, const uint8_t *frame, int len, int ok);
 
 SPAN_DECLARE(void) v42_start(v42_state_t *s);
+
+/* V.42 7.7/8.7: distinguish orderly release from link failure.
+   A remote release is reported only after the UA and closing flag have
+   been supplied to the physical transmitter. */
+typedef enum {
+    V42_RELEASE_NONE = 0,
+    V42_RELEASE_CONFIRMED,
+    V42_RELEASE_TIMEOUT,
+    V42_RELEASE_REMOTE
+} v42_release_result_t;
+
+SPAN_DECLARE(v42_release_result_t) v42_get_release_result(const v42_state_t *s);
+/* True only when all LAPM I-frames (including rewind/retry queues) are
+   acknowledged. The control function must separately drain its source. */
+SPAN_DECLARE(bool) v42_tx_drained(const v42_state_t *s);
 
 SPAN_DECLARE(void) v42_stop(v42_state_t *s);
 
@@ -118,6 +140,18 @@ SPAN_DECLARE(int) v42_set_bit_rate(v42_state_t *s, int bit_rate);
     on unanswered initial commands. Values 3 or 4 force the length.
     Call before v42_restart(). Returns -1 for invalid arguments. */
 SPAN_DECLARE(int) v42_set_xid_optional_functions_octets(v42_state_t *s, int octets);
+
+/*! Experimental interoperability option for peers that duplicate I frames.
+    Reply RR (unchanged V(R)) to already-received, recent-behind frames
+    rather than initiating REJ. Off by default; V.42 8.5.1 requires REJ
+    for any N(S) sequence error. Configure before v42_restart(). */
+SPAN_DECLARE(void) v42_set_duplicate_rr_compat(v42_state_t *s, bool enabled);
+
+/*! Experimental V.42 clause 10 single-SREJ offer. Before restart only. */
+SPAN_DECLARE(void) v42_set_single_srej(v42_state_t *s, bool enabled);
+
+/*! Opt-in V.42 8.10.2/10 extended FCS offer. Before restart only. */
+SPAN_DECLARE(void) v42_set_extended_fcs(v42_state_t *s, bool enabled);
 
 /*! Set the LAP.M window sizes (k) and maximum information field lengths
     (N401, octets) this end offers in XID, per direction (V.250 +EWIND,
@@ -202,6 +236,12 @@ SPAN_DECLARE(void) v42_suspend(v42_state_t *s);
     suspension is discarded at both ends; if I-frames are outstanding an
     enquiry (RR/RNR with P=1) goes out at once rather than after T401. */
 SPAN_DECLARE(void) v42_resume(v42_state_t *s, int bit_rate);
+
+/*! The physical layer has retrained or renegotiated under a live link.  With
+    I-frames outstanding, send the 8.4.8 enquiry (RR/RNR with P=1) at once
+    rather than after T401: once the window is full there is no new frame
+    whose N(S) could draw a REJ, so both ends would sit out the timer. */
+SPAN_DECLARE(void) v42_line_restored(v42_state_t *s);
 
 SPAN_DECLARE(bool) v42_is_suspended(const v42_state_t *s);
 

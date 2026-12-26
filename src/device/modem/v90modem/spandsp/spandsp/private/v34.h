@@ -413,6 +413,11 @@ static __inline__ int v34_ja_window_get(const uint8_t *cap, int total, int i)
     never provides, and can feed back on the blind loop's own output (it
     reached 2.6e10 that way on rate28800-r2 before this was fixed). */
 #define V34_V90_T3_CMA_MEASURE_SYMBOLS      32000
+/*! Symbols of that measurement per received sample while it runs in the
+    background: done in 160 ms, for about a tenth of the slowest host's time. */
+#define V34_V90_T3_CMA_BG_SYMBOLS_PER_SAMPLE 25
+/*! Windows tried by the pre-MP 4-point SNR measurement, 100 symbols apart. */
+#define V34_V90_T3_4POINT_WINDOWS 5
 /*! Symbols one blind episode may run for before it is abandoned. */
 #define V34_V90_T3_CMA_MAX_SYMBOLS          1600
 
@@ -1867,6 +1872,10 @@ typedef struct
     /*! Whether the 4-point-trained acquisition (no B1 template) has been
         tried on this call. */
     bool v90_t3_blind_tried;
+    /*! The last B1 acquired in this call was not 10.1.3.1's reset one: this
+        peer carries its scrambler on into B1.  Kept across v90_t3_start(),
+        so the next 9.6 renegotiation looks for that B1 first. */
+    bool v90_t3_peer_carries_b1;
     /* v34_begin_b1_search_after_mp_ack(): a B1 that the 4-point MP'/E
        training has placed is final; the templates are not tried. */
     bool v90_t3_4point_final;
@@ -1931,6 +1940,26 @@ typedef struct
     double v90_t3_cma_run_p2;
     double v90_t3_cma_run_p4;
     int v90_t3_cma_run_n;
+    /*! The same measurement for a template built outside that search (early
+        capture, CP accepted, B1 found), carried on a slice per received
+        block and finished by its first reader. */
+    void *v90_t3_cma_bg_tx;
+    double v90_t3_cma_bg_p2;
+    double v90_t3_cma_bg_p4;
+    int v90_t3_cma_bg_n;
+    bool v90_t3_cma_bg_r2_only;
+    /*! Windows of the pre-MP 4-point measurement fitted as their samples
+        arrived, by position in the ring; the measurement looks them up. */
+    struct
+    {
+        int64_t base;
+        int64_t end;
+        float err;
+        int phase;
+        int taps;
+        complexf_t w[V34_V90_T3_FSE_TAPS_MAX];
+    } v90_t3_4point_fit[V34_V90_T3_4POINT_WINDOWS];
+    int v90_t3_4point_fits;
     int64_t v90_t3_srch_blind_first;
     complexf_t v90_t3_srch_blind_coeff[V34_V90_T3_FSE_TAPS_MAX];
     int64_t v90_t3_srch_step_at;

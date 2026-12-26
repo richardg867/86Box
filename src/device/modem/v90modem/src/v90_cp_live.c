@@ -1108,6 +1108,7 @@ static bool v90_cp_live_slice_trial(const p3_result_t *detail,
     };
     static const float pll_gains[] = {0.01f, 0.0f, 0.05f};
     uint8_t *bits;
+    float *angles;
     int bit_capacity;
     bool found = false;
     bool found_ack = false;
@@ -1128,8 +1129,22 @@ static bool v90_cp_live_slice_trial(const p3_result_t *detail,
     if (bit_capacity < V90_CP_LIVE_MIN_BITS)
         return false;
     bits = malloc((size_t)bit_capacity);
-    if (!bits)
+    angles = malloc((size_t)(end_symbol - first_symbol) * sizeof(*angles));
+    if (!bits || !angles) {
+        free(angles);
+        free(bits);
         return false;
+    }
+    /* The differential phase does not depend on the hypothesis. */
+    for (int sym = first_symbol; sym < end_symbol; sym++) {
+        float re = detail->symbols[sym].re;
+        float im = detail->symbols[sym].im;
+        float prev_re = detail->symbols[sym - 1].re;
+        float prev_im = detail->symbols[sym - 1].im;
+
+        angles[sym - first_symbol] = atan2f(im * prev_re - re * prev_im,
+                                            re * prev_re + im * prev_im);
+    }
     if (getenv("ME_V90_CP_BROAD_MAP")) {
         map_begin = 0;
         map_end = 23;
@@ -1175,12 +1190,7 @@ static bool v90_cp_live_slice_trial(const p3_result_t *detail,
                 bool candidate_voted = false;
 
                 for (int sym = first_symbol; sym < end_symbol; sym++) {
-                    float re = detail->symbols[sym].re;
-                    float im = detail->symbols[sym].im;
-                    float prev_re = detail->symbols[sym - 1].re;
-                    float prev_im = detail->symbols[sym - 1].im;
-                    float angle = atan2f(im * prev_re - re * prev_im,
-                                         re * prev_re + im * prev_im);
+                    float angle = angles[sym - first_symbol];
                     float corrected;
                     float ideal;
                     float error;
@@ -1267,6 +1277,7 @@ static bool v90_cp_live_slice_trial(const p3_result_t *detail,
         }
     }
 done:
+    free(angles);
     free(bits);
     return found;
 }

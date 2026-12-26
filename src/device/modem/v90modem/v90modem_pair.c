@@ -173,6 +173,8 @@ static peer_di_state_t g_peer_di[2];
     }                                                                                                         \
     void di_##px##_on_ring(void) {}                                                                           \
     int  di_##px##_carrier_loss_delay(void) { return 14; }                                                    \
+    int  di_##px##_queued_data(void) { return 0; }                                                            \
+    bool di_##px##_local_hangup_requested(void) { return false; }                                             \
     int  di_##px##_fax_active(void) { return 0; }                                                             \
     int  di_##px##_fax_rx(const int16_t *amp, int len) { (void) amp; return len; }                            \
     int  di_##px##_fax_tx(int16_t *amp, int len)                                                              \
